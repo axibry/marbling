@@ -10,11 +10,12 @@ struct CgParams {
 @group(0) @binding(2) var<storage, read> vecB: array<f32>;
 @group(0) @binding(3) var<storage, read_write> outBuf: array<f32>;
 
-var<workgroup> wg_dot: array<f32, 64>;
+var<workgroup> wg_dot: array<f32, 256>;
 
 // Partial dot product: outBuf[wid] = sum(vecA * vecB)
+// Using workgroup_size(256) keeps dispatch count <= 16,384 even on 2048x2048 (WebGPU limit: 65,535).
 // Bindings: 0 (params), 1 (vecA), 2 (vecB), 3 (partialOut)
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn cg_dot_reduce(
   @builtin(global_invocation_id) gid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
@@ -28,7 +29,7 @@ fn cg_dot_reduce(
   wg_dot[lid.x] = val;
   workgroupBarrier();
 
-  var stride = 32u;
+  var stride = 128u;
   while (stride > 0u) {
     if (lid.x < stride) {
       wg_dot[lid.x] += wg_dot[lid.x + stride];
@@ -42,20 +43,20 @@ fn cg_dot_reduce(
   }
 }
 
-// Finalize partial dot product into scalars [rho, rhoOld, sigma, alpha, beta]
+// Finalize partial dot product into scalars [rho, rhoOld, sigma, alpha, beta, rho0]
 // Bindings: 0 (params), 1 (vecA = partial), 3 (outBuf = scalars)
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn cg_finalize_dot(@builtin(local_invocation_id) lid: vec3<u32>) {
   var acc = 0.0;
   var i = lid.x;
   while (i < params.count) {
     acc += vecA[i];
-    i += 64u;
+    i += 256u;
   }
   wg_dot[lid.x] = acc;
   workgroupBarrier();
 
-  var stride = 32u;
+  var stride = 128u;
   while (stride > 0u) {
     if (lid.x < stride) {
       wg_dot[lid.x] += wg_dot[lid.x + stride];
@@ -100,7 +101,7 @@ fn cg_finalize_dot(@builtin(local_invocation_id) lid: vec3<u32>) {
 
 // outBuf (x) += scalars[3] * vecA (p)
 // Bindings: 0 (params), 1 (vecA = p), 2 (vecB = scalars), 3 (outBuf = x)
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn cg_axpy_x(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= params.count) { return; }
@@ -109,7 +110,7 @@ fn cg_axpy_x(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // outBuf (r) -= scalars[3] * vecA (Ap)
 // Bindings: 0 (params), 1 (vecA = Ap), 2 (vecB = scalars), 3 (outBuf = r)
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn cg_axpy_r(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= params.count) { return; }
@@ -118,7 +119,7 @@ fn cg_axpy_r(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // outBuf (p) = vecA (z) + scalars[4] * outBuf (p)
 // Bindings: 0 (params), 1 (vecA = z), 2 (vecB = scalars), 3 (outBuf = p)
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn cg_update_p(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= params.count) { return; }

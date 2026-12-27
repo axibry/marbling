@@ -29,6 +29,7 @@ export class MacGrid {
   readonly rhs: StorageBuffer;
   readonly vort: StorageBuffer;
   readonly solid: StorageBuffer;
+  readonly inflowMask: StorageBuffer;
 
   // MGPCG scratch vectors at finest level
   readonly cgR: StorageBuffer;
@@ -57,6 +58,10 @@ export class MacGrid {
     this.rhs = new StorageBuffer(gpu, `mac:rhs:${n}`, cellCount, 4);
     this.vort = new StorageBuffer(gpu, `mac:vort:${n}`, cellCount, 4);
     this.solid = new StorageBuffer(gpu, `mac:solid:${n}`, cellCount, 4);
+    this.inflowMask = new StorageBuffer(gpu, `mac:inflowMask:${n}`, 2 * n, 4);
+    const defaultMask = new Float32Array(2 * n);
+    defaultMask.fill(1.0);
+    this.inflowMask.write(defaultMask);
 
     this.cgR = new StorageBuffer(gpu, `cg:r:${n}`, cellCount, 4);
     this.cgZ = new StorageBuffer(gpu, `cg:z:${n}`, cellCount, 4);
@@ -114,6 +119,7 @@ export class MacGrid {
     this.rhs.destroy();
     this.vort.destroy();
     this.solid.destroy();
+    this.inflowMask.destroy();
     this.cgR.destroy();
     this.cgZ.destroy();
     this.cgP.destroy();

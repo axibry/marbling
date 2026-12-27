@@ -34,8 +34,9 @@ var<workgroup> wg_fluid: array<f32, 64>;
 var<workgroup> wg_nan: array<f32, 64>;
 
 fn is_bad(val: f32) -> bool {
-  // Check NaN (val != val) or Inf/blowup (> 1e20)
-  return (val != val) || (abs(val) > 1e20);
+  // WGSL allows compilers to assume finite floats and optimize away (val != val).
+  // Inspect IEEE-754 exponent bits directly: >= 193 catches |val| >= 2^66 (~7.4e19), Inf (255), and NaN (255).
+  return ((bitcast<u32>(val) >> 23u) & 0xffu) >= 193u;
 }
 
 // Pass 1: 8x8 workgroup reduction across N x N cells

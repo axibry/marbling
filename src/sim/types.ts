@@ -1,15 +1,64 @@
-export type BoundaryMode = 'periodic' | 'walled' | 'inflow';
+export const VALID_BOUNDARY_MODES = ['periodic', 'walled', 'inflow'] as const;
+export type BoundaryMode = (typeof VALID_BOUNDARY_MODES)[number];
 
-export type ViewMode = 'dye' | 'velocity' | 'vorticity' | 'pressure' | 'divergence';
+export const VALID_VIEW_MODES = ['dye', 'velocity', 'vorticity', 'pressure', 'divergence'] as const;
+export type ViewMode = (typeof VALID_VIEW_MODES)[number];
 
 export type ToolMode = 'stir' | 'dye' | 'obstacle';
 
-export type PresetName = 'swirl' | 'vortex-pair' | 'shear-jet' | 'channel-obstacle';
+export const VALID_PRESETS = ['swirl', 'vortex-pair', 'shear-jet', 'channel-obstacle'] as const;
+export type PresetName = (typeof VALID_PRESETS)[number];
 
-export type WallSlipMode = 'free-slip' | 'no-slip';
+export const VALID_WALL_SLIP_MODES = ['free-slip', 'no-slip'] as const;
+export type WallSlipMode = (typeof VALID_WALL_SLIP_MODES)[number];
+
+export const VALID_SIM_RES = [64, 128, 256, 512, 1024] as const;
+export type SimRes = (typeof VALID_SIM_RES)[number];
+
+export function isValidSimRes(value: unknown): value is SimRes {
+  return typeof value === 'number' && (VALID_SIM_RES as readonly number[]).includes(value);
+}
+
+export function isValidBoundaryMode(value: unknown): value is BoundaryMode {
+  return typeof value === 'string' && (VALID_BOUNDARY_MODES as readonly string[]).includes(value);
+}
+
+export function isValidViewMode(value: unknown): value is ViewMode {
+  return typeof value === 'string' && (VALID_VIEW_MODES as readonly string[]).includes(value);
+}
+
+export function isValidPreset(value: unknown): value is PresetName {
+  return typeof value === 'string' && (VALID_PRESETS as readonly string[]).includes(value);
+}
+
+export function isValidWallSlipMode(value: unknown): value is WallSlipMode {
+  return typeof value === 'string' && (VALID_WALL_SLIP_MODES as readonly string[]).includes(value);
+}
+
+export function getDefaultBoundaryModes(preset: PresetName): {
+  bcX: BoundaryMode;
+  bcY: BoundaryMode;
+} {
+  if (preset === 'channel-obstacle') {
+    return { bcX: 'inflow', bcY: 'walled' };
+  }
+  if (preset === 'shear-jet') {
+    return { bcX: 'periodic', bcY: 'walled' };
+  }
+  return { bcX: 'periodic', bcY: 'periodic' };
+}
+
+/**
+ * Resolution-aware f32 physical divergence target:
+ * discrete cell flux error |d_cell| hits an O(1e-6) f32 floor, so physical
+ * |div u| = |d_cell| * N scales linearly with N.
+ */
+export function defaultMaxDivergenceLimit(simRes: number): number {
+  return Math.max(1e-4, simRes * 2e-6);
+}
 
 export interface SimConfig {
-  simRes: 64 | 128 | 256 | 512 | 1024;
+  simRes: SimRes;
   dt: number;
   damping: number;
   viscosity: number;
@@ -40,7 +89,7 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   bcY: 'periodic',
   wallSlip: 'free-slip',
   inflowSpeed: 0.45,
-  mgpcgIters: 8,
+  mgpcgIters: 10,
   mgPreSmooth: 2,
   mgPostSmooth: 2,
   mgCoarseIters: 20,
@@ -68,6 +117,8 @@ export type RecipeOp =
       type: 'splat-dye';
       x: number;
       y: number;
+      x1?: number;
+      y1?: number;
       radius: number;
       color: [number, number, number];
     }
@@ -75,6 +126,8 @@ export type RecipeOp =
       type: 'set-obstacle';
       x: number;
       y: number;
+      x1?: number;
+      y1?: number;
       radius: number;
       solid: boolean;
     }
@@ -93,6 +146,7 @@ export type RecipeOp =
   | {
       type: 'preset';
       name: PresetName;
+      keepBoundaries?: boolean;
     };
 
 export interface SimMetrics {
@@ -100,6 +154,8 @@ export interface SimMetrics {
   simTime: number;
   simRes: number;
   maxDivergence: number;
+  /** Resolution-independent cell flux residual: maxDivergence / simRes. */
+  maxCellDivergence: number;
   meanDivergence: number;
   maxSpeed: number;
   kineticEnergy: number;

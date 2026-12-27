@@ -66,7 +66,7 @@ export function attachDebugApi(
       onUiSync();
     },
     async step(count = 1, dt?: number) {
-      const m = await engine.step(count, dt, false);
+      const m = await engine.step(count, dt, true);
       engine.render();
       onUiSync();
       return m;
@@ -75,7 +75,7 @@ export function attachDebugApi(
       return engine.getConfig();
     },
     async setConfig(patch: Partial<SimConfig>) {
-      await engine.setConfig(patch, false);
+      await engine.setConfig(patch, true);
       engine.render();
       onUiSync();
     },

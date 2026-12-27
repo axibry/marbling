@@ -70,17 +70,12 @@ async function bootstrap(): Promise<void> {
   gpu.onError(() => showErrorBanner(gpu.getErrors()));
 
   const urlState = parseUrlState(window.location.search);
-  const engine = await SimulationEngine.create(gpu, urlState.configPatch);
-
-  // Re-apply explicit URL boundary overrides so they take precedence over preset defaults
-  if (urlState.bcOverride.bcX || urlState.bcOverride.bcY) {
-    await engine.setConfig({
-      ...(urlState.bcOverride.bcX ? { bcX: urlState.bcOverride.bcX } : {}),
-      ...(urlState.bcOverride.bcY ? { bcY: urlState.bcOverride.bcY } : {}),
-    });
-    // Reload preset velocity/projection cleanly under those exact boundaries without overriding BCs
-    await engine.loadPreset(engine.getConfig().preset, true, false);
-  }
+  const initialConfig = {
+    ...urlState.configPatch,
+    ...(urlState.bcOverride.bcX ? { bcX: urlState.bcOverride.bcX } : {}),
+    ...(urlState.bcOverride.bcY ? { bcY: urlState.bcOverride.bcY } : {}),
+  };
+  const engine = await SimulationEngine.create(gpu, initialConfig);
 
   if (urlState.paused) {
     engine.pause();
@@ -116,13 +111,15 @@ async function bootstrap(): Promise<void> {
 
   attachDebugApi(engine, syncAllUi);
   updateHud();
+  viewport.resize();
   engine.render();
 
-  // Interactive loop with throttled GPU metrics readback (~4 Hz)
+  // Interactive loop with in-flight step pacing and throttled GPU metrics readback (~4 Hz)
   let lastFrameTime = performance.now();
   let smoothFps = 60;
   let lastMetricsTime = 0;
   let metricsPending = false;
+  let stepInFlight = false;
 
   const frame = (now: number) => {
     const elapsed = Math.max(1, now - lastFrameTime);
@@ -130,12 +127,18 @@ async function bootstrap(): Promise<void> {
     smoothFps = smoothFps * 0.9 + (1000 / elapsed) * 0.1;
     engine.setFps(smoothFps);
 
-    if (!engine.isPaused()) {
+    if (!engine.isPaused() && !engine.isBusy() && !stepInFlight) {
+      stepInFlight = true;
       engine.submitInteractiveStep();
+      void gpu.device.queue.onSubmittedWorkDone().finally(() => {
+        stepInFlight = false;
+      });
     }
-    engine.render();
+    if (!engine.isBusy()) {
+      engine.render();
+    }
 
-    if (!metricsPending && now - lastMetricsTime > 250) {
+    if (!metricsPending && !engine.isBusy() && now - lastMetricsTime > 250) {
       metricsPending = true;
       lastMetricsTime = now;
       void engine

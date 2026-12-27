@@ -264,6 +264,22 @@ function dot(a: Float64Array, b: Float64Array): number {
   return s;
 }
 
+function zeroMeanCoarse(vec: Float64Array, solid: Uint8Array): void {
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i < vec.length; i++) {
+    if (!solid[i]) {
+      sum += vec[i];
+      count += 1;
+    }
+  }
+  if (count === 0) return;
+  const mean = sum / count;
+  for (let i = 0; i < vec.length; i++) {
+    vec[i] = solid[i] ? 0 : vec[i] - mean;
+  }
+}
+
 function vCycle(
   b: Float64Array,
   solids: Uint8Array[],
@@ -275,14 +291,18 @@ function vCycle(
   const x = new Float64Array(n * n);
   const solid = solids[level];
   if (level === solids.length - 1) {
+    const hasNullspace = bcX !== 2 && bcY !== 2;
+    const rhs = new Float64Array(b);
+    if (hasNullspace) zeroMeanCoarse(rhs, solid);
     for (let k = 0; k < 10; k++) {
-      rbgsPass(x, b, solid, n, bcX, bcY, 0);
-      rbgsPass(x, b, solid, n, bcX, bcY, 1);
+      rbgsPass(x, rhs, solid, n, bcX, bcY, 0);
+      rbgsPass(x, rhs, solid, n, bcX, bcY, 1);
     }
     for (let k = 0; k < 10; k++) {
-      rbgsPass(x, b, solid, n, bcX, bcY, 1);
-      rbgsPass(x, b, solid, n, bcX, bcY, 0);
+      rbgsPass(x, rhs, solid, n, bcX, bcY, 1);
+      rbgsPass(x, rhs, solid, n, bcX, bcY, 0);
     }
+    if (hasNullspace) zeroMeanCoarse(x, solid);
     return x;
   }
 

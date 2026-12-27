@@ -1,4 +1,12 @@
-import type { BoundaryMode, PresetName, SimConfig, ViewMode, WallSlipMode } from './types';
+import {
+  isValidBoundaryMode,
+  isValidPreset,
+  isValidSimRes,
+  isValidViewMode,
+  isValidWallSlipMode,
+  type BoundaryMode,
+  type SimConfig,
+} from './types';
 
 export interface ParsedUrlState {
   configPatch: Partial<SimConfig>;
@@ -6,12 +14,6 @@ export interface ParsedUrlState {
   steps: number;
   paused: boolean;
 }
-
-const VALID_RES = new Set([64, 128, 256, 512, 1024]);
-const VALID_BC = new Set<BoundaryMode>(['periodic', 'walled', 'inflow']);
-const VALID_VIEW = new Set<ViewMode>(['dye', 'velocity', 'vorticity', 'pressure', 'divergence']);
-const VALID_PRESET = new Set<PresetName>(['swirl', 'vortex-pair', 'shear-jet', 'channel-obstacle']);
-const VALID_SLIP = new Set<WallSlipMode>(['free-slip', 'no-slip']);
 
 function parseBool(v: string | null): boolean | undefined {
   if (v === null) return undefined;
@@ -32,32 +34,32 @@ export function parseUrlState(search: string): ParsedUrlState {
   const bcOverride: { bcX?: BoundaryMode; bcY?: BoundaryMode } = {};
 
   const simRes = parseNum(qs.get('simRes'));
-  if (simRes !== undefined && VALID_RES.has(simRes)) {
-    configPatch.simRes = simRes as SimConfig['simRes'];
+  if (isValidSimRes(simRes)) {
+    configPatch.simRes = simRes;
   }
 
-  const preset = qs.get('preset') as PresetName | null;
-  if (preset && VALID_PRESET.has(preset)) {
+  const preset = qs.get('preset');
+  if (isValidPreset(preset)) {
     configPatch.preset = preset;
   }
 
-  const bcX = qs.get('bcX') as BoundaryMode | null;
-  if (bcX && VALID_BC.has(bcX)) {
+  const bcX = qs.get('bcX');
+  if (isValidBoundaryMode(bcX)) {
     bcOverride.bcX = bcX;
   }
 
-  const bcY = qs.get('bcY') as BoundaryMode | null;
-  if (bcY && VALID_BC.has(bcY)) {
+  const bcY = qs.get('bcY');
+  if (isValidBoundaryMode(bcY)) {
     bcOverride.bcY = bcY;
   }
 
-  const wallSlip = qs.get('wallSlip') as WallSlipMode | null;
-  if (wallSlip && VALID_SLIP.has(wallSlip)) {
+  const wallSlip = qs.get('wallSlip');
+  if (isValidWallSlipMode(wallSlip)) {
     configPatch.wallSlip = wallSlip;
   }
 
-  const view = (qs.get('view') ?? qs.get('viewMode')) as ViewMode | null;
-  if (view && VALID_VIEW.has(view)) {
+  const view = qs.get('view') ?? qs.get('viewMode');
+  if (isValidViewMode(view)) {
     configPatch.viewMode = view;
   }
 

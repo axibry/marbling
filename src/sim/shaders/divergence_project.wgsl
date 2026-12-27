@@ -16,6 +16,7 @@ struct SimParams {
 @group(0) @binding(4) var<storage, read> solid: array<f32>;
 @group(0) @binding(5) var<storage, read_write> div_out: array<f32>;
 @group(0) @binding(6) var<storage, read_write> rhs_or_vort: array<f32>;
+@group(0) @binding(7) var<storage, read> inflowMask: array<f32>;
 
 fn idx_cell(i: u32, j: u32, n: u32) -> u32 {
   return j * n + i;
@@ -77,7 +78,8 @@ fn project_u(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (params.bcX == 1u) {
       u[uid] = 0.0;
     } else {
-      u[uid] = select(params.inflowSpeed, 0.0, solid[idx_cell(0u, j, n)] > 0.5);
+      let inflowOpen = solid[idx_cell(0u, j, n)] < 0.5 && inflowMask[j] > 0.5;
+      u[uid] = select(0.0, params.inflowSpeed, inflowOpen);
     }
     return;
   }
@@ -132,7 +134,8 @@ fn project_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (params.bcY == 1u) {
       v[vid] = 0.0;
     } else {
-      v[vid] = select(params.inflowSpeed, 0.0, solid[idx_cell(i, 0u, n)] > 0.5);
+      let inflowOpen = solid[idx_cell(i, 0u, n)] < 0.5 && inflowMask[n + i] > 0.5;
+      v[vid] = select(0.0, params.inflowSpeed, inflowOpen);
     }
     return;
   }
@@ -196,7 +199,12 @@ fn compute_div_and_vort(@builtin(global_invocation_id) gid: vec3<u32>) {
   let jD = select(select(0u, n - 1u, params.bcY == 0u), j - 1u, j > 0u);
   let jU = select(select(n - 1u, 0u, params.bcY == 0u), j + 1u, j + 1u < n);
 
-  let dv_dx = (cell_center_v(iR, j, n) - cell_center_v(iL, j, n)) * 0.5 * f32(n);
-  let du_dy = (cell_center_u(i, jU, n) - cell_center_u(i, jD, n)) * 0.5 * f32(n);
+  let xOneSided = params.bcX != 0u && (i == 0u || i + 1u == n);
+  let yOneSided = params.bcY != 0u && (j == 0u || j + 1u == n);
+  let xSpan = select(2.0, 1.0, xOneSided);
+  let ySpan = select(2.0, 1.0, yOneSided);
+
+  let dv_dx = (cell_center_v(iR, j, n) - cell_center_v(iL, j, n)) * (f32(n) / xSpan);
+  let du_dy = (cell_center_u(i, jU, n) - cell_center_u(i, jD, n)) * (f32(n) / ySpan);
   rhs_or_vort[cid] = dv_dx - du_dy;
 }

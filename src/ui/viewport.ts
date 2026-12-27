@@ -1,24 +1,53 @@
 import type { SimulationEngine } from '../sim/engine';
 import { hexToRgbNormalized, type ToolMode } from '../sim/types';
 
+export function wrapUnit(v: number): number {
+  return v - Math.floor(v);
+}
+
+export function mapCanvasPointToTray(u: number, v: number, tiled: boolean): [number, number] {
+  if (!tiled) return [u, v];
+  return [wrapUnit(u * 2.0), wrapUnit(v * 2.0)];
+}
+
+export function mapCanvasStrokeToTray(
+  u0: number,
+  v0: number,
+  u1: number,
+  v1: number,
+  tiled: boolean,
+): { x0: number; y0: number; x1: number; y1: number } {
+  if (!tiled) {
+    return { x0: u0, y0: v0, x1: u1, y1: v1 };
+  }
+  const x0 = wrapUnit(u0 * 2.0);
+  const y0 = wrapUnit(v0 * 2.0);
+  const dx = (u1 - u0) * 2.0;
+  const dy = (v1 - v0) * 2.0;
+  return { x0, y0, x1: x0 + dx, y1: y0 + dy };
+}
+
 export class CanvasViewport {
   private readonly viewportEl: HTMLElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly cursorRing: HTMLElement;
   private readonly engine: SimulationEngine;
+  private readonly resizeObserver: ResizeObserver | null;
 
   private tool: ToolMode = 'stir';
   private zoom = 1.0;
   private panX = 0;
   private panY = 0;
+  private baseOffsetY = 0;
   private spaceHeld = false;
   private isPanning = false;
   private isDrawing = false;
   private eraseMode = false;
+  private activePointerId: number | null = null;
   private lastClientX = 0;
   private lastClientY = 0;
-  private lastTrayX = 0;
-  private lastTrayY = 0;
+  private lastCanvasU = 0;
+  private lastCanvasV = 0;
 
   constructor(
     viewportEl: HTMLElement,
@@ -33,6 +62,16 @@ export class CanvasViewport {
 
     this.resize();
     window.addEventListener('resize', () => this.resize());
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.resize());
+      this.resizeObserver.observe(this.viewportEl);
+      const hud = document.getElementById('hud-top-left');
+      const toolbar = document.getElementById('toolbar');
+      if (hud) this.resizeObserver.observe(hud);
+      if (toolbar) this.resizeObserver.observe(toolbar);
+    } else {
+      this.resizeObserver = null;
+    }
     this.bindEvents();
   }
 
@@ -52,11 +91,25 @@ export class CanvasViewport {
   }
 
   resize(): void {
-    const pad = 88;
-    const availW = Math.max(240, this.viewportEl.clientWidth - pad * 2);
-    const availH = Math.max(240, this.viewportEl.clientHeight - pad * 2);
+    const vw = this.viewportEl.clientWidth || window.innerWidth;
+    const vh = this.viewportEl.clientHeight || window.innerHeight;
+    if (vw <= 0 || vh <= 0) return;
+
+    const hudRect = document.getElementById('hud-top-left')?.getBoundingClientRect();
+    const tbRect = document.getElementById('toolbar')?.getBoundingClientRect();
+
+    const gap = vw < 640 ? 10 : 14;
+    const topInset = hudRect && hudRect.height > 0 ? Math.ceil(hudRect.bottom) + gap : 56;
+    const bottomInset = tbRect && tbRect.height > 0 ? Math.ceil(vh - tbRect.top) + gap : 76;
+    const sidePad = vw < 640 ? 10 : 28;
+
+    const availW = Math.max(80, vw - sidePad * 2);
+    const availH = Math.max(80, vh - topInset - bottomInset);
     const cssSize = Math.floor(Math.min(availW, availH, 920));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    // Center the square tray inside the open vertical region [topInset, vh - bottomInset]
+    this.baseOffsetY = Math.round((topInset - bottomInset) * 0.5);
 
     this.canvas.style.width = `${cssSize}px`;
     this.canvas.style.height = `${cssSize}px`;
@@ -66,14 +119,14 @@ export class CanvasViewport {
   }
 
   private applyTransform(): void {
-    this.canvas.style.transform = `translate(${this.panX}px, ${this.panY}px) scale(${this.zoom})`;
+    this.canvas.style.transform = `translate(${this.panX}px, ${this.panY + this.baseOffsetY}px) scale(${this.zoom})`;
   }
 
-  private clientToTray(clientX: number, clientY: number): [number, number] {
+  private clientToCanvasUV(clientX: number, clientY: number): [number, number] {
     const rect = this.canvas.getBoundingClientRect();
-    const x = (clientX - rect.left) / Math.max(rect.width, 1);
-    const y = 1.0 - (clientY - rect.top) / Math.max(rect.height, 1);
-    return [x, y];
+    const u = (clientX - rect.left) / Math.max(rect.width, 1);
+    const v = 1.0 - (clientY - rect.top) / Math.max(rect.height, 1);
+    return [u, v];
   }
 
   private updateCursorRing(clientX: number, clientY: number, visible: boolean): void {
@@ -81,8 +134,11 @@ export class CanvasViewport {
       this.cursorRing.style.display = 'none';
       return;
     }
+    const cfg = this.engine.getConfig();
     const rect = this.canvas.getBoundingClientRect();
-    const radiusPx = this.engine.getConfig().brushRadius * rect.width;
+    const tileScale = cfg.tiledPreview ? 2.0 : 1.0;
+    const radiusScale = this.tool === 'obstacle' ? 0.75 : 1.0;
+    const radiusPx = ((cfg.brushRadius * radiusScale) / tileScale) * rect.width;
     this.cursorRing.style.display = 'block';
     this.cursorRing.style.left = `${clientX}px`;
     this.cursorRing.style.top = `${clientY}px`;
@@ -93,6 +149,8 @@ export class CanvasViewport {
   private bindEvents(): void {
     window.addEventListener('keydown', (e) => {
       if (e.code === 'Space' && !isTypingTarget(e.target)) {
+        // Prevent Space from activating a previously focused toolbar button (e.g. Reset)
+        e.preventDefault();
         this.spaceHeld = true;
         this.viewportEl.classList.add('panning');
       }
@@ -121,6 +179,9 @@ export class CanvasViewport {
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
     this.canvas.addEventListener('pointerdown', (e) => {
+      // Ignore secondary touch/pen pointers while a primary stroke or pan is active
+      if (this.activePointerId !== null) return;
+      this.activePointerId = e.pointerId;
       this.canvas.setPointerCapture(e.pointerId);
       this.lastClientX = e.clientX;
       this.lastClientY = e.clientY;
@@ -134,14 +195,20 @@ export class CanvasViewport {
 
       this.isDrawing = true;
       this.eraseMode = e.button === 2 || e.altKey;
-      const [tx, ty] = this.clientToTray(e.clientX, e.clientY);
-      this.lastTrayX = tx;
-      this.lastTrayY = ty;
+      const [u, v] = this.clientToCanvasUV(e.clientX, e.clientY);
+      this.lastCanvasU = u;
+      this.lastCanvasV = v;
+      const [tx, ty] = mapCanvasPointToTray(u, v, this.engine.getConfig().tiledPreview);
       void this.applyPointAction(tx, ty);
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
-      this.updateCursorRing(e.clientX, e.clientY, true);
+      if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
+        return;
+      }
+      if (e.pointerType !== 'touch') {
+        this.updateCursorRing(e.clientX, e.clientY, true);
+      }
 
       if (this.isPanning) {
         this.panX += e.clientX - this.lastClientX;
@@ -153,16 +220,25 @@ export class CanvasViewport {
       }
 
       if (!this.isDrawing) return;
-      const [tx, ty] = this.clientToTray(e.clientX, e.clientY);
-      void this.applyDragAction(this.lastTrayX, this.lastTrayY, tx, ty);
-      this.lastTrayX = tx;
-      this.lastTrayY = ty;
+      const [u1, v1] = this.clientToCanvasUV(e.clientX, e.clientY);
+      const seg = mapCanvasStrokeToTray(
+        this.lastCanvasU,
+        this.lastCanvasV,
+        u1,
+        v1,
+        this.engine.getConfig().tiledPreview,
+      );
+      this.lastCanvasU = u1;
+      this.lastCanvasV = v1;
+      void this.applyDragAction(seg.x0, seg.y0, seg.x1, seg.y1);
     });
 
     const endPointer = (e: PointerEvent) => {
+      if (e.pointerId !== this.activePointerId) return;
       if (this.canvas.hasPointerCapture(e.pointerId)) {
         this.canvas.releasePointerCapture(e.pointerId);
       }
+      this.activePointerId = null;
       this.isPanning = false;
       this.isDrawing = false;
       if (!this.spaceHeld) {
@@ -217,8 +293,10 @@ export class CanvasViewport {
     } else if (this.tool === 'dye') {
       await this.engine.applyOp({
         type: 'splat-dye',
-        x: x1,
-        y: y1,
+        x: x0,
+        y: y0,
+        x1,
+        y1,
         radius: cfg.brushRadius,
         color: hexToRgbNormalized(cfg.dyeColor),
       });
@@ -226,8 +304,10 @@ export class CanvasViewport {
     } else if (this.tool === 'obstacle') {
       await this.engine.applyOp({
         type: 'set-obstacle',
-        x: x1,
-        y: y1,
+        x: x0,
+        y: y0,
+        x1,
+        y1,
         radius: cfg.brushRadius * 0.75,
         solid: !this.eraseMode,
       });

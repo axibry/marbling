@@ -25,7 +25,10 @@ export function createToolbar(
     btn.type = 'button';
     btn.dataset.toolId = id;
     btn.innerHTML = `<span>${label}</span><span class="tool-kbd">${kbd}</span>`;
-    btn.addEventListener('click', onClick);
+    btn.addEventListener('click', () => {
+      onClick();
+      btn.blur();
+    });
     host.appendChild(btn);
     buttons.set(id, btn);
     return btn;

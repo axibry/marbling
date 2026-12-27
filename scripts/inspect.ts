@@ -1,12 +1,27 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { BoundaryMode, PresetName, RecipeOp, ViewMode } from '../src/sim/types';
+import {
+  VALID_BOUNDARY_MODES,
+  VALID_PRESETS,
+  VALID_SIM_RES,
+  VALID_VIEW_MODES,
+  defaultMaxDivergenceLimit,
+  isValidBoundaryMode,
+  isValidPreset,
+  isValidSimRes,
+  isValidViewMode,
+  type BoundaryMode,
+  type PresetName,
+  type RecipeOp,
+  type SimRes,
+  type ViewMode,
+} from '../src/sim/types';
 import { launchHeadlessWebGpu } from './webgpuBrowser';
 
 interface CliArgs {
   preset: PresetName;
-  simRes: number;
+  simRes: SimRes;
   bcX?: BoundaryMode;
   bcY?: BoundaryMode;
   steps: number;
@@ -15,7 +30,7 @@ interface CliArgs {
   tiled: boolean;
   recipePath?: string;
   outDir?: string;
-  maxDiv: number;
+  maxDiv?: number;
   size: number;
 }
 
@@ -27,53 +42,108 @@ function parseCli(argv: string[]): CliArgs {
     seed: 42,
     views: ['dye', 'vorticity', 'divergence'],
     tiled: false,
-    maxDiv: 1e-4,
     size: 512,
+  };
+
+  const requireValue = (flag: string, idx: number): string => {
+    const val = argv[idx];
+    if (val === undefined || val.startsWith('--')) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return val;
   };
 
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    const next = () => argv[++i];
     switch (flag) {
-      case '--preset':
-        args.preset = next() as PresetName;
+      case '--preset': {
+        const val = requireValue(flag, ++i);
+        if (!isValidPreset(val)) {
+          throw new Error(`Invalid --preset "${val}". Expected one of: ${VALID_PRESETS.join(', ')}`);
+        }
+        args.preset = val;
         break;
-      case '--simRes':
-        args.simRes = Number(next());
+      }
+      case '--simRes': {
+        const val = Number(requireValue(flag, ++i));
+        if (!isValidSimRes(val)) {
+          throw new Error(`Invalid --simRes "${val}". Expected one of: ${VALID_SIM_RES.join(', ')}`);
+        }
+        args.simRes = val;
         break;
-      case '--bcX':
-        args.bcX = next() as BoundaryMode;
+      }
+      case '--bcX': {
+        const val = requireValue(flag, ++i);
+        if (!isValidBoundaryMode(val)) {
+          throw new Error(`Invalid --bcX "${val}". Expected one of: ${VALID_BOUNDARY_MODES.join(', ')}`);
+        }
+        args.bcX = val;
         break;
-      case '--bcY':
-        args.bcY = next() as BoundaryMode;
+      }
+      case '--bcY': {
+        const val = requireValue(flag, ++i);
+        if (!isValidBoundaryMode(val)) {
+          throw new Error(`Invalid --bcY "${val}". Expected one of: ${VALID_BOUNDARY_MODES.join(', ')}`);
+        }
+        args.bcY = val;
         break;
-      case '--steps':
-        args.steps = Number(next());
+      }
+      case '--steps': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isInteger(val) || val < 0) {
+          throw new Error(`Invalid --steps "${val}". Expected a non-negative integer.`);
+        }
+        args.steps = val;
         break;
-      case '--seed':
-        args.seed = Number(next());
+      }
+      case '--seed': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isFinite(val)) {
+          throw new Error(`Invalid --seed "${val}". Expected a finite number.`);
+        }
+        args.seed = Math.floor(val);
         break;
-      case '--views':
-        args.views = next()
+      }
+      case '--views': {
+        const raw = requireValue(flag, ++i)
           .split(',')
           .map((s) => s.trim())
-          .filter(Boolean) as ViewMode[];
+          .filter(Boolean);
+        for (const v of raw) {
+          if (!isValidViewMode(v)) {
+            throw new Error(`Invalid view "${v}" in --views. Expected one of: ${VALID_VIEW_MODES.join(', ')}`);
+          }
+        }
+        args.views = raw as ViewMode[];
         break;
+      }
       case '--tiled':
         args.tiled = true;
         break;
       case '--recipe':
-        args.recipePath = next();
+        args.recipePath = requireValue(flag, ++i);
         break;
       case '--out':
-        args.outDir = next();
+        args.outDir = requireValue(flag, ++i);
         break;
-      case '--maxDiv':
-        args.maxDiv = Number(next());
+      case '--maxDiv': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isFinite(val) || val <= 0) {
+          throw new Error(`Invalid --maxDiv "${val}". Expected a positive number.`);
+        }
+        args.maxDiv = val;
         break;
-      case '--size':
-        args.size = Number(next());
+      }
+      case '--size': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isInteger(val) || val < 16 || val > 4096) {
+          throw new Error(`Invalid --size "${val}". Expected an integer in [16, 4096].`);
+        }
+        args.size = val;
         break;
+      }
+      default:
+        throw new Error(`Unknown CLI flag: "${flag}"`);
     }
   }
   return args;
@@ -134,17 +204,21 @@ async function main(): Promise<void> {
       savedFiles.push(metricsFile);
     }
 
+    const maxDivLimit = cli.maxDiv ?? defaultMaxDivergenceLimit(metrics.simRes);
     const failures: string[] = [];
     if (gpuErrors.length > 0) failures.push(`GPU errors: ${gpuErrors.length}`);
     if (pageErrors.length > 0) failures.push(`Page errors: ${pageErrors.length}`);
     if (consoleErrors.length > 0) failures.push(`Console errors: ${consoleErrors.length}`);
     if (metrics.nanCount > 0) failures.push(`NaN/Inf cells detected: ${metrics.nanCount}`);
-    if (metrics.maxDivergence > cli.maxDiv) {
-      failures.push(`maxDivergence ${metrics.maxDivergence.toExponential(3)} > ${cli.maxDiv}`);
+    if (metrics.maxDivergence > maxDivLimit) {
+      failures.push(
+        `maxDivergence ${metrics.maxDivergence.toExponential(3)} > ${maxDivLimit.toExponential(3)} (maxCellDivergence=${metrics.maxCellDivergence.toExponential(3)})`,
+      );
     }
 
     const report = {
       ok: failures.length === 0,
+      maxDivLimit,
       failures,
       adapter: adapterInfo.description,
       isFallbackAdapter: adapterInfo.isFallbackAdapter,

@@ -101,9 +101,14 @@ fn splat_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (solid[cid] > 0.5) { return; }
 
   let pos = vec2<f32>((f32(i) + 0.5) / f32(n), (f32(j) + 0.5) / f32(n));
-  let dx = shortest_delta(pos.x - params.x0, params.bcX == 0u);
-  let dy = shortest_delta(pos.y - params.y0, params.bcY == 0u);
-  let d = sqrt(dx * dx + dy * dy);
+  let d2 = seg_dist_sq(
+    pos,
+    vec2<f32>(params.x0, params.y0),
+    vec2<f32>(params.x1, params.y1),
+    params.bcX == 0u,
+    params.bcY == 0u,
+  );
+  let d = sqrt(d2);
   let edge = max(1.5 / f32(n), params.radius * 0.12);
   let mask = 1.0 - smoothstep(params.radius - edge, params.radius + edge, d);
   if (mask > 1e-4) {
@@ -122,9 +127,14 @@ fn paint_obstacle(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= n || j >= n) { return; }
 
   let pos = vec2<f32>((f32(i) + 0.5) / f32(n), (f32(j) + 0.5) / f32(n));
-  let dx = shortest_delta(pos.x - params.x0, params.bcX == 0u);
-  let dy = shortest_delta(pos.y - params.y0, params.bcY == 0u);
-  if (dx * dx + dy * dy <= params.radius * params.radius) {
+  let d2 = seg_dist_sq(
+    pos,
+    vec2<f32>(params.x0, params.y0),
+    vec2<f32>(params.x1, params.y1),
+    params.bcX == 0u,
+    params.bcY == 0u,
+  );
+  if (d2 <= params.radius * params.radius) {
     solid[idx_cell(i, j, n)] = params.solidVal;
   }
 }
@@ -136,6 +146,15 @@ fn palette_color(band: f32) -> vec3<f32> {
   if (idx_b == 2u) { return vec3<f32>(0.94, 0.85, 0.62); } // warm cream
   if (idx_b == 3u) { return vec3<f32>(0.88, 0.42, 0.34); } // terracotta coral
   return vec3<f32>(0.46, 0.28, 0.62);                      // plum violet
+}
+
+// True Lamb-Oseen vortex velocity with nonzero circulation Gamma:
+// u_theta(r) = (Gamma / (2*pi*r)) * (1 - exp(-r^2 / a^2))
+fn lamb_oseen_vel(d: vec2<f32>, gamma: f32, a2: f32) -> vec2<f32> {
+  let r2 = dot(d, d);
+  let factor = select((1.0 - exp(-r2 / a2)) / r2, 1.0 / a2, r2 < 1e-6);
+  let coeff = (gamma / 6.28318530718) * factor;
+  return vec2<f32>(-d.y * coeff, d.x * coeff);
 }
 
 // Preset initializer on cell fields (dye + solid)
@@ -160,7 +179,7 @@ fn init_preset_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     let band = fract(wy) * 10.0;
     col = palette_color(band);
   } else if (params.mode == 1u) {
-    // Vortex-pair: crisp 4-band marbled canvas
+    // Vortex-pair: crisp 8-band marbled canvas
     let band = floor(y * 8.0);
     col = palette_color(band);
   } else if (params.mode == 2u) {
@@ -204,15 +223,15 @@ fn init_preset_u(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Taylor-Green-like smooth counter-rotating swirl
     val = 0.55 * sin(pi2 * x) * cos(pi2 * y);
   } else if (params.mode == 1u) {
-    // Two Lamb-Oseen vortices forming a colliding dipole
-    let c1 = vec2<f32>(0.36, 0.50);
-    let c2 = vec2<f32>(0.64, 0.50);
-    let s2 = 0.075 * 0.075;
+    // Propagating Lamb-Oseen vortex dipole (equal & opposite net circulation)
+    let c1 = vec2<f32>(0.42, 0.30);
+    let c2 = vec2<f32>(0.58, 0.30);
+    let a2 = 0.045 * 0.045;
     let d1 = vec2<f32>(shortest_delta(x - c1.x, params.bcX == 0u), shortest_delta(y - c1.y, params.bcY == 0u));
     let d2 = vec2<f32>(shortest_delta(x - c2.x, params.bcX == 0u), shortest_delta(y - c2.y, params.bcY == 0u));
-    let r1 = dot(d1, d1);
-    let r2 = dot(d2, d2);
-    val = -1.8 * d1.y * exp(-r1 / s2) + 1.8 * d2.y * exp(-r2 / s2);
+    // Left vortex positive (CCW), right vortex negative (CW) => mutual induction propels dipole upward (+y)
+    let vel = lamb_oseen_vel(d1, 0.35, a2) + lamb_oseen_vel(d2, -0.35, a2);
+    val = vel.x;
   } else if (params.mode == 2u) {
     // Alternating zonal shear jets
     val = 0.65 * sin(pi2 * 2.0 * y);
@@ -241,14 +260,13 @@ fn init_preset_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (params.mode == 0u) {
     val = -0.55 * cos(pi2 * x) * sin(pi2 * y);
   } else if (params.mode == 1u) {
-    let c1 = vec2<f32>(0.36, 0.50);
-    let c2 = vec2<f32>(0.64, 0.50);
-    let s2 = 0.075 * 0.075;
+    let c1 = vec2<f32>(0.42, 0.30);
+    let c2 = vec2<f32>(0.58, 0.30);
+    let a2 = 0.045 * 0.045;
     let d1 = vec2<f32>(shortest_delta(x - c1.x, params.bcX == 0u), shortest_delta(y - c1.y, params.bcY == 0u));
     let d2 = vec2<f32>(shortest_delta(x - c2.x, params.bcX == 0u), shortest_delta(y - c2.y, params.bcY == 0u));
-    let r1 = dot(d1, d1);
-    let r2 = dot(d2, d2);
-    val = 1.8 * d1.x * exp(-r1 / s2) - 1.8 * d2.x * exp(-r2 / s2);
+    let vel = lamb_oseen_vel(d1, 0.35, a2) + lamb_oseen_vel(d2, -0.35, a2);
+    val = vel.y;
   } else if (params.mode == 2u) {
     // Small sinusoidal perturbation to trigger Kelvin-Helmholtz roll-up
     val = 0.08 * sin(pi2 * 3.0 * x + params.strength) * sin(pi2 * y);

@@ -15,7 +15,7 @@ export function createControlPane(
   const pane = new Pane({
     container,
     title: 'Controls',
-    expanded: true,
+    expanded: typeof window === 'undefined' ? true : window.innerWidth > 768,
   });
 
   const state: SimConfig = engine.getConfig();
@@ -186,7 +186,9 @@ export function createControlPane(
     diag.maxDiv = m.maxDivergence.toExponential(2);
     diag.ke = m.kineticEnergy.toFixed(4);
     diag.nans = m.nanCount;
-    pane.refresh();
+    syncing = true;
+    diagFolder.refresh();
+    syncing = false;
   };
 
   return {

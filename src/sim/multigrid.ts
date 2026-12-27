@@ -7,6 +7,8 @@ import { boundaryModeToInt } from './types';
 import multigridWgsl from './shaders/multigrid.wgsl?raw';
 import cgOpsWgsl from './shaders/cg_ops.wgsl?raw';
 
+const CG_WG_SIZE = 256;
+
 interface LevelUniformPair {
   red: UniformBuffer;
   black: UniformBuffer;
@@ -63,7 +65,7 @@ export class MultigridSolver {
     }));
 
     const cellCount = grid.n * grid.n;
-    const dotGroups = Math.ceil(cellCount / 64);
+    const dotGroups = Math.ceil(cellCount / CG_WG_SIZE);
     this.cgPartial = new StorageBuffer(gpu, `cg:partial:${grid.n}`, dotGroups, 4);
     this.cgScalars = new StorageBuffer(gpu, `cg:scalars:${grid.n}`, 8, 4);
 
@@ -297,13 +299,13 @@ export class MultigridSolver {
       pass,
       [this.cgVecUniform, vecA, vecB, this.cgPartial],
       count,
-      64,
+      CG_WG_SIZE,
     );
     this.cgKernels.cg_finalize_dot.dispatch1D(
       pass,
       [this.cgFinalizeUniforms[mode], this.cgPartial, null, this.cgScalars],
-      64,
-      64,
+      CG_WG_SIZE,
+      CG_WG_SIZE,
     );
     pass.end();
   }
@@ -362,13 +364,13 @@ export class MultigridSolver {
           pass,
           [this.cgVecUniform, this.grid.cgP, this.cgScalars, this.grid.p],
           count,
-          64,
+          CG_WG_SIZE,
         );
         this.cgKernels.cg_axpy_r.dispatch1D(
           pass,
           [this.cgVecUniform, this.grid.cgAp, this.cgScalars, this.grid.cgR],
           count,
-          64,
+          CG_WG_SIZE,
         );
         pass.end();
       }
@@ -384,7 +386,7 @@ export class MultigridSolver {
           pass,
           [this.cgVecUniform, this.grid.cgZ, this.cgScalars, this.grid.cgP],
           count,
-          64,
+          CG_WG_SIZE,
         );
         pass.end();
       }

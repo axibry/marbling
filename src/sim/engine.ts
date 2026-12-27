@@ -6,9 +6,21 @@ import { MultigridSolver } from './multigrid';
 import { MetricsCollector } from './metrics';
 import { FluidRenderer } from './renderer';
 import { SeededRng } from './prng';
+import { computeInflowMask } from './inflowMask';
 import {
   DEFAULT_SIM_CONFIG,
+  VALID_BOUNDARY_MODES,
+  VALID_PRESETS,
+  VALID_SIM_RES,
+  VALID_VIEW_MODES,
+  VALID_WALL_SLIP_MODES,
   boundaryModeToInt,
+  getDefaultBoundaryModes,
+  isValidBoundaryMode,
+  isValidPreset,
+  isValidSimRes,
+  isValidViewMode,
+  isValidWallSlipMode,
   type FieldRect,
   type InspectableField,
   type PresetName,
@@ -31,6 +43,68 @@ const PRESET_TO_INT: Record<PresetName, number> = {
   'shear-jet': 2,
   'channel-obstacle': 3,
 };
+
+const RECIPE_STATE_KEYS = [
+  'simRes',
+  'seed',
+  'dt',
+  'damping',
+  'viscosity',
+  'wallSlip',
+  'inflowSpeed',
+  'mgpcgIters',
+  'mgPreSmooth',
+  'mgPostSmooth',
+  'mgCoarseIters',
+] as const;
+
+function validateConfigPatch(patch: Partial<SimConfig>): void {
+  if (patch.simRes !== undefined && !isValidSimRes(patch.simRes)) {
+    throw new Error(
+      `Invalid simRes "${String(patch.simRes)}". Expected one of: ${VALID_SIM_RES.join(', ')}`,
+    );
+  }
+  if (patch.preset !== undefined && !isValidPreset(patch.preset)) {
+    throw new Error(
+      `Invalid preset "${String(patch.preset)}". Expected one of: ${VALID_PRESETS.join(', ')}`,
+    );
+  }
+  if (patch.bcX !== undefined && !isValidBoundaryMode(patch.bcX)) {
+    throw new Error(
+      `Invalid bcX "${String(patch.bcX)}". Expected one of: ${VALID_BOUNDARY_MODES.join(', ')}`,
+    );
+  }
+  if (patch.bcY !== undefined && !isValidBoundaryMode(patch.bcY)) {
+    throw new Error(
+      `Invalid bcY "${String(patch.bcY)}". Expected one of: ${VALID_BOUNDARY_MODES.join(', ')}`,
+    );
+  }
+  if (patch.wallSlip !== undefined && !isValidWallSlipMode(patch.wallSlip)) {
+    throw new Error(
+      `Invalid wallSlip "${String(patch.wallSlip)}". Expected one of: ${VALID_WALL_SLIP_MODES.join(', ')}`,
+    );
+  }
+  if (patch.viewMode !== undefined && !isValidViewMode(patch.viewMode)) {
+    throw new Error(
+      `Invalid viewMode "${String(patch.viewMode)}". Expected one of: ${VALID_VIEW_MODES.join(', ')}`,
+    );
+  }
+  if (patch.dt !== undefined && (!Number.isFinite(patch.dt) || patch.dt <= 0)) {
+    throw new Error(`Invalid dt "${String(patch.dt)}". Expected a positive finite number.`);
+  }
+  if (patch.damping !== undefined && (!Number.isFinite(patch.damping) || patch.damping < 0)) {
+    throw new Error(`Invalid damping "${String(patch.damping)}". Expected a non-negative finite number.`);
+  }
+  if (patch.viscosity !== undefined && (!Number.isFinite(patch.viscosity) || patch.viscosity < 0)) {
+    throw new Error(`Invalid viscosity "${String(patch.viscosity)}". Expected a non-negative finite number.`);
+  }
+  if (patch.inflowSpeed !== undefined && !Number.isFinite(patch.inflowSpeed)) {
+    throw new Error(`Invalid inflowSpeed "${String(patch.inflowSpeed)}". Expected a finite number.`);
+  }
+  if (patch.mgpcgIters !== undefined && (!Number.isFinite(patch.mgpcgIters) || patch.mgpcgIters < 0)) {
+    throw new Error(`Invalid mgpcgIters "${String(patch.mgpcgIters)}". Expected a non-negative finite number.`);
+  }
+}
 
 export class SimulationEngine {
   readonly gpu: GpuContext;
@@ -75,6 +149,9 @@ export class SimulationEngine {
   private recipeLog: RecipeOp[] = [];
   private configListeners = new Set<(cfg: SimConfig) => void>();
 
+  private exclusiveChain: Promise<void> = Promise.resolve();
+  private busyCount = 0;
+
   private constructor(
     gpu: GpuContext,
     config: SimConfig,
@@ -117,7 +194,14 @@ export class SimulationEngine {
     gpu: GpuContext,
     initialConfig: Partial<SimConfig> = {},
   ): Promise<SimulationEngine> {
-    const config: SimConfig = { ...DEFAULT_SIM_CONFIG, ...initialConfig };
+    validateConfigPatch(initialConfig);
+    const preset = initialConfig.preset ?? DEFAULT_SIM_CONFIG.preset;
+    const presetBcs = getDefaultBoundaryModes(preset);
+    const config: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      ...presetBcs,
+      ...initialConfig,
+    };
     const grid = new MacGrid(gpu, config.simRes);
 
     const [
@@ -169,8 +253,32 @@ export class SimulationEngine {
       divProjKernels,
       interactKernels,
     );
-    await engine.loadPreset(config.preset, false);
+    await engine.loadPresetUnlocked(config.preset, true, false);
     return engine;
+  }
+
+  /**
+   * True while an async simulation mutation (step, runRecipe, setConfig, loadPreset, reset, applyOp)
+   * is active or queued; used by the rAF loop to avoid interleaving interactive steps.
+   */
+  isBusy(): boolean {
+    return this.busyCount > 0;
+  }
+
+  private async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    this.busyCount++;
+    const prev = this.exclusiveChain;
+    let release!: () => void;
+    this.exclusiveChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      await prev;
+      return await fn();
+    } finally {
+      this.busyCount--;
+      release();
+    }
   }
 
   onConfigChange(listener: (cfg: SimConfig) => void): () => void {
@@ -208,10 +316,16 @@ export class SimulationEngine {
   setSeed(seed: number): void {
     this.config.seed = seed >>> 0;
     this.rng.reseed(this.config.seed);
+    this.recipeLog.push({ type: 'config', patch: { seed: this.config.seed } });
     this.emitConfig();
   }
 
   setViewMode(mode: ViewMode): void {
+    if (!isValidViewMode(mode)) {
+      throw new Error(
+        `Invalid viewMode "${String(mode)}". Expected one of: ${VALID_VIEW_MODES.join(', ')}`,
+      );
+    }
     this.config.viewMode = mode;
     this.emitConfig();
   }
@@ -220,28 +334,87 @@ export class SimulationEngine {
     return this.recipeLog.map((op) => structuredClone(op));
   }
 
-  async setConfig(patch: Partial<SimConfig>, record = false): Promise<void> {
+  private recordStep(count: number, dt: number): void {
+    if (count <= 0) return;
+    const last = this.recipeLog[this.recipeLog.length - 1];
+    if (last && last.type === 'step' && Math.abs((last.dt ?? this.config.dt) - dt) < 1e-9) {
+      last.count += count;
+    } else {
+      this.recipeLog.push({ type: 'step', count, dt });
+    }
+  }
+
+  private buildInitialRecipe(name: PresetName, keepBoundaries: boolean): RecipeOp[] {
+    const defaultBcs = getDefaultBoundaryModes(name);
+    const patch: Partial<SimConfig> = {};
+    let hasPatch = false;
+
+    for (const key of RECIPE_STATE_KEYS) {
+      if (this.config[key] !== DEFAULT_SIM_CONFIG[key]) {
+        (patch as Record<string, unknown>)[key] = this.config[key];
+        hasPatch = true;
+      }
+    }
+
+    let customBc = false;
+    if (keepBoundaries && (this.config.bcX !== defaultBcs.bcX || this.config.bcY !== defaultBcs.bcY)) {
+      patch.bcX = this.config.bcX;
+      patch.bcY = this.config.bcY;
+      hasPatch = true;
+      customBc = true;
+    }
+
+    const ops: RecipeOp[] = [];
+    if (hasPatch) {
+      ops.push({ type: 'config', patch });
+    }
+    ops.push(customBc ? { type: 'preset', name, keepBoundaries: true } : { type: 'preset', name });
+    return ops;
+  }
+
+  async setConfig(patch: Partial<SimConfig>, record = true): Promise<void> {
+    return this.runExclusive(() => this.setConfigUnlocked(patch, record));
+  }
+
+  private async setConfigUnlocked(patch: Partial<SimConfig>, record: boolean): Promise<void> {
+    validateConfigPatch(patch);
+
     const prevRes = this.config.simRes;
     const prevPreset = this.config.preset;
+    const prevBcX = this.config.bcX;
+    const prevBcY = this.config.bcY;
+
+    if (patch.preset !== undefined && patch.preset !== prevPreset) {
+      const defaults = getDefaultBoundaryModes(patch.preset);
+      if (patch.bcX === undefined) this.config.bcX = defaults.bcX;
+      if (patch.bcY === undefined) this.config.bcY = defaults.bcY;
+    }
+
     Object.assign(this.config, patch);
 
     if (patch.seed !== undefined) {
+      this.config.seed = this.config.seed >>> 0;
       this.rng.reseed(this.config.seed);
     }
 
     if (this.config.simRes !== prevRes) {
       await this.reallocateGrid(this.config.simRes);
+    } else if (patch.preset !== undefined && patch.preset !== prevPreset) {
+      await this.loadPresetUnlocked(this.config.preset, false, false);
     } else {
       this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
       this.writeSimParams(this.config.dt);
-    }
-
-    if (patch.preset !== undefined && patch.preset !== prevPreset) {
-      await this.loadPreset(patch.preset, false);
+      if (this.config.bcX !== prevBcX || this.config.bcY !== prevBcY) {
+        await this.refreshInflowMask(true);
+        const encoder = this.gpu.device.createCommandEncoder({ label: 'config:bc-reproject' });
+        this.encodeBoundaryAndProject(encoder);
+        this.gpu.device.queue.submit([encoder.finish()]);
+        await this.gpu.device.queue.onSubmittedWorkDone();
+      }
     }
 
     if (record) {
-      this.recipeLog.push({ type: 'config', patch: { ...patch } });
+      this.recipeLog.push({ type: 'config', patch: structuredClone(patch) });
     }
     this.emitConfig();
   }
@@ -264,7 +437,8 @@ export class SimulationEngine {
     oldGrid.destroy();
 
     this.writeSimParams(this.config.dt);
-    await this.loadPreset(this.config.preset, false);
+    // Preserve current bcX/bcY across resolution changes
+    await this.loadPresetUnlocked(this.config.preset, false, false);
   }
 
   private clearKernelBindCaches(): void {
@@ -282,6 +456,20 @@ export class SimulationEngine {
     for (const k of Object.values(this.interactKernels)) {
       k.clearBindGroupCache();
     }
+  }
+
+  private async refreshInflowMask(readSolidFromGpu: boolean): Promise<void> {
+    const n = this.grid.n;
+    const hasInflow = this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
+    if (!readSolidFromGpu || !hasInflow) {
+      const ones = new Float32Array(2 * n);
+      ones.fill(1.0);
+      this.grid.inflowMask.write(ones);
+      return;
+    }
+    const solid = await this.grid.solid.readFloat32(0, n * n);
+    const { mask } = computeInflowMask(solid, n, this.config.bcX, this.config.bcY);
+    this.grid.inflowMask.write(mask);
   }
 
   private writeSimParams(dt: number): void {
@@ -347,19 +535,24 @@ export class SimulationEngine {
   }
 
   async loadPreset(name: PresetName, record = true, applyDefaults = true): Promise<void> {
+    return this.runExclusive(() => this.loadPresetUnlocked(name, record, applyDefaults));
+  }
+
+  private async loadPresetUnlocked(
+    name: PresetName,
+    record: boolean,
+    applyDefaults: boolean,
+  ): Promise<void> {
+    if (!isValidPreset(name)) {
+      throw new Error(`Invalid preset "${String(name)}". Expected one of: ${VALID_PRESETS.join(', ')}`);
+    }
+
     this.config.preset = name;
 
     if (applyDefaults) {
-      if (name === 'channel-obstacle') {
-        this.config.bcX = 'inflow';
-        this.config.bcY = 'walled';
-      } else if (name === 'shear-jet') {
-        this.config.bcX = 'periodic';
-        this.config.bcY = 'walled';
-      } else {
-        this.config.bcX = 'periodic';
-        this.config.bcY = 'periodic';
-      }
+      const defaults = getDefaultBoundaryModes(name);
+      this.config.bcX = defaults.bcX;
+      this.config.bcY = defaults.bcY;
     }
 
     this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
@@ -375,45 +568,53 @@ export class SimulationEngine {
       fx: this.config.inflowSpeed,
     });
 
-    const encoder = this.gpu.device.createCommandEncoder({ label: `preset:${name}` });
-    this.grid.clearAll(encoder);
+    {
+      const encoder = this.gpu.device.createCommandEncoder({ label: `preset:init:${name}` });
+      this.grid.clearAll(encoder);
 
-    const pass = encoder.beginComputePass({ label: `preset:init:${name}` });
-    this.interactKernels.init_preset_cells.dispatch2D(
-      pass,
-      [this.interactBuf, null, null, this.grid.dye.read, this.grid.solid],
-      n,
-      n,
-    );
-    this.interactKernels.init_preset_u.dispatch2D(
-      pass,
-      [this.interactBuf, this.grid.u.read],
-      n + 1,
-      n,
-    );
-    this.interactKernels.init_preset_v.dispatch2D(
-      pass,
-      [this.interactBuf, null, this.grid.v.read],
-      n,
-      n + 1,
-    );
-    pass.end();
+      const pass = encoder.beginComputePass({ label: `preset:init:${name}` });
+      this.interactKernels.init_preset_cells.dispatch2D(
+        pass,
+        [this.interactBuf, null, null, this.grid.dye.read, this.grid.solid],
+        n,
+        n,
+      );
+      this.interactKernels.init_preset_u.dispatch2D(
+        pass,
+        [this.interactBuf, this.grid.u.read],
+        n + 1,
+        n,
+      );
+      this.interactKernels.init_preset_v.dispatch2D(
+        pass,
+        [this.interactBuf, null, this.grid.v.read],
+        n,
+        n + 1,
+      );
+      pass.end();
+      this.gpu.device.queue.submit([encoder.finish()]);
+    }
 
-    this.solver.markSolidDirty();
-    this.encodeBoundaryAndProject(encoder);
-    this.gpu.device.queue.submit([encoder.finish()]);
+    await this.refreshInflowMask(true);
+
+    {
+      const encoder = this.gpu.device.createCommandEncoder({ label: `preset:project:${name}` });
+      this.solver.markSolidDirty();
+      this.encodeBoundaryAndProject(encoder);
+      this.gpu.device.queue.submit([encoder.finish()]);
+    }
     await this.gpu.device.queue.onSubmittedWorkDone();
 
     this.stepCount = 0;
     this.simTime = 0;
     if (record) {
-      this.recipeLog = [{ type: 'preset', name }];
+      this.recipeLog = this.buildInitialRecipe(name, !applyDefaults);
     }
     this.emitConfig();
   }
 
   async reset(): Promise<void> {
-    await this.loadPreset(this.config.preset, true, false);
+    return this.runExclusive(() => this.loadPresetUnlocked(this.config.preset, true, false));
   }
 
   private encodeBoundaryAndProject(encoder: GPUCommandEncoder): void {
@@ -424,13 +625,13 @@ export class SimulationEngine {
       const pass = encoder.beginComputePass({ label: 'sim:bc-pre' });
       this.bcKernels.bc_u.dispatch2D(
         pass,
-        [this.simParamsBuf, this.grid.u.read, null, this.grid.solid],
+        [this.simParamsBuf, this.grid.u.read, null, this.grid.solid, this.grid.inflowMask],
         n + 1,
         n,
       );
       this.bcKernels.bc_v.dispatch2D(
         pass,
-        [this.simParamsBuf, null, this.grid.v.read, this.grid.solid],
+        [this.simParamsBuf, null, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
         n,
         n + 1,
       );
@@ -471,13 +672,31 @@ export class SimulationEngine {
       const pass = encoder.beginComputePass({ label: 'sim:project' });
       this.divProjKernels.project_u.dispatch2D(
         pass,
-        [this.simParamsBuf, this.grid.u.read, null, this.grid.p, this.grid.solid],
+        [
+          this.simParamsBuf,
+          this.grid.u.read,
+          null,
+          this.grid.p,
+          this.grid.solid,
+          null,
+          null,
+          this.grid.inflowMask,
+        ],
         n + 1,
         n,
       );
       this.divProjKernels.project_v.dispatch2D(
         pass,
-        [this.simParamsBuf, null, this.grid.v.read, this.grid.p, this.grid.solid],
+        [
+          this.simParamsBuf,
+          null,
+          this.grid.v.read,
+          this.grid.p,
+          this.grid.solid,
+          null,
+          null,
+          this.grid.inflowMask,
+        ],
         n,
         n + 1,
       );
@@ -517,6 +736,7 @@ export class SimulationEngine {
           this.grid.v.read,
           this.grid.solid,
           this.grid.u.write,
+          this.grid.inflowMask,
         ],
         n + 1,
         n,
@@ -529,6 +749,7 @@ export class SimulationEngine {
           this.grid.v.read,
           this.grid.solid,
           this.grid.v.write,
+          this.grid.inflowMask,
         ],
         n,
         n + 1,
@@ -548,25 +769,25 @@ export class SimulationEngine {
       for (let it = 0; it < viscIters; it++) {
         this.viscKernels.diffuse_u.dispatch2D(
           pass,
-          [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid],
+          [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
           n + 1,
           n,
         );
         this.viscKernels.diffuse_u.dispatch2D(
           pass,
-          [this.viscParamsBlack, this.grid.u.write, this.grid.u.read, this.grid.solid],
+          [this.viscParamsBlack, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
           n + 1,
           n,
         );
         this.viscKernels.diffuse_v.dispatch2D(
           pass,
-          [this.viscParamsRed, this.grid.v.write, this.grid.v.read, this.grid.solid],
+          [this.viscParamsRed, this.grid.v.write, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
           n,
           n + 1,
         );
         this.viscKernels.diffuse_v.dispatch2D(
           pass,
-          [this.viscParamsBlack, this.grid.v.write, this.grid.v.read, this.grid.solid],
+          [this.viscParamsBlack, this.grid.v.write, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
           n,
           n + 1,
         );
@@ -589,6 +810,7 @@ export class SimulationEngine {
           this.grid.solid,
           this.grid.dye.read,
           this.grid.dye.write,
+          this.grid.inflowMask,
         ],
         n,
         n,
@@ -604,7 +826,11 @@ export class SimulationEngine {
   /**
    * Advances `count` deterministic fixed timesteps and waits for GPU work completion.
    */
-  async step(count = 1, dt = this.config.dt, record = false): Promise<SimMetrics> {
+  async step(count = 1, dt = this.config.dt, record = true): Promise<SimMetrics> {
+    return this.runExclusive(() => this.stepUnlocked(count, dt, record));
+  }
+
+  private async stepUnlocked(count: number, dt: number, record: boolean): Promise<SimMetrics> {
     const t0 = performance.now();
     const steps = Math.max(0, Math.floor(count));
     await this.gpu.runChecked('engine:step', async () => {
@@ -619,9 +845,9 @@ export class SimulationEngine {
     this.lastStepMs = steps > 0 ? elapsed / steps : 0;
 
     if (record && steps > 0) {
-      this.recipeLog.push({ type: 'step', count: steps, dt });
+      this.recordStep(steps, dt);
     }
-    return this.getMetrics();
+    return this.getMetricsUnlocked();
   }
 
   /**
@@ -629,13 +855,19 @@ export class SimulationEngine {
    */
   submitInteractiveStep(): void {
     const t0 = performance.now();
+    const dt = this.config.dt;
     const encoder = this.gpu.device.createCommandEncoder({ label: `frame:${this.stepCount}` });
-    this.encodeStep(encoder, this.config.dt);
+    this.encodeStep(encoder, dt);
     this.gpu.device.queue.submit([encoder.finish()]);
     this.lastStepMs = performance.now() - t0;
+    this.recordStep(1, dt);
   }
 
   async applyOp(op: RecipeOp, record = true): Promise<void> {
+    return this.runExclusive(() => this.applyOpUnlocked(op, record));
+  }
+
+  private async applyOpUnlocked(op: RecipeOp, record: boolean): Promise<void> {
     const n = this.grid.n;
     switch (op.type) {
       case 'stir': {
@@ -683,6 +915,8 @@ export class SimulationEngine {
         this.writeInteractParams({
           x0: op.x,
           y0: op.y,
+          x1: op.x1 ?? op.x,
+          y1: op.y1 ?? op.y,
           radius: op.radius,
           color: op.color,
         });
@@ -703,60 +937,87 @@ export class SimulationEngine {
         this.writeInteractParams({
           x0: op.x,
           y0: op.y,
+          x1: op.x1 ?? op.x,
+          y1: op.y1 ?? op.y,
           radius: op.radius,
           solidVal: op.solid ? 1.0 : 0.0,
         });
-        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:set-obstacle' });
-        const pass = encoder.beginComputePass({ label: 'op:set-obstacle' });
-        this.interactKernels.paint_obstacle.dispatch2D(
-          pass,
-          [this.interactBuf, null, null, null, this.grid.solid],
-          n,
-          n,
-        );
-        pass.end();
-        this.solver.markSolidDirty();
-        this.encodeBoundaryAndProject(encoder);
-        this.gpu.device.queue.submit([encoder.finish()]);
+        {
+          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:paint-obstacle' });
+          const pass = encoder.beginComputePass({ label: 'op:paint-obstacle' });
+          this.interactKernels.paint_obstacle.dispatch2D(
+            pass,
+            [this.interactBuf, null, null, null, this.grid.solid],
+            n,
+            n,
+          );
+          pass.end();
+          this.gpu.device.queue.submit([encoder.finish()]);
+        }
+        await this.refreshInflowMask(true);
+        {
+          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacle-project' });
+          this.solver.markSolidDirty();
+          this.encodeBoundaryAndProject(encoder);
+          this.gpu.device.queue.submit([encoder.finish()]);
+        }
         break;
       }
 
       case 'clear-obstacles': {
-        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:clear-obstacles' });
-        this.grid.solid.clear(encoder);
-        this.solver.markSolidDirty();
-        this.encodeBoundaryAndProject(encoder);
-        this.gpu.device.queue.submit([encoder.finish()]);
+        {
+          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:clear-obstacles' });
+          this.grid.solid.clear(encoder);
+          this.gpu.device.queue.submit([encoder.finish()]);
+        }
+        await this.refreshInflowMask(false);
+        {
+          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:clear-project' });
+          this.solver.markSolidDirty();
+          this.encodeBoundaryAndProject(encoder);
+          this.gpu.device.queue.submit([encoder.finish()]);
+        }
         break;
       }
 
       case 'step': {
-        await this.step(op.count, op.dt ?? this.config.dt, false);
+        await this.stepUnlocked(op.count, op.dt ?? this.config.dt, false);
         break;
       }
 
       case 'config': {
-        await this.setConfig(op.patch, false);
+        await this.setConfigUnlocked(op.patch, false);
         break;
       }
 
       case 'preset': {
-        await this.loadPreset(op.name, false);
+        await this.loadPresetUnlocked(op.name, false, !op.keepBoundaries);
         break;
+      }
+
+      default: {
+        const badType = (op as { type?: unknown }).type;
+        throw new Error(`Unknown recipe op type: "${String(badType)}"`);
       }
     }
 
     if (record) {
-      this.recipeLog.push(structuredClone(op));
+      if (op.type === 'step') {
+        this.recordStep(op.count, op.dt ?? this.config.dt);
+      } else {
+        this.recipeLog.push(structuredClone(op));
+      }
     }
   }
 
   async runRecipe(ops: RecipeOp[]): Promise<SimMetrics> {
-    for (const op of ops) {
-      await this.applyOp(op, true);
-    }
-    await this.gpu.device.queue.onSubmittedWorkDone();
-    return this.getMetrics();
+    return this.runExclusive(async () => {
+      for (const op of ops) {
+        await this.applyOpUnlocked(op, true);
+      }
+      await this.gpu.device.queue.onSubmittedWorkDone();
+      return this.getMetricsUnlocked();
+    });
   }
 
   render(): void {
@@ -783,12 +1044,17 @@ export class SimulationEngine {
   }
 
   async getMetrics(): Promise<SimMetrics> {
+    return this.getMetricsUnlocked();
+  }
+
+  private async getMetricsUnlocked(): Promise<SimMetrics> {
     const raw = await this.metricsCollector.measure();
     return {
       step: this.stepCount,
       simTime: this.simTime,
       simRes: this.grid.n,
       maxDivergence: raw.maxDivergence,
+      maxCellDivergence: raw.maxDivergence / this.grid.n,
       meanDivergence: raw.meanDivergence,
       maxSpeed: raw.maxSpeed,
       kineticEnergy: raw.kineticEnergy,

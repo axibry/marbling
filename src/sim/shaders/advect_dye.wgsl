@@ -15,6 +15,7 @@ struct SimParams {
 @group(0) @binding(3) var<storage, read> solid: array<f32>;
 @group(0) @binding(4) var<storage, read> dye_in: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> dye_out: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> inflowMask: array<f32>;
 
 fn wrap_f(x: f32, n: f32) -> f32 {
   return x - floor(x / n) * n;
@@ -42,7 +43,12 @@ fn sample_u(px: f32, py: f32) -> f32 {
   let nf = f32(n);
   let ni = i32(n);
   if (params.bcX == 2u && px <= 0.0) {
-    return params.inflowSpeed;
+    let jRow = min(u32(max(floor(py), 0.0)), n - 1u);
+    let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5 && inflowMask[jRow] > 0.5;
+    return select(0.0, params.inflowSpeed, inflowOpen);
+  }
+  if (params.bcY == 2u && py <= 0.0) {
+    return 0.0;
   }
 
   var i0: u32;
@@ -90,7 +96,12 @@ fn sample_v(px: f32, py: f32) -> f32 {
   let nf = f32(n);
   let ni = i32(n);
   if (params.bcY == 2u && py <= 0.0) {
-    return params.inflowSpeed;
+    let iCol = min(u32(max(floor(px), 0.0)), n - 1u);
+    let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5 && inflowMask[n + iCol] > 0.5;
+    return select(0.0, params.inflowSpeed, inflowOpen);
+  }
+  if (params.bcX == 2u && px <= 0.0) {
+    return 0.0;
   }
 
   let fx = px - 0.5;
@@ -133,25 +144,31 @@ fn sample_v(px: f32, py: f32) -> f32 {
   return mix(a, b, ty);
 }
 
-fn sample_dye(px: f32, py: f32) -> vec4<f32> {
+fn sample_dye(px: f32, py: f32, fallback: vec4<f32>) -> vec4<f32> {
   let n = params.n;
   let nf = f32(n);
   let ni = i32(n);
 
-  // At inflow boundary, inject subtle banded stream so channel-obstacle flows stay visible
+  // At active inflow boundary, inject banded stream so channel-obstacle flows stay visible
   if (params.bcX == 2u && px < 0.0) {
-    let vNorm = clamp(py / nf, 0.0, 1.0);
-    let band = step(0.5, fract(vNorm * 8.0));
-    let cA = vec3<f32>(0.11, 0.30, 0.48);
-    let cB = vec3<f32>(0.93, 0.67, 0.28);
-    return vec4<f32>(mix(cA, cB, band), 1.0);
+    let jRow = min(u32(max(floor(py), 0.0)), n - 1u);
+    if (inflowMask[jRow] > 0.5) {
+      let vNorm = clamp(py / nf, 0.0, 1.0);
+      let band = step(0.5, fract(vNorm * 8.0));
+      let cA = vec3<f32>(0.11, 0.30, 0.48);
+      let cB = vec3<f32>(0.93, 0.67, 0.28);
+      return vec4<f32>(mix(cA, cB, band), 1.0);
+    }
   }
   if (params.bcY == 2u && py < 0.0) {
-    let uNorm = clamp(px / nf, 0.0, 1.0);
-    let band = step(0.5, fract(uNorm * 8.0));
-    let cA = vec3<f32>(0.11, 0.30, 0.48);
-    let cB = vec3<f32>(0.93, 0.67, 0.28);
-    return vec4<f32>(mix(cA, cB, band), 1.0);
+    let iCol = min(u32(max(floor(px), 0.0)), n - 1u);
+    if (inflowMask[n + iCol] > 0.5) {
+      let uNorm = clamp(px / nf, 0.0, 1.0);
+      let band = step(0.5, fract(uNorm * 8.0));
+      let cA = vec3<f32>(0.11, 0.30, 0.48);
+      let cB = vec3<f32>(0.93, 0.67, 0.28);
+      return vec4<f32>(mix(cA, cB, band), 1.0);
+    }
   }
 
   let fx = px - 0.5;
@@ -191,12 +208,28 @@ fn sample_dye(px: f32, py: f32) -> vec4<f32> {
     j1 = min(j0 + 1u, n - 1u);
   }
 
-  let d00 = dye_in[idx_cell(i0, j0, n)];
-  let d10 = dye_in[idx_cell(i1, j0, n)];
-  let d01 = dye_in[idx_cell(i0, j1, n)];
-  let d11 = dye_in[idx_cell(i1, j1, n)];
+  let id00 = idx_cell(i0, j0, n);
+  let id10 = idx_cell(i1, j0, n);
+  let id01 = idx_cell(i0, j1, n);
+  let id11 = idx_cell(i1, j1, n);
 
-  return mix(mix(d00, d10, tx), mix(d01, d11, tx), ty);
+  // Zero-weight solid neighbors so frozen dye inside obstacles never leaks into the fluid
+  let w00 = select((1.0 - tx) * (1.0 - ty), 0.0, solid[id00] > 0.5);
+  let w10 = select(tx * (1.0 - ty), 0.0, solid[id10] > 0.5);
+  let w01 = select((1.0 - tx) * ty, 0.0, solid[id01] > 0.5);
+  let w11 = select(tx * ty, 0.0, solid[id11] > 0.5);
+  let wSum = w00 + w10 + w01 + w11;
+
+  if (wSum <= 1e-6) {
+    return fallback;
+  }
+
+  return (
+    dye_in[id00] * w00 +
+    dye_in[id10] * w10 +
+    dye_in[id01] * w01 +
+    dye_in[id11] * w11
+  ) / wSum;
 }
 
 @compute @workgroup_size(8, 8)
@@ -208,8 +241,9 @@ fn advect_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   let cid = idx_cell(i, j, n);
+  let selfDye = dye_in[cid];
   if (solid[cid] > 0.5) {
-    dye_out[cid] = dye_in[cid];
+    dye_out[cid] = selfDye;
     return;
   }
 
@@ -219,5 +253,5 @@ fn advect_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let mid = pos - 0.5 * scale * v0;
   let v1 = vec2<f32>(sample_u(mid.x, mid.y), sample_v(mid.x, mid.y));
   let prev = pos - scale * v1;
-  dye_out[cid] = sample_dye(prev.x, prev.y);
+  dye_out[cid] = sample_dye(prev.x, prev.y, selfDye);
 }

@@ -14,6 +14,7 @@ struct SimParams {
 @group(0) @binding(2) var<storage, read> v_in: array<f32>;
 @group(0) @binding(3) var<storage, read> solid: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out_field: array<f32>;
+@group(0) @binding(5) var<storage, read> inflowMask: array<f32>;
 
 fn wrap_f(x: f32, n: f32) -> f32 {
   return x - floor(x / n) * n;
@@ -47,7 +48,12 @@ fn sample_u(px_in: f32, py_in: f32) -> f32 {
   var py = py_in;
 
   if (params.bcX == 2u && px <= 0.0) {
-    return params.inflowSpeed;
+    let jRow = min(u32(max(floor(py), 0.0)), n - 1u);
+    let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5 && inflowMask[jRow] > 0.5;
+    return select(0.0, params.inflowSpeed, inflowOpen);
+  }
+  if (params.bcY == 2u && py <= 0.0) {
+    return 0.0;
   }
 
   var fx: f32;
@@ -116,7 +122,9 @@ fn sample_v(px_in: f32, py_in: f32) -> f32 {
   var py = py_in;
 
   if (params.bcY == 2u && py <= 0.0) {
-    return params.inflowSpeed;
+    let iCol = min(u32(max(floor(px), 0.0)), n - 1u);
+    let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5 && inflowMask[n + iCol] > 0.5;
+    return select(0.0, params.inflowSpeed, inflowOpen);
   }
   if (params.bcX == 2u && px <= 0.0) {
     return 0.0;
@@ -202,7 +210,8 @@ fn advect_u(@builtin(global_invocation_id) gid: vec3<u32>) {
       return;
     }
     if (params.bcX == 2u) {
-      out_field[uid] = select(params.inflowSpeed, 0.0, solid[idx_cell(0u, j, n)] > 0.5);
+      let inflowOpen = solid[idx_cell(0u, j, n)] < 0.5 && inflowMask[j] > 0.5;
+      out_field[uid] = select(0.0, params.inflowSpeed, inflowOpen);
       return;
     }
     if (solid[idx_cell(n - 1u, j, n)] > 0.5 || solid[idx_cell(0u, j, n)] > 0.5) {
@@ -253,7 +262,8 @@ fn advect_v(@builtin(global_invocation_id) gid: vec3<u32>) {
       return;
     }
     if (params.bcY == 2u) {
-      out_field[vid] = select(params.inflowSpeed, 0.0, solid[idx_cell(i, 0u, n)] > 0.5);
+      let inflowOpen = solid[idx_cell(i, 0u, n)] < 0.5 && inflowMask[n + i] > 0.5;
+      out_field[vid] = select(0.0, params.inflowSpeed, inflowOpen);
       return;
     }
     if (solid[idx_cell(i, n - 1u, n)] > 0.5 || solid[idx_cell(i, 0u, n)] > 0.5) {

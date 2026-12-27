@@ -34,20 +34,21 @@ marbling/
     │   ├── bufferPool.ts     # Typed storage buffer & ping-pong helpers
     │   └── compute.ts        # Compute pipeline cache, bind groups, dispatch helpers
     ├── sim/
-    │   ├── types.ts          # Config, BoundaryMode, ViewMode, RecipeOp, SimMetrics
+    │   ├── types.ts          # Config, BoundaryMode, ViewMode, RecipeOp, SimMetrics, validators
     │   ├── prng.ts           # Deterministic Mulberry32 PRNG
-    │   ├── grid.ts           # MAC staggered grid + Multigrid level buffers
-    │   ├── multigrid.ts      # Geometric Multigrid V-cycle & MGPCG Poisson solver
+    │   ├── inflowMask.ts     # BFS outlet reachability mask for blocked-inflow compatibility
+    │   ├── grid.ts           # MAC staggered grid + Multigrid level buffers + inflowMask
+    │   ├── multigrid.ts      # Geometric Multigrid V-cycle & 256-thread MGPCG Poisson solver
     │   ├── metrics.ts        # GPU parallel reductions (divergence, energy, enstrophy, NaNs)
-    │   ├── engine.ts         # Top-level SimulationEngine stepping & state controller
+    │   ├── engine.ts         # Top-level SimulationEngine stepping, locking & recipe controller
     │   ├── renderer.ts       # Canvas & offscreen COPY_SRC PNG renderer + debug colormaps
     │   ├── debugApi.ts       # window.__marbling automation & inspection interface
     │   └── shaders/          # Modular .wgsl compute & render shaders (imported via ?raw)
     ├── ui/
     │   ├── pane.ts           # Tweakpane control panel synced with engine state
     │   ├── toolbar.ts        # Floating canvas tool pill & keyboard shortcuts
-    │   └── viewport.ts       # Square 1:1 tray camera (zoom/pan) & pointer interaction
-    └── tests/                # Vitest unit tests (pure TS math & solver reference checks)
+    │   └── viewport.ts       # Responsive safe-area 1:1 tray camera (zoom/pan) & pointer input
+    └── tests/                # Vitest unit tests + Playwright WebGPU integration suite
 ```
 
 ---
@@ -77,7 +78,7 @@ npm install                # Install dependencies (includes @tweakpane/core for 
 npm run dev                # Start Vite dev server (default http://localhost:5173)
 npm run build              # TypeScript check + production Vite bundle
 npm run typecheck          # tsc --noEmit
-npm test                   # Fast Vitest unit tests (math, PRNG, Multigrid CPU ref, URL parser)
+npm test                   # Fast Vitest unit tests (math, PRNG, Multigrid CPU ref, inflow mask, URL parser)
 npm run test:integration   # End-to-end headless WebGPU tests in Chrome via Playwright
 npm run inspect -- ...     # Headless Playwright inspection CLI (metrics JSON + PNG captures)
 ```
@@ -103,13 +104,13 @@ When the app is running in any browser (interactive or Playwright), `window.__ma
 
 - **Lifecycle & determinism:**
   - `pause()`, `resume()`, `isPaused()`, `reset()`, `setSeed(seed: number)`
-  - `await step(count?: number, dt?: number): Promise<SimMetrics>` — deterministic fixed-step advance, awaits GPU queue completion.
+  - `await step(count?: number, dt?: number): Promise<SimMetrics>` — deterministic fixed-step advance, serialized against interactive rAF stepping, awaits GPU queue completion.
 - **Configuration & actions:**
-  - `getConfig()`, `setConfig(patch)` — syncs with Tweakpane.
+  - `getConfig()`, `setConfig(patch)` — validated before mutation, syncs with Tweakpane.
   - `loadPreset(name)` — `'swirl' | 'vortex-pair' | 'shear-jet' | 'channel-obstacle'`.
   - `applyOp(op)` / `runRecipe(ops)` / `exportRecipe()`.
 - **Inspection & capture:**
-  - `await getMetrics(): Promise<SimMetrics>` — returns `{ step, simTime, maxDivergence, meanDivergence, maxSpeed, kineticEnergy, enstrophy, nanCount, fluidCells, lastStepMs, fps, simRes }`.
+  - `await getMetrics(): Promise<SimMetrics>` — returns `{ step, simTime, maxDivergence, maxCellDivergence, meanDivergence, maxSpeed, kineticEnergy, enstrophy, nanCount, fluidCells, lastStepMs, fps, simRes }`.
   - `await readField(field, rect?): Promise<number[]>` — raw values from `'u' | 'v' | 'p' | 'div' | 'vort' | 'solid' | 'dye'` (plain `number[]` for clean Playwright serialization).
   - `setViewMode(mode)` — `'dye' | 'velocity' | 'vorticity' | 'pressure' | 'divergence'`.
   - `await capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number }): Promise<string>` — deterministic offscreen `COPY_SRC` render-target readback as PNG data URL.
@@ -135,9 +136,9 @@ Open the app with query params to jump straight to a reproducible state:
 ## Numerical Acceptance Targets (Milestone 1 — Verified)
 
 - `errors.length === 0` (zero WGSL or WebGPU validation errors)
-- `metrics.nanCount === 0`
-- `metrics.maxDivergence < 1e-4` (verified `7.5e-6` to `4.8e-5` across `periodic`, `walled`, and `inflow/walled + obstacle` with bilinear Multigrid + `zero_mean_coarse` nullspace projection + 8-iter GPU-resident MGPCG)
-- Smooth kinetic energy decay under viscosity/damping with no checkerboard pressure blowup.
+- `metrics.nanCount === 0` (detected via IEEE-754 exponent bitcast `>= 193u` so WGSL fast-math cannot elide `val != val`)
+- `metrics.maxCellDivergence < 2e-6` — equivalently `metrics.maxDivergence < max(1e-4, simRes * 2e-6)` (`f32` cell flux residual hits an `O(1e-6)` floor, so physical `|∇·u| = |d_cell| * N` scales linearly with `N`: `< 1e-4` at `64²`, `~1.5e-4` at `256²` swirl, `~2–3e-4` at `256²` channel-obstacle with 10-iter MGPCG)
+- Smooth kinetic energy decay under viscosity/damping with no checkerboard pressure blowup, including when obstacles completely seal an inflow channel (handled by `inflowMask` BFS reachability).
 
 ---
 
@@ -150,9 +151,11 @@ Open the app with query params to jump straight to a reproducible state:
 ## Environment & WebGPU Gotchas (Verified on Linux VM)
 
 - **Headless Linux Chrome + SwiftShader swapchain quirk:** On headless Linux (Chrome 158) without a hardware Vulkan display, WebGPU compute shaders and offscreen `rgba8unorm` render passes work cleanly under `--enable-unsafe-webgpu --enable-unsafe-swiftshader --ignore-gpu-blocklist --no-sandbox`, **but** calling `canvas.getContext('webgpu').getCurrentTexture()` crashes the headless SwiftShader GPU process (`A valid external Instance reference no longer exists`). `GpuContext.init` therefore automatically switches to `presentMode: 'offscreen'` (offscreen `rgba8unorm` render target + 2D canvas blit) on software fallback adapters or when `?present=offscreen` is passed, while keeping zero-copy WebGPU swapchain on hardware GPUs.
-- **WGSL reserved words:** Avoid WGSL reserved identifiers such as `unorm`, `snorm`, `target`, `ref`, `filter`, `null` in shaders.
+- **WGSL reserved words:** Avoid WGSL reserved identifiers such as `active`, `unorm`, `snorm`, `target`, `ref`, `filter`, `null` in shaders.
+- **WGSL NaN checks:** Never rely on `val != val` in WGSL (compilers may assume finite floats and fold it to `false`); inspect IEEE-754 exponent bits via `((bitcast<u32>(val) >> 23u) & 0xffu) >= 193u`.
+- **1D workgroup dispatch limit (65,535):** Use `@workgroup_size(256)` on 1D kernels (such as `cg_ops.wgsl`) so even `2048 × 2048` grids dispatch at most 16,384 workgroups per dimension.
 - **Uniform writes inside a single command encoder:** Never overwrite the same `UniformBuffer` multiple times within one `GPUCommandEncoder`; pre-allocate static per-level/per-parity uniform buffers (as in `src/sim/multigrid.ts` and `viscosity`).
 - **`layout: 'auto'` sparse bindings:** Entry points that omit unused `@binding(i)` drop those slots from `getBindGroupLayout(0)`. Pass `null` in unused array positions to `ComputeKernel.dispatch*` so binding indices match exactly.
 - **`f32` MGPCG numerical stability:** On singular all-Neumann/Periodic solves, apply symmetric `zero_mean_coarse` on the `4×4` coarsest level to eliminate constant pressure gauge drift (which otherwise causes `f32` cancellation in `p[i] - p[i-1]`), and guard CG `alpha`/`beta` against `sigma <= 0` and post-convergence roundoff (`rho <= rho0 * 1e-12`).
-- **Tweakpane v4 TypeScript types:** `@tweakpane/core` must be installed in `devDependencies` so `Pane` resolves `addFolder` and `refresh` under `moduleResolution: "bundler"`.
+- **Tweakpane v4 TypeScript types:** `@tweakpane/core` must be installed in `devDependencies` so `Pane` resolves `addFolder` and `refresh` under `moduleResolution: "bundler"`. Also refresh only the diagnostics folder inside `syncing = true` so periodic diagnostic updates never clamp out-of-range URL/API parameters back onto the engine.
 
