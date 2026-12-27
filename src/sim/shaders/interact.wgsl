@@ -1,0 +1,263 @@
+struct InteractParams {
+  n: u32,
+  bcX: u32,
+  bcY: u32,
+  mode: u32,
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  radius: f32,
+  strength: f32,
+  fx: f32,
+  fy: f32,
+  r: f32,
+  g: f32,
+  b: f32,
+  solidVal: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: InteractParams;
+@group(0) @binding(1) var<storage, read_write> u: array<f32>;
+@group(0) @binding(2) var<storage, read_write> v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dye: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> solid: array<f32>;
+
+fn idx_cell(i: u32, j: u32, n: u32) -> u32 {
+  return j * n + i;
+}
+
+fn idx_u(i: u32, j: u32, n: u32) -> u32 {
+  return j * (n + 1u) + i;
+}
+
+fn idx_v(i: u32, j: u32, n: u32) -> u32 {
+  return j * n + i;
+}
+
+fn shortest_delta(d: f32, periodic: bool) -> f32 {
+  if (!periodic) {
+    return d;
+  }
+  return d - round(d);
+}
+
+// Distance squared from point p in [0, 1]^2 to segment (p0 -> p1), periodic-aware.
+fn seg_dist_sq(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, perX: bool, perY: bool) -> f32 {
+  let seg = vec2<f32>(shortest_delta(p1.x - p0.x, perX), shortest_delta(p1.y - p0.y, perY));
+  let rel = vec2<f32>(shortest_delta(p.x - p0.x, perX), shortest_delta(p.y - p0.y, perY));
+  let len2 = dot(seg, seg);
+  var t = 0.0;
+  if (len2 > 1e-10) {
+    t = clamp(dot(rel, seg) / len2, 0.0, 1.0);
+  }
+  let diff = rel - seg * t;
+  return dot(diff, diff);
+}
+
+// Bindings: 0 (params), 1 (u), 4 (solid)
+@compute @workgroup_size(8, 8)
+fn stir_u(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let n = params.n;
+  let i = gid.x;
+  let j = gid.y;
+  if (i > n || j >= n) { return; }
+
+  let pos = vec2<f32>(f32(i) / f32(n), (f32(j) + 0.5) / f32(n));
+  let d2 = seg_dist_sq(pos, vec2<f32>(params.x0, params.y0), vec2<f32>(params.x1, params.y1), params.bcX == 0u, params.bcY == 0u);
+  let r2 = max(params.radius * params.radius, 1e-6);
+  let w = exp(-d2 / r2);
+  if (w > 1e-4) {
+    u[idx_u(i, j, n)] += params.fx * params.strength * w;
+  }
+}
+
+// Bindings: 0 (params), 2 (v), 4 (solid)
+@compute @workgroup_size(8, 8)
+fn stir_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let n = params.n;
+  let i = gid.x;
+  let j = gid.y;
+  if (i >= n || j > n) { return; }
+
+  let pos = vec2<f32>((f32(i) + 0.5) / f32(n), f32(j) / f32(n));
+  let d2 = seg_dist_sq(pos, vec2<f32>(params.x0, params.y0), vec2<f32>(params.x1, params.y1), params.bcX == 0u, params.bcY == 0u);
+  let r2 = max(params.radius * params.radius, 1e-6);
+  let w = exp(-d2 / r2);
+  if (w > 1e-4) {
+    v[idx_v(i, j, n)] += params.fy * params.strength * w;
+  }
+}
+
+// Bindings: 0 (params), 3 (dye), 4 (solid)
+@compute @workgroup_size(8, 8)
+fn splat_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let n = params.n;
+  let i = gid.x;
+  let j = gid.y;
+  if (i >= n || j >= n) { return; }
+
+  let cid = idx_cell(i, j, n);
+  if (solid[cid] > 0.5) { return; }
+
+  let pos = vec2<f32>((f32(i) + 0.5) / f32(n), (f32(j) + 0.5) / f32(n));
+  let dx = shortest_delta(pos.x - params.x0, params.bcX == 0u);
+  let dy = shortest_delta(pos.y - params.y0, params.bcY == 0u);
+  let d = sqrt(dx * dx + dy * dy);
+  let edge = max(1.5 / f32(n), params.radius * 0.12);
+  let mask = 1.0 - smoothstep(params.radius - edge, params.radius + edge, d);
+  if (mask > 1e-4) {
+    let cur = dye[cid];
+    let targetCol = vec4<f32>(params.r, params.g, params.b, 1.0);
+    dye[cid] = mix(cur, targetCol, mask);
+  }
+}
+
+// Bindings: 0 (params), 4 (solid)
+@compute @workgroup_size(8, 8)
+fn paint_obstacle(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let n = params.n;
+  let i = gid.x;
+  let j = gid.y;
+  if (i >= n || j >= n) { return; }
+
+  let pos = vec2<f32>((f32(i) + 0.5) / f32(n), (f32(j) + 0.5) / f32(n));
+  let dx = shortest_delta(pos.x - params.x0, params.bcX == 0u);
+  let dy = shortest_delta(pos.y - params.y0, params.bcY == 0u);
+  if (dx * dx + dy * dy <= params.radius * params.radius) {
+    solid[idx_cell(i, j, n)] = params.solidVal;
+  }
+}
+
+fn palette_color(band: f32) -> vec3<f32> {
+  let idx_b = u32(floor(band)) % 5u;
+  if (idx_b == 0u) { return vec3<f32>(0.09, 0.25, 0.38); } // deep indigo-teal
+  if (idx_b == 1u) { return vec3<f32>(0.18, 0.62, 0.60); } // seafoam
+  if (idx_b == 2u) { return vec3<f32>(0.94, 0.85, 0.62); } // warm cream
+  if (idx_b == 3u) { return vec3<f32>(0.88, 0.42, 0.34); } // terracotta coral
+  return vec3<f32>(0.46, 0.28, 0.62);                      // plum violet
+}
+
+// Preset initializer on cell fields (dye + solid)
+// mode 0 = swirl, 1 = vortex-pair, 2 = shear-jet, 3 = channel-obstacle
+// Bindings: 0 (params), 3 (dye), 4 (solid)
+@compute @workgroup_size(8, 8)
+fn init_preset_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let n = params.n;
+  let i = gid.x;
+  let j = gid.y;
+  if (i >= n || j >= n) { return; }
+
+  let cid = idx_cell(i, j, n);
+  let x = (f32(i) + 0.5) / f32(n);
+  let y = (f32(j) + 0.5) / f32(n);
+  var isSolid = 0.0;
+  var col = vec3<f32>(0.1, 0.1, 0.1);
+
+  if (params.mode == 0u) {
+    // Swirl: vibrant horizontal marbling stripes with subtle wave
+    let wy = y + 0.025 * sin(x * 6.2831853 * 2.0 + params.strength);
+    let band = fract(wy) * 10.0;
+    col = palette_color(band);
+  } else if (params.mode == 1u) {
+    // Vortex-pair: crisp 4-band marbled canvas
+    let band = floor(y * 8.0);
+    col = palette_color(band);
+  } else if (params.mode == 2u) {
+    // Shear-jet (Jovian preview): alternating ochre/cream/rust/slate atmospheric bands
+    let band = floor(y * 10.0);
+    let idx_b = u32(band) % 4u;
+    if (idx_b == 0u) { col = vec3<f32>(0.86, 0.78, 0.66); }
+    else if (idx_b == 1u) { col = vec3<f32>(0.76, 0.45, 0.28); }
+    else if (idx_b == 2u) { col = vec3<f32>(0.52, 0.36, 0.28); }
+    else { col = vec3<f32>(0.93, 0.89, 0.80); }
+  } else {
+    // Channel-obstacle: banded stream + circular cylinder at (0.28, 0.5)
+    let dx = x - 0.28;
+    let dy = y - 0.50;
+    if (dx * dx + dy * dy <= 0.075 * 0.075) {
+      isSolid = 1.0;
+    }
+    let band = step(0.5, fract(y * 8.0));
+    col = mix(vec3<f32>(0.11, 0.30, 0.48), vec3<f32>(0.93, 0.67, 0.28), band);
+  }
+
+  solid[cid] = isSolid;
+  dye[cid] = vec4<f32>(col, 1.0);
+}
+
+// Preset velocity initializer on u faces
+// Bindings: 0 (params), 1 (u)
+@compute @workgroup_size(8, 8)
+fn init_preset_u(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let n = params.n;
+  let i = gid.x;
+  let j = gid.y;
+  if (i > n || j >= n) { return; }
+
+  let x = f32(i) / f32(n);
+  let y = (f32(j) + 0.5) / f32(n);
+  let pi2 = 6.28318530718;
+  var val = 0.0;
+
+  if (params.mode == 0u) {
+    // Taylor-Green-like smooth counter-rotating swirl
+    val = 0.55 * sin(pi2 * x) * cos(pi2 * y);
+  } else if (params.mode == 1u) {
+    // Two Lamb-Oseen vortices forming a colliding dipole
+    let c1 = vec2<f32>(0.36, 0.50);
+    let c2 = vec2<f32>(0.64, 0.50);
+    let s2 = 0.075 * 0.075;
+    let d1 = vec2<f32>(shortest_delta(x - c1.x, params.bcX == 0u), shortest_delta(y - c1.y, params.bcY == 0u));
+    let d2 = vec2<f32>(shortest_delta(x - c2.x, params.bcX == 0u), shortest_delta(y - c2.y, params.bcY == 0u));
+    let r1 = dot(d1, d1);
+    let r2 = dot(d2, d2);
+    val = -1.8 * d1.y * exp(-r1 / s2) + 1.8 * d2.y * exp(-r2 / s2);
+  } else if (params.mode == 2u) {
+    // Alternating zonal shear jets
+    val = 0.65 * sin(pi2 * 2.0 * y);
+  } else {
+    // Uniform channel flow (inflowSpeed passed in fx)
+    val = params.fx;
+  }
+
+  u[idx_u(i, j, n)] = val;
+}
+
+// Preset velocity initializer on v faces
+// Bindings: 0 (params), 2 (v)
+@compute @workgroup_size(8, 8)
+fn init_preset_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let n = params.n;
+  let i = gid.x;
+  let j = gid.y;
+  if (i >= n || j > n) { return; }
+
+  let x = (f32(i) + 0.5) / f32(n);
+  let y = f32(j) / f32(n);
+  let pi2 = 6.28318530718;
+  var val = 0.0;
+
+  if (params.mode == 0u) {
+    val = -0.55 * cos(pi2 * x) * sin(pi2 * y);
+  } else if (params.mode == 1u) {
+    let c1 = vec2<f32>(0.36, 0.50);
+    let c2 = vec2<f32>(0.64, 0.50);
+    let s2 = 0.075 * 0.075;
+    let d1 = vec2<f32>(shortest_delta(x - c1.x, params.bcX == 0u), shortest_delta(y - c1.y, params.bcY == 0u));
+    let d2 = vec2<f32>(shortest_delta(x - c2.x, params.bcX == 0u), shortest_delta(y - c2.y, params.bcY == 0u));
+    let r1 = dot(d1, d1);
+    let r2 = dot(d2, d2);
+    val = 1.8 * d1.x * exp(-r1 / s2) - 1.8 * d2.x * exp(-r2 / s2);
+  } else if (params.mode == 2u) {
+    // Small sinusoidal perturbation to trigger Kelvin-Helmholtz roll-up
+    val = 0.08 * sin(pi2 * 3.0 * x + params.strength) * sin(pi2 * y);
+  } else {
+    // Tiny asymmetry behind cylinder to seed von Karman shedding
+    let dx = x - 0.38;
+    let dy = y - 0.50;
+    val = 0.04 * exp(-(dx * dx + dy * dy) / (0.06 * 0.06));
+  }
+
+  v[idx_v(i, j, n)] = val;
+}

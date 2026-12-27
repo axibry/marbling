@@ -1,0 +1,229 @@
+:root {
+  --bg: #0f1115;
+  --surface: rgba(20, 23, 30, 0.88);
+  --surface-border: rgba(255, 255, 255, 0.1);
+  --text: #e8ecf2;
+  --text-muted: #98a2b3;
+  --accent: #56b6c2;
+  --danger: #ef6461;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  user-select: none;
+}
+
+#viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 45%, #191d26 0%, #0d0f13 78%);
+  cursor: crosshair;
+}
+
+#viewport.panning {
+  cursor: grabbing;
+}
+
+#marbling-canvas {
+  display: block;
+  box-shadow:
+    0 24px 72px rgba(0, 0, 0, 0.65),
+    0 0 0 1px rgba(255, 255, 255, 0.12);
+  border-radius: 3px;
+  image-rendering: auto;
+  touch-action: none;
+}
+
+#cursor-ring {
+  position: fixed;
+  pointer-events: none;
+  border: 1.5px solid rgba(255, 255, 255, 0.72);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  display: none;
+  z-index: 15;
+}
+
+#hud-top-left {
+  position: fixed;
+  top: 14px;
+  left: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--surface-border);
+  backdrop-filter: blur(10px);
+  z-index: 20;
+  font-size: 12px;
+}
+
+.badge-title {
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text);
+}
+
+.badge-meta {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+#pane-host {
+  position: fixed;
+  top: 14px;
+  right: 16px;
+  width: 288px;
+  max-height: calc(100vh - 28px);
+  overflow-y: auto;
+  z-index: 25;
+}
+
+#toolbar {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--surface-border);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  z-index: 20;
+}
+
+.tool-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 11px;
+  border-radius: 8px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.tool-btn:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+}
+
+.tool-btn.active {
+  background: rgba(86, 182, 194, 0.18);
+  border-color: rgba(86, 182, 194, 0.5);
+  color: #dff8fb;
+}
+
+.tool-kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  opacity: 0.65;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.tool-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--surface-border);
+  margin: 0 4px;
+}
+
+#error-banner {
+  position: fixed;
+  bottom: 72px;
+  left: 16px;
+  max-width: 560px;
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: rgba(45, 16, 18, 0.94);
+  border: 1px solid rgba(239, 100, 97, 0.65);
+  color: #ffd7d6;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  z-index: 40;
+}
+
+#fallback-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(11, 13, 17, 0.96);
+  z-index: 50;
+  padding: 24px;
+}
+
+#fallback-overlay[hidden] {
+  display: none;
+}
+
+.fallback-card {
+  max-width: 560px;
+  padding: 24px 28px;
+  border-radius: 12px;
+  background: #171b24;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  line-height: 1.55;
+}
+
+.fallback-card h2 {
+  margin: 0 0 10px 0;
+  font-size: 18px;
+  color: var(--danger);
+}
+
+.fallback-card p {
+  margin: 0 0 10px 0;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.fallback-card code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+  padding: 2px 5px;
+  border-radius: 4px;
+}

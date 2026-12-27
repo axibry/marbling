@@ -1,0 +1,53 @@
+import { describe, expect, it } from 'vitest';
+import { parseUrlState } from '../sim/urlParams';
+import { boundaryModeToInt, hexToRgbNormalized, viewModeToInt } from '../sim/types';
+
+describe('parseUrlState', () => {
+  it('parses valid query parameters for agent deep-linking', () => {
+    const parsed = parseUrlState(
+      '?preset=channel-obstacle&simRes=512&bcX=inflow&bcY=walled&seed=123&steps=80&view=vorticity&paused=1&tiled=true&damping=0.05&viscosity=0.001&mgpcgIters=6',
+    );
+    expect(parsed.configPatch).toEqual({
+      preset: 'channel-obstacle',
+      simRes: 512,
+      seed: 123,
+      viewMode: 'vorticity',
+      tiledPreview: true,
+      damping: 0.05,
+      viscosity: 0.001,
+      mgpcgIters: 6,
+    });
+    expect(parsed.bcOverride).toEqual({ bcX: 'inflow', bcY: 'walled' });
+    expect(parsed.steps).toBe(80);
+    expect(parsed.paused).toBe(true);
+  });
+
+  it('ignores invalid or out-of-range parameters safely', () => {
+    const parsed = parseUrlState('?preset=bogus&simRes=300&bcX=nope&steps=-5&dt=99&view=nope');
+    expect(parsed.configPatch).toEqual({});
+    expect(parsed.bcOverride).toEqual({});
+    expect(parsed.steps).toBe(0);
+    expect(parsed.paused).toBe(false);
+  });
+});
+
+describe('types helpers', () => {
+  it('maps boundary and view enums consistently with WGSL constants', () => {
+    expect(boundaryModeToInt('periodic')).toBe(0);
+    expect(boundaryModeToInt('walled')).toBe(1);
+    expect(boundaryModeToInt('inflow')).toBe(2);
+
+    expect(viewModeToInt('dye')).toBe(0);
+    expect(viewModeToInt('velocity')).toBe(1);
+    expect(viewModeToInt('vorticity')).toBe(2);
+    expect(viewModeToInt('pressure')).toBe(3);
+    expect(viewModeToInt('divergence')).toBe(4);
+  });
+
+  it('converts 3-digit and 6-digit hex colors', () => {
+    expect(hexToRgbNormalized('#ff0080')[0]).toBeCloseTo(1, 5);
+    expect(hexToRgbNormalized('#ff0080')[1]).toBeCloseTo(0, 5);
+    expect(hexToRgbNormalized('#ff0080')[2]).toBeCloseTo(128 / 255, 5);
+    expect(hexToRgbNormalized('#0f0')).toEqual([0, 1, 0]);
+  });
+});

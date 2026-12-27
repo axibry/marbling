@@ -1,0 +1,158 @@
+# AGENTS.md — Digital Marbling Simulator
+
+Guidance for AI coding agents working in this repository. Keep this file up to date as new milestones, shaders, tools, and environment notes are added.
+
+---
+
+## Project Overview
+
+A WebGPU-based creative 2D digital marbling and turbulent fluid simulator built in TypeScript + Vite + WGSL, replicating Amanda Ghassaei's *Digital Marbling* simulator and extending it with:
+
+- **2D MAC staggered grid** + **Geometric Multigrid V-cycle / MGPCG** Poisson projection (per-axis `Periodic`, `Walled`, `Inflow/Outflow` boundaries + obstacle masks).
+- **Covector / Leapfrog Flow Maps (LFM)** for vortex-preserving velocity dynamics and decoupled high-resolution (`inkRes`) bidirectional flow maps for sharp ink boundaries.
+- **8-channel per-pigment ink layer thickness physics** (`2 × vec4f`) with finite-tray contraction, surface-pressure spreading resistance, and thin-film **Kubelka–Munk** optical shading.
+- **Mixwell cylindrical-tine Reverse-Drift Functions (RDFs)** + hybrid fluid combing + SVG layer importer.
+- **Turbulent & Jovian workflows** (Rayleigh–Taylor buoyancy, Kelvin–Helmholtz zonal shear jets, von Kármán vortex streets behind SDF obstacles).
+
+---
+
+## Repository Structure
+
+```text
+marbling/
+├── AGENTS.md                 # This file
+├── index.html
+├── package.json
+├── tsconfig.json
+├── vite.config.ts
+├── scripts/
+│   └── inspect.ts            # Headless Playwright CLI runner (metrics JSON + PNG dumps)
+└── src/
+    ├── main.ts               # WebGPU bootstrap, URL deep-linking, render loop
+    ├── gpu/
+    │   ├── context.ts        # Adapter/device init, error & WGSL compilation diagnostics
+    │   ├── bufferPool.ts     # Typed storage buffer & ping-pong helpers
+    │   └── compute.ts        # Compute pipeline cache, bind groups, dispatch helpers
+    ├── sim/
+    │   ├── types.ts          # Config, BoundaryMode, ViewMode, RecipeOp, SimMetrics
+    │   ├── prng.ts           # Deterministic Mulberry32 PRNG
+    │   ├── grid.ts           # MAC staggered grid + Multigrid level buffers
+    │   ├── multigrid.ts      # Geometric Multigrid V-cycle & MGPCG Poisson solver
+    │   ├── metrics.ts        # GPU parallel reductions (divergence, energy, enstrophy, NaNs)
+    │   ├── engine.ts         # Top-level SimulationEngine stepping & state controller
+    │   ├── renderer.ts       # Canvas & offscreen COPY_SRC PNG renderer + debug colormaps
+    │   ├── debugApi.ts       # window.__marbling automation & inspection interface
+    │   └── shaders/          # Modular .wgsl compute & render shaders (imported via ?raw)
+    ├── ui/
+    │   ├── pane.ts           # Tweakpane control panel synced with engine state
+    │   ├── toolbar.ts        # Floating canvas tool pill & keyboard shortcuts
+    │   └── viewport.ts       # Square 1:1 tray camera (zoom/pan) & pointer interaction
+    └── tests/                # Vitest unit tests (pure TS math & solver reference checks)
+```
+
+---
+
+## Core Engineering Invariants
+
+1. **Strict `src/sim/` vs. `src/ui/` decoupling:** All simulation state, stepping, recipes, presets, and metrics live in `src/sim/`. The UI (`src/ui/`) only reads state and calls engine methods so headless scripts and `window.__marbling` drive the exact same codepath.
+2. **Storage buffers everywhere for simulation grids:** Do **not** rely on `float32-filterable` textures or `rgba32float` read-write storage textures. Use `storage` buffers (`array<f32>`, `array<vec2f>`, `array<vec4f>`) with explicit indexing and manual bilinear/bicubic interpolation in WGSL. Only use `GPUTexture` for final canvas/PNG presentation.
+3. **MAC staggered grid dimensions** (for a cell-centered grid of size `N × N`, power-of-two `N`):
+   - Cell centers (`p`, `div`, `rhs`, `solid`, `dye`): `N × N`, cell `(i, j)` center is at `(i + 0.5, j + 0.5)` in grid units.
+   - Horizontal velocity `u` (vertical faces): `(N + 1) × N`, face `(i, j)` sits at `(i, j + 0.5)`.
+     - Under `Periodic` X: `u[N, j] == u[0, j]` (wrap index `i % N` for interior logic, keep `(N+1)` layout uniform across boundary modes so shaders stay unified).
+     - Under `Walled` X: `u[0, j] = 0`, `u[N, j] = 0`.
+   - Vertical velocity `v` (horizontal faces): `N × (N + 1)`, face `(i, j)` sits at `(i + 0.5, j)`.
+     - Under `Periodic` Y: `v[i, N] == v[i, 0]`.
+     - Under `Walled` Y: `v[i, 0] = 0`, `v[i, N] = 0`.
+4. **Power-of-two `simRes` and `inkRes`:** Geometric Multigrid halves `N → N/2 → ... → 4`. Keep `simRes` and `inkRes` powers of two (`64`, `128`, `256`, `512`, `1024`, `2048`).
+5. **WGSL uniform alignment:** Always pad uniform structs to 16-byte boundaries (`vec4` / explicit `u32`/`f32` padding) and verify byte offsets match `ArrayBuffer` views in TypeScript.
+6. **Zero silent GPU failures:** Every shader module is compiled through `gpu/context.ts` which logs `getCompilationInfo()` diagnostics, and pipelines/dispatches capture `pushErrorScope` + `uncapturederror` into `window.__marbling.getErrors()`.
+
+---
+
+## Commands
+
+```bash
+npm install                # Install dependencies (includes @tweakpane/core for TS types)
+npm run dev                # Start Vite dev server (default http://localhost:5173)
+npm run build              # TypeScript check + production Vite bundle
+npm run typecheck          # tsc --noEmit
+npm test                   # Fast Vitest unit tests (math, PRNG, Multigrid CPU ref, URL parser)
+npm run test:integration   # End-to-end headless WebGPU tests in Chrome via Playwright
+npm run inspect -- ...     # Headless Playwright inspection CLI (metrics JSON + PNG captures)
+```
+
+### Headless Inspection CLI Examples
+
+```bash
+# Run a preset for 120 deterministic steps, assert invariants, and save PNG views
+npm run inspect -- --preset swirl --simRes 256 --steps 120 --views dye,vorticity,velocity,divergence --out ./debug-out
+
+# Test walled vs periodic boundary divergence
+npm run inspect -- --preset vortex-pair --bcX walled --bcY walled --simRes 256 --steps 60 --out ./debug-out
+
+# Run a custom JSON recipe file
+npm run inspect -- --recipe ./recipes/test.json --views dye,vorticity --out ./debug-out
+```
+
+---
+
+## Browser Automation & Debug API (`window.__marbling`)
+
+When the app is running in any browser (interactive or Playwright), `window.__marbling` exposes:
+
+- **Lifecycle & determinism:**
+  - `pause()`, `resume()`, `isPaused()`, `reset()`, `setSeed(seed: number)`
+  - `await step(count?: number, dt?: number): Promise<SimMetrics>` — deterministic fixed-step advance, awaits GPU queue completion.
+- **Configuration & actions:**
+  - `getConfig()`, `setConfig(patch)` — syncs with Tweakpane.
+  - `loadPreset(name)` — `'swirl' | 'vortex-pair' | 'shear-jet' | 'channel-obstacle'`.
+  - `applyOp(op)` / `runRecipe(ops)` / `exportRecipe()`.
+- **Inspection & capture:**
+  - `await getMetrics(): Promise<SimMetrics>` — returns `{ step, simTime, maxDivergence, meanDivergence, maxSpeed, kineticEnergy, enstrophy, nanCount, fluidCells, lastStepMs, fps, simRes }`.
+  - `await readField(field, rect?): Promise<number[]>` — raw values from `'u' | 'v' | 'p' | 'div' | 'vort' | 'solid' | 'dye'` (plain `number[]` for clean Playwright serialization).
+  - `setViewMode(mode)` — `'dye' | 'velocity' | 'vorticity' | 'pressure' | 'divergence'`.
+  - `await capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number }): Promise<string>` — deterministic offscreen `COPY_SRC` render-target readback as PNG data URL.
+  - `getErrors(): GpuDiagnosticError[]` — all captured WGSL compilation & WebGPU validation errors.
+  - `getAdapterInfo(): GpuAdapterSummary` — adapter description, fallback flag, present mode, limits.
+
+### URL Deep-Link Query Parameters
+
+Open the app with query params to jump straight to a reproducible state:
+
+- `?preset=vortex-pair`
+- `&simRes=256`
+- `&bcX=periodic|walled|inflow` / `&bcY=periodic|walled|inflow`
+- `&seed=42`
+- `&steps=100` (auto-runs `N` deterministic steps on load)
+- `&view=dye|velocity|vorticity|pressure|divergence`
+- `&paused=1`
+- `&tiled=1`
+- `&present=offscreen` (forces offscreen RGBA8 + 2D blit instead of WebGPU swapchain)
+
+---
+
+## Numerical Acceptance Targets (Milestone 1 — Verified)
+
+- `errors.length === 0` (zero WGSL or WebGPU validation errors)
+- `metrics.nanCount === 0`
+- `metrics.maxDivergence < 1e-4` (verified `7.5e-6` to `4.8e-5` across `periodic`, `walled`, and `inflow/walled + obstacle` with bilinear Multigrid + `zero_mean_coarse` nullspace projection + 8-iter GPU-resident MGPCG)
+- Smooth kinetic energy decay under viscosity/damping with no checkerboard pressure blowup.
+
+---
+
+## Attribution & Paper Tracking
+
+- Keep [`REFERENCES.md`](./REFERENCES.md) updated whenever adopting an algorithm or idea from Amanda Ghassaei's blog post or research papers, alongside inline comments in key solver modules.
+
+---
+
+## Environment & WebGPU Gotchas (Verified on Linux VM)
+
+- **Headless Linux Chrome + SwiftShader swapchain quirk:** On headless Linux (Chrome 158) without a hardware Vulkan display, WebGPU compute shaders and offscreen `rgba8unorm` render passes work cleanly under `--enable-unsafe-webgpu --enable-unsafe-swiftshader --ignore-gpu-blocklist --no-sandbox`, **but** calling `canvas.getContext('webgpu').getCurrentTexture()` crashes the headless SwiftShader GPU process (`A valid external Instance reference no longer exists`). `GpuContext.init` therefore automatically switches to `presentMode: 'offscreen'` (offscreen `rgba8unorm` render target + 2D canvas blit) on software fallback adapters or when `?present=offscreen` is passed, while keeping zero-copy WebGPU swapchain on hardware GPUs.
+- **WGSL reserved words:** Avoid WGSL reserved identifiers such as `unorm`, `snorm`, `target`, `ref`, `filter`, `null` in shaders.
+- **Uniform writes inside a single command encoder:** Never overwrite the same `UniformBuffer` multiple times within one `GPUCommandEncoder`; pre-allocate static per-level/per-parity uniform buffers (as in `src/sim/multigrid.ts` and `viscosity`).
+- **`layout: 'auto'` sparse bindings:** Entry points that omit unused `@binding(i)` drop those slots from `getBindGroupLayout(0)`. Pass `null` in unused array positions to `ComputeKernel.dispatch*` so binding indices match exactly.
+- **`f32` MGPCG numerical stability:** On singular all-Neumann/Periodic solves, apply symmetric `zero_mean_coarse` on the `4×4` coarsest level to eliminate constant pressure gauge drift (which otherwise causes `f32` cancellation in `p[i] - p[i-1]`), and guard CG `alpha`/`beta` against `sigma <= 0` and post-convergence roundoff (`rho <= rho0 * 1e-12`).
+- **Tweakpane v4 TypeScript types:** `@tweakpane/core` must be installed in `devDependencies` so `Pane` resolves `addFolder` and `refresh` under `moduleResolution: "bundler"`.
+
