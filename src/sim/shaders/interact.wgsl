@@ -157,31 +157,67 @@ fn palette_color(band: f32) -> vec3<f32> {
 // u_theta(r) = (Gamma / (2*pi*r)) * (1 - exp(-r^2 / a^2))
 fn lamb_oseen_vel(d: vec2<f32>, gamma: f32, a2: f32) -> vec2<f32> {
   let r2 = dot(d, d);
-  let factor = select((1.0 - exp(-r2 / a2)) / r2, 1.0 / a2, r2 < 1e-6);
+  let u = r2 / a2;
+  let factor = select(
+    (1.0 - exp(-u)) / r2,
+    (1.0 - u * (0.5 - u * (0.16666667 - u * 0.04166667))) / a2,
+    u < 0.05,
+  );
   let coeff = (gamma / 6.28318530718) * factor;
   return vec2<f32>(-d.y * coeff, d.x * coeff);
 }
 
 // Closed-form velocity of an infinite 1D periodic row of point vortices spaced by 1 along x
-// (Weiss & McWilliams 1991), written in overflow-free exponential form for full f32 precision.
+// (Weiss & McWilliams 1991), using the cancellation-free half-angle denominator:
+// 1 - 2*e1*cos(s) + e1^2 = (1 - e1)^2 + 4*e1*sin^2(s/2).
 fn periodic_row_vel(dx: f32, dy: f32, gamma: f32) -> vec2<f32> {
   let pi2 = 6.28318530718;
   let t = pi2 * dy;
   let s = pi2 * dx;
-  let e1 = exp(-abs(t));
-  let e2 = e1 * e1;
-  let denom = max(1.0 - 2.0 * e1 * cos(s) + e2, 1e-12);
+  let at = abs(t);
+  let e1 = exp(-at);
+  let oneMinusE1 = select(
+    1.0 - e1,
+    at * (1.0 - at * (0.5 - at * (0.16666667 - at * 0.04166667))),
+    at < 0.05,
+  );
+  let sh = sin(0.5 * s);
+  let denom = max(oneMinusE1 * oneMinusE1 + 4.0 * e1 * sh * sh, 1e-12);
   let sgn = select(1.0, -1.0, t < 0.0);
-  let ux = -0.5 * gamma * sgn * (1.0 - e2) / denom;
+  let ux = -0.5 * gamma * sgn * (oneMinusE1 * (1.0 + e1)) / denom;
   let uy = 0.5 * gamma * (2.0 * e1 * sin(s)) / denom;
   return vec2<f32>(ux, uy);
 }
 
+// Regular k=0 periodic remainder: periodic_row_vel(dx, dy) - point_vortex(dx, dy).
+// Uses the 3-term Laurent expansion of pi*cot(pi*z) - 1/z for r < 0.10 (error < 1.2e-8)
+// to eliminate O(1/r) - O(1/r) catastrophic cancellation under f32 / WGSL fast-trig.
+fn periodic_row_rem(dx: f32, dy: f32, gamma: f32) -> vec2<f32> {
+  let r2 = dx * dx + dy * dy;
+  if (r2 < 0.01) {
+    let dx2 = dx * dx;
+    let dy2 = dy * dy;
+    let z2r = dx2 - dy2;
+    let z2i = 2.0 * dx * dy;
+    let z3r = dx * z2r - dy * z2i;
+    let z3i = dx * z2i + dy * z2r;
+    let z5r = z3r * z2r - z3i * z2i;
+    let z5i = z3r * z2i + z3i * z2r;
+    let c1 = 0.5235987756; // pi / 6
+    let c3 = 0.3445141853; // pi^3 / 90
+    let c5 = 0.3238303543; // pi^5 / 945
+    return vec2<f32>(
+      -gamma * (c1 * dy + c3 * z3i + c5 * z5i),
+      -gamma * (c1 * dx + c3 * z3r + c5 * z5r),
+    );
+  }
+  let row0 = periodic_row_vel(dx, dy, gamma);
+  let pt0 = vec2<f32>(-dy, dx) * (gamma / (6.28318530718 * r2));
+  return row0 - pt0;
+}
+
 // Smooth Lamb-Oseen vortex velocity that respects per-axis periodicity without antipodal jump cuts.
 fn vortex_vel(pos: vec2<f32>, center: vec2<f32>, gamma: f32, a2: f32, perX: bool, perY: bool) -> vec2<f32> {
-  let pi = 3.14159265359;
-  let pi2 = 6.28318530718;
-
   if (!perX && !perY) {
     return lamb_oseen_vel(pos - center, gamma, a2);
   }
@@ -191,32 +227,16 @@ fn vortex_vel(pos: vec2<f32>, center: vec2<f32>, gamma: f32, a2: f32, perX: bool
     let dx = shortest_delta(pos.y - center.y, true);
     let dy = -(pos.x - center.x);
     let d = vec2<f32>(dx, dy);
-    let r2 = dot(d, d);
-    var vRot = lamb_oseen_vel(d, gamma, a2);
-    if (r2 < 1e-4) {
-      vRot += vec2<f32>(-gamma * (pi / 6.0) * dy, -gamma * (pi / 6.0) * dx);
-    } else {
-      let row0 = periodic_row_vel(dx, dy, gamma);
-      let pt0 = vec2<f32>(-dy, dx) * (gamma / (pi2 * r2));
-      vRot += row0 - pt0;
-    }
+    let vRot = lamb_oseen_vel(d, gamma, a2) + periodic_row_rem(dx, dy, gamma);
     return vec2<f32>(-vRot.y, vRot.x);
   }
 
   let dx = shortest_delta(pos.x - center.x, true);
   let dy = select(pos.y - center.y, shortest_delta(pos.y - center.y, true), perY);
   let d = vec2<f32>(dx, dy);
-  let r2 = dot(d, d);
 
   // Smooth Lamb-Oseen core + regular k=0 periodic remainder (cancels 1/r singularity analytically)
-  var vel = lamb_oseen_vel(d, gamma, a2);
-  if (r2 < 1e-4) {
-    vel += vec2<f32>(-gamma * (pi / 6.0) * dy, -gamma * (pi / 6.0) * dx);
-  } else {
-    let row0 = periodic_row_vel(dx, dy, gamma);
-    let pt0 = vec2<f32>(-dy, dx) * (gamma / (pi2 * r2));
-    vel += row0 - pt0;
-  }
+  var vel = lamb_oseen_vel(d, gamma, a2) + periodic_row_rem(dx, dy, gamma);
 
   // Doubly-periodic torus: sum image rows k = +-1, +-2, +-3 (truncation error < 1e-9 << f32 eps)
   if (perY) {
