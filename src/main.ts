@@ -169,11 +169,16 @@ async function bootstrap(): Promise<void> {
       }
     }
 
-    if (!engine.isBusy()) {
+    if (!engine.isBusy() && engine.needsRender()) {
       engine.render();
     }
 
-    if (!metricsPending && !engine.isBusy() && now - lastMetricsTime > 250) {
+    if (
+      !metricsPending &&
+      !engine.isBusy() &&
+      now - lastMetricsTime > 250 &&
+      (!engine.isPaused() || engine.needsDiagnostics())
+    ) {
       refreshDiagnostics();
     }
 

@@ -296,6 +296,8 @@ export class SimulationEngine {
   private interactiveRenderDirty = false;
   private pendingObstacleFinalize = false;
   private destroyed = false;
+  private renderDirty = true;
+  private diagnosticsDirty = true;
 
   private constructor(
     gpu: GpuContext,
@@ -488,7 +490,25 @@ export class SimulationEngine {
     return () => this.configListeners.delete(listener);
   }
 
+  private markStateDirty(): void {
+    this.renderDirty = true;
+    this.diagnosticsDirty = true;
+  }
+
+  markRenderDirty(): void {
+    this.renderDirty = true;
+  }
+
+  needsRender(): boolean {
+    return this.renderDirty;
+  }
+
+  needsDiagnostics(): boolean {
+    return this.diagnosticsDirty;
+  }
+
   private emitConfig(): void {
+    this.markStateDirty();
     const snap = this.getConfig();
     for (const listener of this.configListeners) {
       listener(snap);
@@ -504,7 +524,10 @@ export class SimulationEngine {
   }
 
   pause(): void {
-    this.paused = true;
+    if (!this.paused) {
+      this.paused = true;
+      this.diagnosticsDirty = true;
+    }
   }
 
   resume(): void {
@@ -1039,6 +1062,7 @@ export class SimulationEngine {
 
     this.stepCount++;
     this.simTime += dt;
+    this.markStateDirty();
   }
 
   /**
@@ -1281,6 +1305,9 @@ export class SimulationEngine {
       await this.applyOpUnlocked(op, record);
       i++;
     }
+    if (ops.length > 0) {
+      this.markStateDirty();
+    }
   }
 
   private async applyOpUnlocked(op: RecipeOp, record: boolean): Promise<void> {
@@ -1366,6 +1393,7 @@ export class SimulationEngine {
         this.recipeLog.push(logged);
       }
     }
+    this.markStateDirty();
   }
 
   async runRecipe(ops: RecipeOp[]): Promise<SimMetrics> {
@@ -1398,12 +1426,13 @@ export class SimulationEngine {
       } else {
         this.grid.dye.read.write(nanVal, 0);
       }
+      this.markStateDirty();
       await this.gpu.device.queue.onSubmittedWorkDone();
     });
   }
 
   render(): void {
-    this.renderer.renderToCanvas(
+    const rendered = this.renderer.renderToCanvas(
       this.grid,
       this.config.viewMode,
       this.config.tiledPreview,
@@ -1411,6 +1440,9 @@ export class SimulationEngine {
       this.config.bcY,
       this.config.viewGain,
     );
+    if (rendered) {
+      this.renderDirty = false;
+    }
   }
 
   async capturePNG(opts: { viewMode?: ViewMode; tiled?: boolean; size?: number } = {}): Promise<string> {
@@ -1432,6 +1464,7 @@ export class SimulationEngine {
   }
 
   private async getMetricsUnlocked(): Promise<SimMetrics> {
+    this.diagnosticsDirty = false;
     const snapStep = this.stepCount;
     const snapTime = this.simTime;
     const snapRes = this.grid.n;

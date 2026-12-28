@@ -109,11 +109,11 @@ export class FluidRenderer {
     bcX: BoundaryMode,
     bcY: BoundaryMode,
     gain: number,
-  ): void {
+  ): boolean {
     if (this.gpu.presentMode === 'offscreen' || !this.gpu.context) {
       // On software fallback adapters (e.g., headless SwiftShader), render via offscreen RGBA8 texture
       // and blit to the 2D canvas context without stalling or stacking concurrent readbacks.
-      if (this.offscreenBlitInFlight || !this.gpu.context2d) return;
+      if (this.offscreenBlitInFlight || !this.gpu.context2d) return false;
       const w = Math.max(64, Math.min(this.gpu.canvas.width || 512, 1024));
       const h = Math.max(64, Math.min(this.gpu.canvas.height || 512, 1024));
       this.offscreenBlitInFlight = true;
@@ -131,7 +131,7 @@ export class FluidRenderer {
         .finally(() => {
           this.offscreenBlitInFlight = false;
         });
-      return;
+      return true;
     }
 
     this.writeParams(grid, viewMode, tiled, bcX, bcY, gain);
@@ -152,6 +152,7 @@ export class FluidRenderer {
     pass.draw(3);
     pass.end();
     this.gpu.device.queue.submit([encoder.finish()]);
+    return true;
   }
 
   private async renderOffscreenPixels(
