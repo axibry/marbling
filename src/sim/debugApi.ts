@@ -27,6 +27,8 @@ export interface MarblingDebugApi {
   getMetrics(): Promise<SimMetrics>;
   readField(field: InspectableField, rect?: FieldRect): Promise<number[]>;
   setViewMode(mode: ViewMode): void;
+  refreshColors(style?: 'marbling' | 'suminagashi' | 'jovian'): Promise<void>;
+  refreshDrops(): Promise<void>;
   capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number }): Promise<string>;
   getErrors(): GpuDiagnosticError[];
   clearErrors(): void;
@@ -111,6 +113,18 @@ export function attachDebugApi(
     },
     setViewMode(mode: ViewMode) {
       engine.setViewMode(mode);
+      engine.render();
+      onUiSync();
+    },
+    async refreshColors(style?: 'marbling' | 'suminagashi' | 'jovian') {
+      await engine.refreshColors(style);
+      await engine.gpu.device.queue.onSubmittedWorkDone();
+      engine.render();
+      onUiSync();
+    },
+    async refreshDrops() {
+      await engine.refreshDrops();
+      await engine.gpu.device.queue.onSubmittedWorkDone();
       engine.render();
       onUiSync();
     },

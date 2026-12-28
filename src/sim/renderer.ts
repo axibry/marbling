@@ -2,7 +2,8 @@ import type { GpuContext } from '../gpu/context';
 import { UniformBuffer } from '../gpu/bufferPool';
 import type { MacGrid } from './grid';
 import type { FlowMapSystem } from './flowMap';
-import type { BoundaryMode, ViewMode } from './types';
+import { PALETTE_UNIFORM_BYTES, packPaletteUniform } from './kubelkaMunk';
+import type { BoundaryMode, OpticalMode, PigmentSpec, ViewMode } from './types';
 import { boundaryModeToInt, viewModeToInt } from './types';
 import renderWgsl from './shaders/render.wgsl?raw';
 
@@ -12,6 +13,7 @@ export class FluidRenderer {
   private readonly capturePipeline: GPURenderPipeline;
   private readonly bindGroupLayout: GPUBindGroupLayout;
   private readonly paramsBuf: UniformBuffer;
+  private readonly paletteBuf: UniformBuffer;
   private readonly paramsData = new ArrayBuffer(32);
   private readonly paramsU32 = new Uint32Array(this.paramsData);
   private readonly paramsF32 = new Float32Array(this.paramsData);
@@ -27,6 +29,7 @@ export class FluidRenderer {
     this.capturePipeline = capturePipeline;
     this.bindGroupLayout = canvasPipeline.getBindGroupLayout(0);
     this.paramsBuf = new UniformBuffer(gpu, 'render:params', 32);
+    this.paletteBuf = new UniformBuffer(gpu, 'render:palette', PALETTE_UNIFORM_BYTES);
   }
 
   static async create(gpu: GpuContext): Promise<FluidRenderer> {
@@ -59,6 +62,15 @@ export class FluidRenderer {
     this.bindGroupCache.clear();
   }
 
+  /**
+   * Uploads Kubelka-Munk optical constants for all 8 pigments + paper reflectance + optical mode.
+   * Enables instant live recoloring without re-simulating any fluid or ink fields.
+   */
+  updatePalette(pigments: readonly PigmentSpec[], paperColor: string, opticalMode: OpticalMode): void {
+    const packed = packPaletteUniform(pigments, paperColor, opticalMode);
+    this.paletteBuf.write(packed);
+  }
+
   private getBindGroup(grid: MacGrid, flowMap: FlowMapSystem, pipeline: GPURenderPipeline): GPUBindGroup {
     const key = `${pipeline === this.canvasPipeline ? 'c' : 'o'}:${flowMap.dye.read.id}:${grid.u.read.id}:${grid.v.read.id}:${grid.p.id}:${grid.div.id}:${grid.vort.id}:${grid.solid.id}:${flowMap.psi.read.id}`;
     const cached = this.bindGroupCache.get(key);
@@ -77,6 +89,7 @@ export class FluidRenderer {
         { binding: 6, resource: { buffer: grid.vort.buffer } },
         { binding: 7, resource: { buffer: grid.solid.buffer } },
         { binding: 8, resource: { buffer: flowMap.psi.read.buffer } },
+        { binding: 9, resource: { buffer: this.paletteBuf.buffer } },
       ],
     });
     this.bindGroupCache.set(key, bg);
@@ -115,8 +128,6 @@ export class FluidRenderer {
     gain: number,
   ): boolean {
     if (this.gpu.presentMode === 'offscreen' || !this.gpu.context) {
-      // On software fallback adapters (e.g., headless SwiftShader), render via offscreen RGBA8 texture
-      // and blit to the 2D canvas context without stalling or stacking concurrent readbacks.
       if (this.offscreenBlitInFlight || !this.gpu.context2d) return false;
       const w = Math.max(64, Math.min(this.gpu.canvas.width || 512, 1024));
       const h = Math.max(64, Math.min(this.gpu.canvas.height || 512, 1024));
@@ -222,10 +233,6 @@ export class FluidRenderer {
     return rgba;
   }
 
-  /**
-   * Deterministic offscreen RGBA8 capture via COPY_SRC texture readback.
-   * Avoids blank frames caused by WebGPU swapchain presentation semantics.
-   */
   async capturePNG(
     grid: MacGrid,
     flowMap: FlowMapSystem,
@@ -263,5 +270,6 @@ export class FluidRenderer {
 
   destroy(): void {
     this.paramsBuf.destroy();
+    this.paletteBuf.destroy();
   }
 }

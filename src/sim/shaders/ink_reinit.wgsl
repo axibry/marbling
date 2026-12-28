@@ -23,10 +23,10 @@ struct MapStats {
   reinitCount: u32,      // cumulative reinit events (tile or global) since preset load
   lastReinitTiles: u32,  // how many tiles reinitialized on most recent reinit
   forceGlobal: u32,      // 1u when global reinit should run this step
-  inkNanCount: u32,      // IEEE-754 exponent >= 190u count across ink dye/psi/phi
+  inkNanCount: u32,      // IEEE-754 exponent >= 190u count across ink h0..h7, psi, phi
   hasDirty: u32,         // 1u when at least one tile exceeded reinitThreshold this step
-  pad1: u32,
-  pad2: u32,
+  totalVolBits: u32,     // bitcast<f32> tray-integrated total ink volume (1/M^2) * sum h_k
+  occupiedMask: u32,     // bit k (0..7) = 1 iff any ink cell holds thickness h_k > 1e-4
 };
 
 const INFLOW_EPOCH_BIT: u32 = 0x80000000u;
@@ -37,20 +37,40 @@ const SOLID_EPOCH_BIT: u32 = 0x40000000u;
 @group(0) @binding(2) var<storage, read_write> psi: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read_write> phi: array<vec2<f32>>;
 @group(0) @binding(4) var<storage, read_write> cellEpoch: array<u32>;
-@group(0) @binding(5) var<storage, read_write> tileDist: array<f32>;
+@group(0) @binding(5) var<storage, read_write> tileDist: array<vec2<f32>>; // .x = maxDist, .y = tileVolSum
 @group(0) @binding(6) var<storage, read_write> tileReinit: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> mapStats: MapStats;
-@group(0) @binding(8) var<storage, read> dyeCur: array<vec4<f32>>;
-@group(0) @binding(9) var<storage, read_write> dyeInit: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> dyeCur: array<vec4<f32>>;       // packed 2*M*M (h03, h47)
+@group(0) @binding(9) var<storage, read_write> dyeInit: array<vec4<f32>>; // packed 2*M*M (h03, h47)
 @group(0) @binding(10) var<storage, read_write> tileEpoch: array<u32>;
 
 var<workgroup> wg_maxErr: array<f32, 256>;
+var<workgroup> wg_vol: array<f32, 256>;
 var<workgroup> wg_nan: array<u32, 256>;
+var<workgroup> wg_occ: array<u32, 256>;
 var<workgroup> wg_dirtyTiles: array<u32, 256>;
 var<workgroup> wg_incomplete: array<u32, 256>;
 
 fn is_bad(val: f32) -> bool {
   return ((bitcast<u32>(val) >> 23u) & 0xffu) >= 190u;
+}
+
+fn is_bad_vec4(v: vec4<f32>) -> bool {
+  return is_bad(v.x) || is_bad(v.y) || is_bad(v.z) || is_bad(v.w);
+}
+
+fn ink_occ_mask(h0: vec4<f32>, h1: vec4<f32>) -> u32 {
+  let eps = 1e-4;
+  var mask = 0u;
+  mask |= select(0u, 1u, h0.x > eps);
+  mask |= select(0u, 2u, h0.y > eps);
+  mask |= select(0u, 4u, h0.z > eps);
+  mask |= select(0u, 8u, h0.w > eps);
+  mask |= select(0u, 16u, h1.x > eps);
+  mask |= select(0u, 32u, h1.y > eps);
+  mask |= select(0u, 64u, h1.z > eps);
+  mask |= select(0u, 128u, h1.w > eps);
+  return mask;
 }
 
 fn wrap_f(x: f32, n: f32) -> f32 {
@@ -79,11 +99,8 @@ fn tile_of_tray(p: vec2<f32>) -> u32 {
   return ty * tps + tx;
 }
 
-// Pass 1: Per-tile (16x16) max Eulerian round-trip error ||d_psi(x) + d_phi(x + d_psi(x))|| * simRes + ink NaN count.
-// Evaluating psi -> phi flags the tiles where distorted ink currently lives.
-// Epoch-0 cells always evaluate against immutable-epoch phiBase (never overwritten by local tile reinits);
-// local-epoch cells (ep > 0) evaluate against phi whenever all 4 corner tiles hold ep.
-// Solid cells hold psi == phi == phiBase == 0, yielding exact errCells == 0 without binding solid.
+// Pass 1: Per-tile (16x16) max Eulerian round-trip error ||d_psi(x) + d_phi(x + d_psi(x))|| * simRes,
+// total ink thickness volume sum, and 8-channel ink/map NaN count.
 // Bindings: 0, 1 (phiBase), 2 (psi), 3 (phi), 4 (cellEpoch), 5 (tileDist), 6 (tileReinit), 8 (dyeCur), 10 (tileEpoch) (8 storage buffers)
 @compute @workgroup_size(16, 16)
 fn measure_tile_distortion(
@@ -99,24 +116,29 @@ fn measure_tile_distortion(
   let tps = params.tilesPerSide;
 
   var errCells = 0.0;
+  var volCell = 0.0;
   var bad = 0u;
+  var occ = 0u;
 
   if (i < m && j < m) {
     let cid = j * m + i;
     let dPsi = psi[cid];
     let dPhiSelf = phi[cid];
     let dPhiBaseSelf = phiBase[cid];
-    let dc = dyeCur[cid];
+    let h0 = dyeCur[cid * 2u];
+    let h1 = dyeCur[cid * 2u + 1u];
 
     if (
       is_bad(dPsi.x) || is_bad(dPsi.y) ||
       is_bad(dPhiSelf.x) || is_bad(dPhiSelf.y) ||
       is_bad(dPhiBaseSelf.x) || is_bad(dPhiBaseSelf.y) ||
-      is_bad(dc.r) || is_bad(dc.g) || is_bad(dc.b) || is_bad(dc.a)
+      is_bad_vec4(h0) || is_bad_vec4(h1)
     ) {
       bad = 1u;
     } else {
       let ep = cellEpoch[cid];
+      volCell = dot(max(h0, vec4<f32>(0.0)), vec4<f32>(1.0)) + dot(max(h1, vec4<f32>(0.0)), vec4<f32>(1.0));
+      occ = ink_occ_mask(h0, h1);
       if ((ep & (INFLOW_EPOCH_BIT | SOLID_EPOCH_BIT)) == 0u) {
         if (dPsi.x == 0.0 && dPsi.y == 0.0) {
           let myTile = wid.y * tps + wid.x;
@@ -151,8 +173,6 @@ fn measure_tile_distortion(
             let id01 = iy1 * m + ix0;
             let id11 = iy1 * m + ix1;
 
-            // Exclude solid obstacle corners (tagged with SOLID_EPOCH_BIT) so solid (0, 0) never
-            // bleeds into free-slip fluid phiBase/phi and creates spurious obstacle-border spikes.
             let fluid00 = (cellEpoch[id00] & SOLID_EPOCH_BIT) == 0u;
             let fluid10 = (cellEpoch[id10] & SOLID_EPOCH_BIT) == 0u;
             let fluid01 = (cellEpoch[id01] & SOLID_EPOCH_BIT) == 0u;
@@ -206,14 +226,18 @@ fn measure_tile_distortion(
   }
 
   wg_maxErr[lidx] = errCells;
+  wg_vol[lidx] = volCell;
   wg_nan[lidx] = bad;
+  wg_occ[lidx] = occ;
   workgroupBarrier();
 
   var stride = 128u;
   while (stride > 0u) {
     if (lidx < stride) {
       wg_maxErr[lidx] = max(wg_maxErr[lidx], wg_maxErr[lidx + stride]);
+      wg_vol[lidx] += wg_vol[lidx + stride];
       wg_nan[lidx] += wg_nan[lidx + stride];
+      wg_occ[lidx] |= wg_occ[lidx + stride];
     }
     workgroupBarrier();
     stride >>= 1u;
@@ -222,19 +246,14 @@ fn measure_tile_distortion(
   if (lidx == 0u) {
     let tileId = wid.y * tps + wid.x;
     let maxE = wg_maxErr[0];
-    tileDist[tileId] = maxE;
+    tileDist[tileId] = vec2<f32>(maxE, wg_vol[0]);
     let hardDirty = select(0u, 1u, maxE > params.reinitThreshold);
     let softDirty = select(0u, 8u, maxE > params.reinitThreshold * 0.5);
-    // Bit 0 = dirty set A, bit 1 = dirty set B, bit 2 = closure-incomplete,
-    // bit 3 = hysteresis seed (> 0.5 * threshold), bits 8..31 = tile NaN count
-    atomicStore(&tileReinit[tileId], hardDirty | softDirty | (wg_nan[0] << 8u));
+    atomicStore(&tileReinit[tileId], hardDirty | softDirty | (wg_nan[0] << 8u) | (wg_occ[0] << 24u));
   }
 }
 
 // Pass 1b (localReinit only): Single-workgroup check whether ANY tile crossed reinitThreshold (bit 0).
-// Sets mapStats.hasDirty for zero-cost early-out on quiet frames, and when triggered promotes
-// soft hysteresis tiles (> 0.5 * reinitThreshold, bit 3) into bit 0 so an active eddy bakes
-// cleanly in one epoch instead of fragmenting into concentric 1-step-delayed epoch rings.
 // Bindings: 0, 6 (tileReinit), 7 (mapStats) (2 storage buffers)
 @compute @workgroup_size(256)
 fn seed_hysteresis_tiles(@builtin(local_invocation_id) lid: vec3<u32>) {
@@ -276,11 +295,7 @@ fn seed_hysteresis_tiles(@builtin(local_invocation_id) lid: vec3<u32>) {
   }
 }
 
-// Pass 2 (run alternating passes: flags=0 (A->B), flags=1 (B->A), ..., flags=3 (verify B->A)):
-// Propagates tile dirty bit ONLY across mutable local-epoch (epoch > 0) dyeInit dependencies.
-// Calm epoch-0 cells sample immutable dyeBase, so they never cascade into a whole-tray flood fill.
-// Alternating bit 0 and bit 1 ensures no workgroup ever reads a bit written by another workgroup
-// in the same dispatch (100% deterministic & mirror-symmetric across GPU schedules).
+// Pass 2: Race-free alternating-bit propagation across mutable local-epoch (epoch > 0) dependencies.
 // Bindings: 0, 2 (psi), 3 (phi), 4 (cellEpoch), 6 (tileReinit), 7 (mapStats), 10 (tileEpoch) (6 storage buffers)
 @compute @workgroup_size(16, 16)
 fn propagate_tile_reinit(
@@ -304,7 +319,6 @@ fn propagate_tile_reinit(
   let myTile = wid.y * params.tilesPerSide + wid.x;
   let myDirty = (atomicLoad(&tileReinit[myTile]) & readMask) != 0u;
 
-  // Monotonically carry forward existing dirty bit into the alternate bit slot
   if (lid.x == 0u && lid.y == 0u && myDirty) {
     atomicOr(&tileReinit[myTile], writeMask);
   }
@@ -314,8 +328,6 @@ fn propagate_tile_reinit(
   let mf = f32(m);
   let pos = vec2<f32>((f32(i) + 0.5) / mf, (f32(j) + 0.5) / mf);
 
-  // Backward dependency: if this cell reads mutable dyeInit (ep > 0, non-inflow/non-solid) from a dirty
-  // source tile holding that same epoch, myTile must bake before dyeInit[srcTile] is overwritten.
   if (!myDirty) {
     if (ep != 0u && (ep & (INFLOW_EPOCH_BIT | SOLID_EPOCH_BIT)) == 0u) {
       let srcTile = tile_of_tray(pos + psi[cid]);
@@ -324,8 +336,6 @@ fn propagate_tile_reinit(
       }
     }
   } else if (!isVerify) {
-    // Forward dependency: if myTile currently holds mutable local dyeInit (myTileEp > 0) and is
-    // about to be overwritten, pull any destination tile holding live cells from myTileEp.
     let myTileEp = tileEpoch[myTile];
     if (myTileEp != 0u && (ep & SOLID_EPOCH_BIT) == 0u) {
       let fwd = pos + phi[cid];
@@ -348,50 +358,63 @@ fn propagate_tile_reinit(
   }
 }
 
-// Pass 3: Single-workgroup reduction over all tiles -> updates mapStats & decides local vs global reinit.
-// flags == 0u: full LFM reinit decision + stats update (reads final dirty bit 0, incomplete bit 2, NaN bits 8..31)
-// flags == 1u: NaN-only refresh (updates inkNanCount only; preserves maxDistBits & reinitCount)
-// flags == 2u: Semi-Lagrangian finalize (updates inkNanCount and zeroes maxDistBits, forceGlobal, hasDirty & lastReinitTiles)
+// Pass 3: Single-workgroup reduction over all tiles -> updates mapStats (incl. totalInkVolume).
+// flags == 0u: full LFM reinit decision + stats update
+// flags == 1u: NaN + totalInkVolume refresh (preserves maxDistBits & reinitCount)
+// flags == 2u: Semi-Lagrangian finalize (updates inkNanCount + totalInkVolume; zeroes distortion/reinit flags)
 // Bindings: 0, 5 (tileDist), 6 (tileReinit), 7 (mapStats) (3 storage buffers)
 @compute @workgroup_size(256)
 fn finalize_tile_reinit(@builtin(local_invocation_id) lid: vec3<u32>) {
   let idx = lid.x;
   let numTiles = params.numTiles;
   var maxE = 0.0;
+  var volSum = 0.0;
   var dirtySum = 0u;
   var incompleteSum = 0u;
   var nanSum = 0u;
+  var occMask = 0u;
 
   var t = idx;
   while (t < numTiles) {
-    maxE = max(maxE, tileDist[t]);
+    let ts = tileDist[t];
+    maxE = max(maxE, ts.x);
+    volSum += ts.y;
     let packed = atomicLoad(&tileReinit[t]);
     dirtySum += (packed & 1u);
     incompleteSum += ((packed >> 2u) & 1u);
-    nanSum += (packed >> 8u);
+    nanSum += ((packed >> 8u) & 0x1ffu);
+    occMask |= (packed >> 24u);
     t += 256u;
   }
 
   wg_maxErr[idx] = maxE;
+  wg_vol[idx] = volSum;
   wg_dirtyTiles[idx] = dirtySum;
   wg_incomplete[idx] = select(0u, 1u, incompleteSum > 0u);
   wg_nan[idx] = nanSum;
+  wg_occ[idx] = occMask;
   workgroupBarrier();
 
   var stride = 128u;
   while (stride > 0u) {
     if (idx < stride) {
       wg_maxErr[idx] = max(wg_maxErr[idx], wg_maxErr[idx + stride]);
+      wg_vol[idx] += wg_vol[idx + stride];
       wg_dirtyTiles[idx] += wg_dirtyTiles[idx + stride];
       wg_incomplete[idx] |= wg_incomplete[idx + stride];
       wg_nan[idx] += wg_nan[idx + stride];
+      wg_occ[idx] |= wg_occ[idx + stride];
     }
     workgroupBarrier();
     stride >>= 1u;
   }
 
   if (idx == 0u) {
+    let totalCells = f32(params.inkRes) * f32(params.inkRes);
+    let totalVol = wg_vol[0] / max(totalCells, 1.0);
     mapStats.inkNanCount = wg_nan[0];
+    mapStats.totalVolBits = bitcast<u32>(totalVol);
+    mapStats.occupiedMask = wg_occ[0];
     if (params.flags == 1u) {
       return;
     }
@@ -419,8 +442,7 @@ fn finalize_tile_reinit(@builtin(local_invocation_id) lid: vec3<u32>) {
   }
 }
 
-// Pass 4: Apply adaptive tile or global reinitialization (bakes dyeCur -> dyeInit, resets psi/phi = 0).
-// On global reinit, resets epochs back to 0 so immutable dyeBase becomes the clean reference again.
+// Pass 4: Apply adaptive tile or global reinitialization (bakes 8-channel inkCur -> inkInit, resets psi/phi = 0).
 // Bindings: 0, 2 (psi), 3 (phi), 4 (cellEpoch), 6 (tileReinit), 7 (mapStats), 8 (dyeCur), 9 (dyeInit), 10 (tileEpoch) (8 storage buffers)
 @compute @workgroup_size(16, 16)
 fn apply_tile_reinit(
@@ -452,13 +474,15 @@ fn apply_tile_reinit(
     phi[cid] = vec2<f32>(0.0, 0.0);
     return;
   }
-  dyeInit[cid] = dyeCur[cid];
+  let b = cid * 2u;
+  dyeInit[b] = dyeCur[b];
+  dyeInit[b + 1u] = dyeCur[b + 1u];
   psi[cid] = vec2<f32>(0.0, 0.0);
   phi[cid] = vec2<f32>(0.0, 0.0);
   cellEpoch[cid] = targetEpoch;
 }
 
-// Pass 4b: When forceGlobal != 0, refresh immutable epoch-0 dyeBase (aliased at slot 9) and reset phiBase (slot 1).
+// Pass 4b: When forceGlobal != 0, refresh immutable epoch-0 inkBase (aliased at slot 9) and reset phiBase (slot 1).
 // Bindings: 0, 1 (phiBase), 7 (mapStats), 8 (dyeCur), 9 (dyeBase bound at dyeInit slot) (4 storage buffers)
 @compute @workgroup_size(16, 16)
 fn sync_global_dye_base(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -466,12 +490,13 @@ fn sync_global_dye_base(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.inkRes;
   if (gid.x >= m || gid.y >= m) { return; }
   let cid = gid.y * m + gid.x;
-  // Note: slot 9 (dyeInit) is bound to FlowMapSystem._dyeBase for this dispatch.
-  dyeInit[cid] = dyeCur[cid];
+  let b = cid * 2u;
+  dyeInit[b] = dyeCur[b];
+  dyeInit[b + 1u] = dyeCur[b + 1u];
   phiBase[cid] = vec2<f32>(0.0, 0.0);
 }
 
-// Standalone ink-only NaN check for Semi-Lagrangian mode or out-of-step metrics scan.
+// Standalone ink-only NaN, totalInkVolume & occupiedMask scan for Semi-Lagrangian mode or out-of-step metrics/drop refresh.
 // Bindings: 0, 5 (tileDist), 6 (tileReinit), 8 (dyeCur) (3 storage buffers)
 @compute @workgroup_size(16, 16)
 fn measure_ink_nan_sl(
@@ -485,19 +510,30 @@ fn measure_ink_nan_sl(
   let lidx = lid.y * 16u + lid.x;
 
   var bad = 0u;
+  var occ = 0u;
+  var volCell = 0.0;
   if (i < m && j < m) {
-    let dc = dyeCur[j * m + i];
-    if (is_bad(dc.r) || is_bad(dc.g) || is_bad(dc.b) || is_bad(dc.a)) {
+    let b = (j * m + i) * 2u;
+    let h0 = dyeCur[b];
+    let h1 = dyeCur[b + 1u];
+    if (is_bad_vec4(h0) || is_bad_vec4(h1)) {
       bad = 1u;
+    } else {
+      volCell = dot(max(h0, vec4<f32>(0.0)), vec4<f32>(1.0)) + dot(max(h1, vec4<f32>(0.0)), vec4<f32>(1.0));
+      occ = ink_occ_mask(h0, h1);
     }
   }
+  wg_vol[lidx] = volCell;
   wg_nan[lidx] = bad;
+  wg_occ[lidx] = occ;
   workgroupBarrier();
 
   var stride = 128u;
   while (stride > 0u) {
     if (lidx < stride) {
+      wg_vol[lidx] += wg_vol[lidx + stride];
       wg_nan[lidx] += wg_nan[lidx + stride];
+      wg_occ[lidx] |= wg_occ[lidx + stride];
     }
     workgroupBarrier();
     stride >>= 1u;
@@ -505,7 +541,7 @@ fn measure_ink_nan_sl(
 
   if (lidx == 0u) {
     let tileId = wid.y * params.tilesPerSide + wid.x;
-    tileDist[tileId] = 0.0;
-    atomicStore(&tileReinit[tileId], wg_nan[0] << 8u);
+    tileDist[tileId] = vec2<f32>(0.0, wg_vol[0]);
+    atomicStore(&tileReinit[tileId], (wg_nan[0] << 8u) | (wg_occ[0] << 24u));
   }
 }

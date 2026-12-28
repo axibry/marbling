@@ -91,6 +91,7 @@ async function bootstrap(): Promise<void> {
   const syncAllUi = () => {
     pane.syncFromEngine();
     toolbar.sync();
+    viewport.syncCursorRing();
     updateHud();
   };
 
@@ -101,13 +102,42 @@ async function bootstrap(): Promise<void> {
     const cfg = engine.getConfig();
     const adapterTag = gpu.adapterInfo.isFallbackAdapter ? 'SW' : 'GPU';
     const advTag = cfg.advectionMode === 'lfm' ? 'LFM' : 'SL';
-    hudStatus.textContent = `${cfg.simRes}²/${cfg.inkRes}² · ${advTag} · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
+    const optTag = cfg.opticalMode === 'turbulent' ? 'SoftKM' : 'KM';
+    hudStatus.textContent = `${cfg.simRes}²/${cfg.inkRes}² · ${advTag} · ${optTag} · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
   };
 
   engine.onConfigChange(() => {
     pane.syncFromEngine();
     toolbar.sync();
+    viewport.syncCursorRing();
     updateHud();
+  });
+
+  const statusNotice = document.getElementById('status-notice');
+  let noticeTimer: number | null = null;
+  const showNotice = (msg: string) => {
+    if (!statusNotice) return;
+    if (noticeTimer !== null) {
+      window.clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    if (!msg) {
+      statusNotice.hidden = true;
+      statusNotice.textContent = '';
+      return;
+    }
+    statusNotice.textContent = msg;
+    statusNotice.hidden = false;
+    noticeTimer = window.setTimeout(() => {
+      statusNotice.hidden = true;
+      statusNotice.textContent = '';
+      noticeTimer = null;
+    }, 4500);
+  };
+
+  engine.onNotice((msg) => {
+    showNotice(msg);
+    viewport.syncCursorRing();
   });
 
   attachDebugApi(engine, syncAllUi);
@@ -136,6 +166,7 @@ async function bootstrap(): Promise<void> {
       .then((m) => {
         lastDiagVersion = versionSnap;
         pane.updateDiagnostics(m);
+        viewport.syncCursorRing();
       })
       .catch(() => {})
       .finally(() => {

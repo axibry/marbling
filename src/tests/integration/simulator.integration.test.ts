@@ -396,8 +396,17 @@ describe('WebGPU Digital Marbling integration suite', () => {
       'simRes=64&inkRes=64&dt=0.05&inflowSpeed=-0.45&paused=1',
     );
     try {
-      // Wait past one 4 Hz diagnostics refresh to ensure Tweakpane never clamps out-of-range URL params
-      await page.waitForTimeout(350);
+      // Wait for the initial diagnostics refresh to complete and verify Tweakpane never clamps out-of-range URL params
+      await page.waitForFunction(
+        () => {
+          const rows = Array.from(document.querySelectorAll('.tp-lblv'));
+          const keRow = rows.find((el) => el.textContent?.includes('Kinetic E'));
+          const val = parseFloat(keRow?.querySelector('input')?.value ?? '0');
+          return Number.isFinite(val) && val > 0.01;
+        },
+        undefined,
+        { timeout: 5000 },
+      );
       const urlCfg = await page.evaluate(() => window.__marbling!.getConfig());
       expect(urlCfg.dt).toBeCloseTo(0.05, 6);
       expect(urlCfg.inflowSpeed).toBeCloseTo(-0.45, 6);
@@ -581,14 +590,27 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(replayCheck.thirdRecipeLen).toBe(replayCheck.recipeLen);
 
       // Unpaused determinism & concurrency: let rAF actively step first, then runRecipe + resize + readbacks
-      const unpausedCheck = await page.evaluate(async () => {
+      const pausedM = await page.evaluate(async () => {
         window.__marbling!.pause();
-        const pausedM = await window.__marbling!.runRecipe([
+        const m = await window.__marbling!.runRecipe([
           { type: 'preset', name: 'swirl' },
           { type: 'step', count: 8 },
         ]);
         window.__marbling!.resume();
-        await new Promise((r) => setTimeout(r, 120));
+        return m;
+      });
+      // Wait deterministically until the live rAF loop advances at least one step past step 8
+      await page.waitForFunction(
+        () => {
+          const rows = Array.from(document.querySelectorAll('.tp-lblv'));
+          const stepRow = rows.find((el) => el.textContent?.includes('Step') && !el.textContent?.includes('Step ms'));
+          const stepVal = parseInt(stepRow?.querySelector('input')?.value ?? '0', 10);
+          return Number.isFinite(stepVal) && stepVal > 8;
+        },
+        undefined,
+        { timeout: 10000 },
+      );
+      const unpausedCheck = await page.evaluate(async (expectedPausedM) => {
         const liveM = await window.__marbling!.runRecipe([
           { type: 'preset', name: 'swirl' },
           { type: 'step', count: 8 },
@@ -600,8 +622,8 @@ describe('WebGPU Digital Marbling integration suite', () => {
           window.__marbling!.readField('p', { x: 0, y: 0, width: 4, height: 4 }),
         ]);
         window.__marbling!.pause();
-        return { pausedM, liveM, mResize, pLen: pSample.length };
-      });
+        return { pausedM: expectedPausedM, liveM, mResize, pLen: pSample.length };
+      }, pausedM);
       expect(unpausedCheck.liveM.step).toBe(8);
       expect(unpausedCheck.liveM.kineticEnergy).toBeCloseTo(unpausedCheck.pausedM.kineticEnergy, 5);
       expect(unpausedCheck.mResize.simRes).toBe(128);
@@ -625,7 +647,9 @@ describe('WebGPU Digital Marbling integration suite', () => {
         { viewport: { width: 390, height: 844 } },
       );
       try {
-        await page.waitForTimeout(100);
+        await page.evaluate(
+          () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+        );
         const m = await page.evaluate(() => {
           const vw = window.innerWidth;
           const vh = window.innerHeight;
@@ -650,7 +674,10 @@ describe('WebGPU Digital Marbling integration suite', () => {
 
         // Landscape mobile (844x390)
         await page.setViewportSize({ width: 844, height: 390 });
-        await page.waitForTimeout(100);
+        await page.waitForFunction(() => window.innerWidth === 844 && window.innerHeight === 390);
+        await page.evaluate(
+          () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+        );
         const land = await page.evaluate(() => {
           const vw = window.innerWidth;
           const vh = window.innerHeight;
@@ -675,8 +702,12 @@ describe('WebGPU Digital Marbling integration suite', () => {
     // 2. Desktop short viewport, Space-key focus guards, 2x2 cross-seam & cursor ring, segment dye, and multi-touch + lostpointercapture
     const page = sharedPage;
     try {
+      await page.bringToFront();
       await page.setViewportSize({ width: 1024, height: 480 });
-      await page.waitForTimeout(100);
+      await page.waitForFunction(() => window.innerWidth === 1024 && window.innerHeight === 480);
+      await page.evaluate(
+        () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+      );
       const shortLayout = await page.evaluate(() => {
         const vw = window.innerWidth;
         const vh = window.innerHeight;
@@ -692,7 +723,10 @@ describe('WebGPU Digital Marbling integration suite', () => {
 
       // Keyboard-focused Reset button + Space must NOT trigger Reset
       await page.setViewportSize({ width: 1280, height: 800 });
-      await page.waitForTimeout(80);
+      await page.waitForFunction(() => window.innerWidth === 1280 && window.innerHeight === 800);
+      await page.evaluate(
+        () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+      );
       await page.evaluate(async () => {
         await window.__marbling!.reset();
         await window.__marbling!.step(5);
@@ -702,7 +736,9 @@ describe('WebGPU Digital Marbling integration suite', () => {
       });
       await page.keyboard.down('Space');
       await page.keyboard.up('Space');
-      await page.waitForTimeout(50);
+      await page.evaluate(
+        () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+      );
       expect(await page.evaluate(async () => (await window.__marbling!.getMetrics()).step)).toBe(5);
 
       // Focused Tweakpane checkbox (2x2 Tiled) + Space must NOT toggle tiledPreview
@@ -715,7 +751,9 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(checkboxSafe).toBe(true);
       await page.keyboard.down('Space');
       await page.keyboard.up('Space');
-      await page.waitForTimeout(40);
+      await page.evaluate(
+        () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+      );
       expect(await page.evaluate(() => window.__marbling!.getConfig().tiledPreview)).toBe(false);
 
       // Cursor ring diameter halves when tiledPreview toggles from false to true
@@ -742,7 +780,6 @@ describe('WebGPU Digital Marbling integration suite', () => {
       });
       await page.click('[data-tool-id="obstacle"]');
       await page.mouse.click(rect.left + rect.width * 0.75, rect.top + rect.height * 0.75);
-      await page.waitForTimeout(80);
       const tiledPoint = await page.evaluate(async () => {
         const center = await window.__marbling!.readField('solid', { x: 32, y: 32, width: 1, height: 1 });
         const wrongSpot = await window.__marbling!.readField('solid', { x: 48, y: 16, width: 1, height: 1 });
@@ -760,7 +797,6 @@ describe('WebGPU Digital Marbling integration suite', () => {
       await page.mouse.down();
       await page.mouse.move(rect.left + rect.width * 0.54, rect.top + rect.height * 0.75, { steps: 1 });
       await page.mouse.up();
-      await page.waitForTimeout(100);
       const seamSides = await page.evaluate(async () => {
         const rightEdge = await window.__marbling!.readField('solid', { x: 62, y: 32, width: 1, height: 1 });
         const leftEdge = await window.__marbling!.readField('solid', { x: 2, y: 32, width: 1, height: 1 });
@@ -820,7 +856,6 @@ describe('WebGPU Digital Marbling integration suite', () => {
         fire('pointerdown', 3, 0.2, 0.8);
         fire('pointerup', 3, 0.2, 0.8);
       });
-      await page.waitForTimeout(100);
       const touchCheck = await page.evaluate(async () => {
         const primary = await window.__marbling!.readField('solid', { x: 18, y: 32, width: 1, height: 1 });
         const midpoint = await window.__marbling!.readField('solid', { x: 32, y: 32, width: 1, height: 1 });
@@ -868,7 +903,6 @@ describe('WebGPU Digital Marbling integration suite', () => {
         // Switch tool to Stir synchronously while the GPU op batch is still in flight
         window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', bubbles: true }));
       });
-      await page.waitForTimeout(150);
       const toolSwitchCheck = await page.evaluate(async () => {
         const topEnd = await window.__marbling!.readField('solid', { x: 38, y: 50, width: 1, height: 1 });
         const recipe = window.__marbling!.exportRecipe();

@@ -4,20 +4,26 @@ import { fileURLToPath } from 'node:url';
 import {
   VALID_ADVECTION_MODES,
   VALID_BOUNDARY_MODES,
+  VALID_DROP_MODES,
   VALID_INK_RES,
+  VALID_OPTICAL_MODES,
   VALID_PRESETS,
   VALID_SIM_RES,
   VALID_VIEW_MODES,
   defaultMaxDivergenceLimit,
   isValidAdvectionMode,
   isValidBoundaryMode,
+  isValidDropMode,
   isValidInkRes,
+  isValidOpticalMode,
   isValidPreset,
   isValidSimRes,
   isValidViewMode,
   type AdvectionMode,
   type BoundaryMode,
+  type DropMode,
   type InkRes,
+  type OpticalMode,
   type PresetName,
   type RecipeOp,
   type SimRes,
@@ -34,6 +40,11 @@ interface CliArgs {
   reinitThreshold?: number;
   localReinit?: boolean;
   buoyancy?: number;
+  optical?: OpticalMode;
+  dropMode?: DropMode;
+  numDrops?: number;
+  dropRadius?: number;
+  surfacePressure?: number;
   bcX?: BoundaryMode;
   bcY?: BoundaryMode;
   steps: number;
@@ -132,6 +143,46 @@ export function parseCli(argv: string[]): CliArgs {
         args.buoyancy = val;
         break;
       }
+      case '--optical': {
+        const val = requireValue(flag, ++i);
+        if (!isValidOpticalMode(val)) {
+          throw new Error(`Invalid --optical "${val}". Expected one of: ${VALID_OPTICAL_MODES.join(', ')}`);
+        }
+        args.optical = val;
+        break;
+      }
+      case '--dropMode': {
+        const val = requireValue(flag, ++i);
+        if (!isValidDropMode(val)) {
+          throw new Error(`Invalid --dropMode "${val}". Expected one of: ${VALID_DROP_MODES.join(', ')}`);
+        }
+        args.dropMode = val;
+        break;
+      }
+      case '--numDrops': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isInteger(val) || val < 1 || val > 512) {
+          throw new Error(`Invalid --numDrops "${val}". Expected an integer in [1, 512].`);
+        }
+        args.numDrops = val;
+        break;
+      }
+      case '--dropRadius': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isFinite(val) || val <= 0 || val > 0.45) {
+          throw new Error(`Invalid --dropRadius "${val}". Expected a number in (0, 0.45].`);
+        }
+        args.dropRadius = val;
+        break;
+      }
+      case '--surfacePressure': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isFinite(val) || val < 0 || val > 20) {
+          throw new Error(`Invalid --surfacePressure "${val}". Expected a number in [0, 20].`);
+        }
+        args.surfacePressure = val;
+        break;
+      }
       case '--bcX': {
         const val = requireValue(flag, ++i);
         if (!isValidBoundaryMode(val)) {
@@ -226,6 +277,11 @@ async function main(): Promise<void> {
       ...(cli.reinitThreshold !== undefined ? { reinitThreshold: String(cli.reinitThreshold) } : {}),
       ...(cli.localReinit !== undefined ? { localReinit: cli.localReinit ? '1' : '0' } : {}),
       ...(cli.buoyancy !== undefined ? { buoyancy: String(cli.buoyancy) } : {}),
+      ...(cli.optical ? { optical: cli.optical } : {}),
+      ...(cli.dropMode ? { dropMode: cli.dropMode } : {}),
+      ...(cli.numDrops !== undefined ? { numDrops: String(cli.numDrops) } : {}),
+      ...(cli.dropRadius !== undefined ? { dropRadius: String(cli.dropRadius) } : {}),
+      ...(cli.surfacePressure !== undefined ? { surfacePressure: String(cli.surfacePressure) } : {}),
       ...(cli.bcX ? { bcX: cli.bcX } : {}),
       ...(cli.bcY ? { bcY: cli.bcY } : {}),
       ...(cli.tiled ? { tiled: '1' } : {}),

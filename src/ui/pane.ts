@@ -1,6 +1,6 @@
 import { Pane } from 'tweakpane';
 import type { SimulationEngine } from '../sim/engine';
-import type { SimConfig, SimMetrics } from '../sim/types';
+import { clonePigments, type SimConfig, type SimMetrics } from '../sim/types';
 
 export interface PaneController {
   syncFromEngine(): void;
@@ -20,12 +20,20 @@ export function createControlPane(
 
   const state: SimConfig = engine.getConfig();
   const initTps = Math.max(1, state.inkRes >> 4);
+  const paletteEdit = {
+    slot: 0,
+    color: state.pigments[0]?.color ?? '#174b78',
+    opacity: state.pigments[0]?.opacity ?? 0.65,
+    density: state.pigments[0]?.density ?? 0.0,
+    surfactant: state.pigments[0]?.surfactant ?? 1.0,
+  };
   const diag = {
     step: 0,
     fps: 60,
     stepMs: 0,
     maxDiv: '0.00e+0',
     ke: '0.0000',
+    inkVol: '0.0000',
     mapErr: '0.000',
     reinits: 0,
     reinitTiles: `0/${initTps * initTps}`,
@@ -41,6 +49,28 @@ export function createControlPane(
     });
   };
 
+  const syncPaletteEditFromState = () => {
+    const idx = Math.max(0, Math.min(7, paletteEdit.slot));
+    const p = state.pigments[idx];
+    if (!p) return;
+    paletteEdit.color = p.color;
+    paletteEdit.opacity = p.opacity;
+    paletteEdit.density = p.density;
+    paletteEdit.surfactant = p.surfactant;
+  };
+
+  const updateSelectedPigment = (patch: Partial<{ color: string; opacity: number; density: number; surfactant: number }>) => {
+    if (syncing) return;
+    const next = clonePigments(engine.getConfig().pigments);
+    const idx = Math.max(0, Math.min(7, paletteEdit.slot));
+    const target = { ...next[idx], ...patch };
+    if (patch.color !== undefined) {
+      delete target.rgb;
+    }
+    next[idx] = target;
+    applyPatch({ pigments: next });
+  };
+
   // --- Preset & Domain ---
   const domainFolder = pane.addFolder({ title: 'Domain & Preset', expanded: true });
   domainFolder
@@ -48,6 +78,7 @@ export function createControlPane(
       label: 'Preset',
       options: {
         Swirl: 'swirl',
+        'Stone (Drops)': 'stone',
         'Vortex Pair': 'vortex-pair',
         'Shear Jet': 'shear-jet',
         'Channel Obstacle': 'channel-obstacle',
@@ -114,8 +145,147 @@ export function createControlPane(
     .addBinding(state, 'inflowSpeed', { label: 'Inflow U', min: 0, max: 2.0, step: 0.05 })
     .on('change', (ev) => applyPatch({ inflowSpeed: ev.value }));
 
+  // --- Ink Drops & Suminagashi ---
+  const dropFolder = pane.addFolder({ title: 'Ink Drops & Suminagashi', expanded: true });
+  dropFolder
+    .addBinding(state, 'dropMode', {
+      label: 'Drop Mode',
+      options: {
+        'Physics (Poisson)': 'physics',
+        'Analytic (Jaffer)': 'analytic',
+      },
+    })
+    .on('change', (ev) => applyPatch({ dropMode: ev.value }));
+
+  dropFolder
+    .addBinding(state, 'numDrops', { label: 'Num Drops', min: 1, max: 200, step: 1 })
+    .on('change', (ev) => applyPatch({ numDrops: ev.value }));
+
+  dropFolder
+    .addBinding(state, 'dropRadius', { label: 'Drop Radius', min: 0.01, max: 0.2, step: 0.005 })
+    .on('change', (ev) => applyPatch({ dropRadius: ev.value }));
+
+  dropFolder
+    .addBinding(state, 'dropThickness', { label: 'Thickness', min: 0.1, max: 2.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ dropThickness: ev.value }));
+
+  dropFolder
+    .addBinding(state, 'dropSurfactant', { label: 'Surfactant', min: 0.1, max: 3.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ dropSurfactant: ev.value }));
+
+  dropFolder
+    .addBinding(state, 'surfacePressure', { label: 'Surf Pressure', min: 0, max: 4.0, step: 0.1 })
+    .on('change', (ev) => applyPatch({ surfacePressure: ev.value }));
+
+  dropFolder
+    .addBinding(state, 'suminagashiRings', { label: 'Sumi Rings', min: 1, max: 12, step: 1 })
+    .on('change', (ev) => applyPatch({ suminagashiRings: ev.value }));
+
+  dropFolder.addButton({ title: 'Refresh drops' }).on('click', () => {
+    void engine.refreshDrops().then(() => {
+      engine.render();
+      syncFromEngine();
+    });
+  });
+
+  dropFolder.addButton({ title: 'Clear Ink' }).on('click', () => {
+    void engine.applyOp({ type: 'clear-ink' }).then(() => {
+      engine.render();
+      syncFromEngine();
+    });
+  });
+
+  // --- Pigments & Palette (Live Kubelka-Munk Recoloring) ---
+  const paletteFolder = pane.addFolder({ title: 'Pigments & Palette', expanded: false });
+  paletteFolder
+    .addBinding(state, 'paperColor', { label: 'Paper Color' })
+    .on('change', (ev) => applyPatch({ paperColor: ev.value }));
+
+  paletteFolder
+    .addBinding(state, 'numColors', { label: 'Num Colors', min: 1, max: 8, step: 1 })
+    .on('change', (ev) => applyPatch({ numColors: ev.value }));
+
+  paletteFolder
+    .addBinding(state, 'activePigment', {
+      label: 'Active Ink',
+      options: {
+        'Auto Cycle': -1,
+        'Pigment 1': 0,
+        'Pigment 2': 1,
+        'Pigment 3': 2,
+        'Pigment 4': 3,
+        'Pigment 5': 4,
+        'Pigment 6': 5,
+        'Pigment 7': 6,
+        'Pigment 8': 7,
+      },
+    })
+    .on('change', (ev) => {
+      if (syncing) return;
+      if (ev.value >= 0) {
+        paletteEdit.slot = ev.value;
+        syncing = true;
+        syncPaletteEditFromState();
+        paletteFolder.refresh();
+        syncing = false;
+      }
+      applyPatch({ activePigment: ev.value });
+    });
+
+  paletteFolder
+    .addBinding(paletteEdit, 'slot', {
+      label: 'Edit Slot',
+      options: {
+        'Pigment 1': 0,
+        'Pigment 2': 1,
+        'Pigment 3': 2,
+        'Pigment 4': 3,
+        'Pigment 5': 4,
+        'Pigment 6': 5,
+        'Pigment 7': 6,
+        'Pigment 8': 7,
+      },
+    })
+    .on('change', () => {
+      if (syncing) return;
+      syncing = true;
+      syncPaletteEditFromState();
+      paletteFolder.refresh();
+      syncing = false;
+    });
+
+  paletteFolder
+    .addBinding(paletteEdit, 'color', { label: 'Ink Color' })
+    .on('change', (ev) => updateSelectedPigment({ color: ev.value }));
+
+  paletteFolder
+    .addBinding(paletteEdit, 'opacity', { label: 'Opacity', min: 0, max: 1, step: 0.02 })
+    .on('change', (ev) => updateSelectedPigment({ opacity: ev.value }));
+
+  paletteFolder
+    .addBinding(paletteEdit, 'density', { label: 'Density', min: -2, max: 2, step: 0.1 })
+    .on('change', (ev) => updateSelectedPigment({ density: ev.value }));
+
+  paletteFolder
+    .addBinding(paletteEdit, 'surfactant', { label: 'Ink Ox-Gall', min: 0.1, max: 3.0, step: 0.05 })
+    .on('change', (ev) => updateSelectedPigment({ surfactant: ev.value }));
+
+  paletteFolder.addButton({ title: 'Refresh colors' }).on('click', () => {
+    void engine.refreshColors('marbling').then(() => {
+      engine.render();
+      syncFromEngine();
+    });
+  });
+
+  paletteFolder.addButton({ title: 'Suminagashi Ink' }).on('click', () => {
+    void engine.refreshColors('suminagashi').then(() => {
+      engine.render();
+      syncFromEngine();
+    });
+  });
+
   // --- Fluid Physics & Flow Maps ---
-  const physFolder = pane.addFolder({ title: 'Fluid Solver', expanded: true });
+  const physFolder = pane.addFolder({ title: 'Fluid Solver', expanded: false });
   physFolder
     .addBinding(state, 'advectionMode', {
       label: 'Advection',
@@ -183,6 +353,7 @@ export function createControlPane(
       label: 'View',
       options: {
         Dye: 'dye',
+        Thickness: 'thickness',
         'Show Disp': 'displacement',
         Velocity: 'velocity',
         Vorticity: 'vorticity',
@@ -191,6 +362,16 @@ export function createControlPane(
       },
     })
     .on('change', (ev) => applyPatch({ viewMode: ev.value }));
+
+  viewFolder
+    .addBinding(state, 'opticalMode', {
+      label: 'Optical',
+      options: {
+        'Marbling (Sharp K–M)': 'marbling',
+        'Turbulent (Soft K–M)': 'turbulent',
+      },
+    })
+    .on('change', (ev) => applyPatch({ opticalMode: ev.value }));
 
   viewFolder
     .addBinding(state, 'viewGain', { label: 'Gain', min: 0.1, max: 5.0, step: 0.1 })
@@ -216,6 +397,7 @@ export function createControlPane(
   diagFolder.addBinding(diag, 'stepMs', { label: 'Step ms', readonly: true, format: (v) => v.toFixed(2) });
   diagFolder.addBinding(diag, 'maxDiv', { label: 'Max |∇·u|', readonly: true });
   diagFolder.addBinding(diag, 'ke', { label: 'Kinetic E', readonly: true });
+  diagFolder.addBinding(diag, 'inkVol', { label: 'Ink Volume', readonly: true });
   diagFolder.addBinding(diag, 'mapErr', { label: 'Map Err', readonly: true });
   diagFolder.addBinding(diag, 'reinits', { label: 'Reinits', readonly: true, format: (v) => v.toFixed(0) });
   diagFolder.addBinding(diag, 'reinitTiles', { label: 'Reinit Tiles', readonly: true });
@@ -224,6 +406,7 @@ export function createControlPane(
   const syncFromEngine = () => {
     syncing = true;
     Object.assign(state, engine.getConfig());
+    syncPaletteEditFromState();
     pane.refresh();
     syncing = false;
   };
@@ -236,6 +419,7 @@ export function createControlPane(
     diag.stepMs = m.lastStepMs;
     diag.maxDiv = m.maxDivergence.toExponential(2);
     diag.ke = m.kineticEnergy.toFixed(4);
+    diag.inkVol = m.totalInkVolume.toFixed(4);
     diag.mapErr = m.maxMapDistortion.toFixed(3);
     diag.reinits = m.inkReinitCount;
     diag.reinitTiles = `${m.lastReinitTiles}/${totalTiles}`;

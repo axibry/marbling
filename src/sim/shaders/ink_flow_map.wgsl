@@ -35,11 +35,28 @@ const SOLID_EPOCH_BIT: u32 = 0x40000000u;
 @group(0) @binding(12) var<storage, read> dye_base: array<vec4<f32>>;
 @group(0) @binding(13) var<storage, read_write> phi_base_rw: array<vec2<f32>>;
 
-fn read_ref_dye(idx: u32, useBase: bool) -> vec4<f32> {
+struct Ink8 {
+  h0: vec4<f32>,
+  h1: vec4<f32>,
+};
+
+fn read_ref_ink(idx: u32, useBase: bool) -> Ink8 {
+  let b = idx * 2u;
   if (useBase) {
-    return dye_base[idx];
+    return Ink8(dye_base[b], dye_base[b + 1u]);
   }
-  return dye_in[idx];
+  return Ink8(dye_in[b], dye_in[b + 1u]);
+}
+
+fn read_in_ink(idx: u32) -> Ink8 {
+  let b = idx * 2u;
+  return Ink8(dye_in[b], dye_in[b + 1u]);
+}
+
+fn write_out_ink(idx: u32, v: Ink8) {
+  let b = idx * 2u;
+  dye_out[b] = v.h0;
+  dye_out[b + 1u] = v.h1;
 }
 
 fn wrap_f(x: f32, n: f32) -> f32 {
@@ -210,12 +227,12 @@ fn trace_rk4_tray(pos: vec2<f32>, dtSigned: f32) -> vec2<f32> {
   return pos + (dtSigned / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
 }
 
-fn inflow_band_dye(coord01: f32, periodic: bool) -> vec4<f32> {
+fn inflow_band_ink(coord01: f32, periodic: bool) -> Ink8 {
   let c = select(clamp(coord01, 0.0, 1.0), wrap_f(coord01, 1.0), periodic);
   let band = step(0.5, fract(c * 8.0));
-  let cA = vec3<f32>(0.11, 0.30, 0.48);
-  let cB = vec3<f32>(0.93, 0.67, 0.28);
-  return vec4<f32>(mix(cA, cB, band), 0.5);
+  // Alternating pigment 0 and pigment 1 streams at rich optical thickness h = 2.0
+  let h0 = vec4<f32>((1.0 - band) * 2.0, band * 2.0, 0.0, 0.0);
+  return Ink8(h0, vec4<f32>(0.0));
 }
 
 // Advect backward ink displacement map d_psi(x) = psi(x) - x by one RK4 backward step.
@@ -501,9 +518,9 @@ fn ink_advect_phi(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
-// Reconstruct display dye at inkRes from immutable dye_base (epoch 0) or mutable dyeInit (local epochs > 0)
+// Reconstruct 8-channel ink thickness at inkRes from immutable inkBase (epoch 0) or mutable inkInit (local epochs > 0)
 // via clamped Catmull-Rom bicubic sampling at x + d_psi(x).
-// Bindings: 0, 3 (solid), 5 (psi_in), 7 (epoch_in), 9 (dyeInit), 10 (dye_out), 11 (tileEpoch), 12 (dyeBase) (7 storage buffers)
+// Bindings: 0, 3 (solid), 5 (psi_in), 7 (epoch_in), 9 (inkInit), 10 (ink_out), 11 (tileEpoch), 12 (inkBase) (7 storage buffers)
 @compute @workgroup_size(8, 8)
 fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.inkRes;
@@ -516,7 +533,7 @@ fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pos = vec2<f32>((f32(i) + 0.5) / mf, (f32(j) + 0.5) / mf);
 
   if (is_solid_tray(pos.x, pos.y)) {
-    dye_out[cid] = dye_base[cid];
+    write_out_ink(cid, read_ref_ink(cid, true));
     return;
   }
 
@@ -526,7 +543,7 @@ fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
     let isYAxis = (ep & 1u) != 0u;
     let perTangential = select(params.bcY == 0u, params.bcX == 0u, isYAxis);
     let entryCoord = select(pos.y + d.y, pos.x + d.x, isYAxis);
-    dye_out[cid] = inflow_band_dye(entryCoord, perTangential);
+    write_out_ink(cid, inflow_band_ink(entryCoord, perTangential));
     return;
   }
 
@@ -569,27 +586,35 @@ fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wx = catmull_weights(tx);
     let wy = catmull_weights(ty);
 
-    let c00 = read_ref_dye(id00, useBase);
-    let c10 = read_ref_dye(id10, useBase);
-    let c01 = read_ref_dye(id01, useBase);
-    let c11 = read_ref_dye(id11, useBase);
-    let cMin = min(min(c00, c10), min(c01, c11));
-    let cMax = max(max(c00, c10), max(c01, c11));
+    let c00 = read_ref_ink(id00, useBase);
+    let c10 = read_ref_ink(id10, useBase);
+    let c01 = read_ref_ink(id01, useBase);
+    let c11 = read_ref_ink(id11, useBase);
+    let min0 = min(min(c00.h0, c10.h0), min(c01.h0, c11.h0));
+    let max0 = max(max(c00.h0, c10.h0), max(c01.h0, c11.h0));
+    let min1 = min(min(c00.h1, c10.h1), min(c01.h1, c11.h1));
+    let max1 = max(max(c00.h1, c10.h1), max(c01.h1, c11.h1));
 
-    var val = vec4<f32>(0.0);
+    var val0 = vec4<f32>(0.0);
+    var val1 = vec4<f32>(0.0);
     for (var b = 0; b < 4; b++) {
-      let rowVal =
-        wx.x * read_ref_dye(idx_cell(ix[0], iy[b], m), useBase) +
-        wx.y * read_ref_dye(idx_cell(ix[1], iy[b], m), useBase) +
-        wx.z * read_ref_dye(idx_cell(ix[2], iy[b], m), useBase) +
-        wx.w * read_ref_dye(idx_cell(ix[3], iy[b], m), useBase);
-      val += wy[b] * rowVal;
+      let k0 = read_ref_ink(idx_cell(ix[0], iy[b], m), useBase);
+      let k1 = read_ref_ink(idx_cell(ix[1], iy[b], m), useBase);
+      let k2 = read_ref_ink(idx_cell(ix[2], iy[b], m), useBase);
+      let k3 = read_ref_ink(idx_cell(ix[3], iy[b], m), useBase);
+      val0 += wy[b] * (wx.x * k0.h0 + wx.y * k1.h0 + wx.z * k2.h0 + wx.w * k3.h0);
+      val1 += wy[b] * (wx.x * k0.h1 + wx.y * k1.h1 + wx.z * k2.h1 + wx.w * k3.h1);
     }
-    dye_out[cid] = clamp(val, cMin, cMax);
+    write_out_ink(
+      cid,
+      Ink8(
+        max(vec4<f32>(0.0), clamp(val0, min0, max0)),
+        max(vec4<f32>(0.0), clamp(val1, min1, max1)),
+      ),
+    );
     return;
   }
 
-  // Zero-weight solid or mismatched-epoch neighbors so obstacles & local tile-epoch seams never bleed
   let t00 = (iy[1] >> 4u) * tps + (ix[1] >> 4u);
   let t10 = (iy[1] >> 4u) * tps + (ix[2] >> 4u);
   let t01 = (iy[2] >> 4u) * tps + (ix[1] >> 4u);
@@ -600,24 +625,28 @@ fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let w11 = select(tx * ty, 0.0, is_solid_ink_cell(ix[2], iy[2]) || (!useBase && tileEpoch[t11] != ep));
   let wSum = w00 + w10 + w01 + w11;
   if (wSum > 1e-6) {
-    dye_out[cid] = (
-      read_ref_dye(id00, useBase) * w00 +
-      read_ref_dye(id10, useBase) * w10 +
-      read_ref_dye(id01, useBase) * w01 +
-      read_ref_dye(id11, useBase) * w11
-    ) / wSum;
+    let c00 = read_ref_ink(id00, useBase);
+    let c10 = read_ref_ink(id10, useBase);
+    let c01 = read_ref_ink(id01, useBase);
+    let c11 = read_ref_ink(id11, useBase);
+    let invW = 1.0 / wSum;
+    write_out_ink(
+      cid,
+      Ink8(
+        max(vec4<f32>(0.0), (c00.h0 * w00 + c10.h0 * w10 + c01.h0 * w01 + c11.h0 * w11) * invW),
+        max(vec4<f32>(0.0), (c00.h1 * w00 + c10.h1 * w10 + c01.h1 * w01 + c11.h1 * w11) * invW),
+      ),
+    );
     return;
   }
-  // For local epochs (ep > 0), never read stale dyeInit from mismatched tiles; keep previous dye_out[cid].
   if (!useBase) {
     return;
   }
-  // Fallback for epoch-0 cells if all 4 corners are solid: read immutable dye_base at self
-  dye_out[cid] = dye_base[cid];
+  write_out_ink(cid, read_ref_ink(cid, true));
 }
 
-// Baseline Semi-Lagrangian dye advection at decoupled inkRes (for A/B comparison against flow maps).
-// Bindings: 0, 1, 2, 3, 4, 9 (dye_in), 10 (dye_out) (6 storage buffers)
+// Baseline Semi-Lagrangian 8-channel ink advection at decoupled inkRes.
+// Bindings: 0, 1, 2, 3, 4, 9 (ink_in), 10 (ink_out) (6 storage buffers)
 @compute @workgroup_size(8, 8)
 fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.inkRes;
@@ -626,15 +655,14 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= m || j >= m) { return; }
 
   let cid = idx_cell(i, j, m);
-  let selfDye = dye_in[cid];
+  let selfInk = read_in_ink(cid);
   let mf = f32(m);
   let pos = vec2<f32>((f32(i) + 0.5) / mf, (f32(j) + 0.5) / mf);
   if (is_solid_tray(pos.x, pos.y)) {
-    dye_out[cid] = selfDye;
+    write_out_ink(cid, selfInk);
     return;
   }
 
-  // RK2 backtrace
   let v0 = sample_vel_tray(pos);
   let mid = pos - 0.5 * params.dt * v0;
   let v1 = sample_vel_tray(mid);
@@ -651,7 +679,7 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pyCross = mix(pos.y, prev.y, clamp(txCross, 0.0, 1.0));
     let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
     if (inflowMask[jRow] > 0.5) {
-      dye_out[cid] = inflow_band_dye(pyCross, params.bcY == 0u);
+      write_out_ink(cid, inflow_band_ink(pyCross, params.bcY == 0u));
       return;
     }
   }
@@ -659,7 +687,7 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pxCross = mix(pos.x, prev.x, clamp(tyCross, 0.0, 1.0));
     let iCol = inflow_edge_index(pxCross * nf, params.bcX, n);
     if (inflowMask[n + iCol] > 0.5) {
-      dye_out[cid] = inflow_band_dye(pxCross, params.bcX == 0u);
+      write_out_ink(cid, inflow_band_ink(pxCross, params.bcX == 0u));
       return;
     }
   }
@@ -667,7 +695,7 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pyCross = mix(pos.y, prev.y, clamp(txCross, 0.0, 1.0));
     let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
     if (inflowMask[jRow] > 0.5) {
-      dye_out[cid] = inflow_band_dye(pyCross, params.bcY == 0u);
+      write_out_ink(cid, inflow_band_ink(pyCross, params.bcY == 0u));
       return;
     }
   }
@@ -696,13 +724,19 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
   let w01 = select((1.0 - tx) * ty, 0.0, is_solid_ink_cell(ix0, iy1));
   let w11 = select(tx * ty, 0.0, is_solid_ink_cell(ix1, iy1));
   let wSum = w00 + w10 + w01 + w11;
-  var sampled = selfDye;
+  var sampled = selfInk;
   if (wSum > 1e-6) {
-    sampled = (dye_in[id00] * w00 + dye_in[id10] * w10 + dye_in[id01] * w01 + dye_in[id11] * w11) / wSum;
+    let c00 = read_in_ink(id00);
+    let c10 = read_in_ink(id10);
+    let c01 = read_in_ink(id01);
+    let c11 = read_in_ink(id11);
+    let invW = 1.0 / wSum;
+    sampled = Ink8(
+      (c00.h0 * w00 + c10.h0 * w10 + c01.h0 * w01 + c11.h0 * w11) * invW,
+      (c00.h1 * w00 + c10.h1 * w10 + c01.h1 * w01 + c11.h1 * w11) * invW,
+    );
   }
 
-  // Linearly interpolate against the Dirichlet inflow plane x=0 / y=0 when prev lies in the
-  // sub-half-cell boundary strip [0, 0.5/inkRes), preventing inflow stall when u*dt < 0.5/inkRes.
   let halfCell = 0.5 / mf;
   let nearX = params.bcX == 2u && prev.x >= 0.0 && prev.x < halfCell &&
     inflowMask[inflow_edge_index(prev.y * nf, params.bcY, n)] > 0.5;
@@ -710,11 +744,13 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
     inflowMask[n + inflow_edge_index(prev.x * nf, params.bcX, n)] > 0.5;
   if (nearX && (!nearY || prev.x <= prev.y)) {
     let alpha = clamp(prev.x * mf * 2.0, 0.0, 1.0);
-    sampled = mix(inflow_band_dye(prev.y, perY), sampled, alpha);
+    let inf = inflow_band_ink(prev.y, perY);
+    sampled = Ink8(mix(inf.h0, sampled.h0, alpha), mix(inf.h1, sampled.h1, alpha));
   } else if (nearY) {
     let alpha = clamp(prev.y * mf * 2.0, 0.0, 1.0);
-    sampled = mix(inflow_band_dye(prev.x, perX), sampled, alpha);
+    let inf = inflow_band_ink(prev.x, perX);
+    sampled = Ink8(mix(inf.h0, sampled.h0, alpha), mix(inf.h1, sampled.h1, alpha));
   }
 
-  dye_out[cid] = sampled;
+  write_out_ink(cid, Ink8(max(vec4<f32>(0.0), sampled.h0), max(vec4<f32>(0.0), sampled.h1)));
 }

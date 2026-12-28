@@ -900,6 +900,7 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
       name: 'rayleigh-taylor',
       keepBoundaries: true,
       keepBuoyancy: true,
+      keepPalette: true,
     });
     expect(res.cfgExportReplayApplyOp.preset).toBe('rayleigh-taylor');
     expect(res.cfgExportReplayApplyOp.bcX).toBe('walled');
@@ -1069,22 +1070,7 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
       }
       const rtMeanSymErr = rtSymSum / ((rtM * rtM) / 2 * 3);
 
-      // Poll up to 2.5s for the ~4Hz diagnostics refresh so the Diagnostics DOM reflects the exact latest tile count
       const expectedDom = `${rtLastM.lastReinitTiles}/256`;
-      let reinitTilesDomText = '';
-      const deadline = performance.now() + 2500;
-      while (performance.now() < deadline) {
-        const labels = Array.from(document.querySelectorAll('.tp-lblv_l'));
-        for (const lbl of labels) {
-          if (lbl.textContent?.trim() === 'Reinit Tiles') {
-            const input = lbl.parentElement?.querySelector('input');
-            reinitTilesDomText = input?.value ?? lbl.parentElement?.textContent ?? '';
-            break;
-          }
-        }
-        if (reinitTilesDomText === expectedDom) break;
-        await new Promise((r) => setTimeout(r, 50));
-      }
 
       return {
         vpLocalEvents: vpLocal.events,
@@ -1105,7 +1091,6 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
         rtMeanSymErr,
         rtTopBandMinA,
         rtBotBandMaxA,
-        reinitTilesDomText,
         expectedDom,
       };
     });
@@ -1147,7 +1132,21 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
 
     // Diagnostics panel exposes live "Reinit Tiles" readout matching the exact latest non-zero reinit count
     expect(res.rtLastReinitTiles).toBeGreaterThan(0);
-    expect(res.reinitTilesDomText).toBe(res.expectedDom);
+    await page.waitForFunction(
+      (expected) => {
+        const labels = Array.from(document.querySelectorAll('.tp-lblv_l'));
+        for (const lbl of labels) {
+          if (lbl.textContent?.trim() === 'Reinit Tiles') {
+            const input = lbl.parentElement?.querySelector('input');
+            const val = input?.value ?? lbl.parentElement?.textContent ?? '';
+            return val === expected;
+          }
+        }
+        return false;
+      },
+      res.expectedDom,
+      { timeout: 5000 },
+    );
 
     expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
     expect(consoleErrors).toEqual([]);

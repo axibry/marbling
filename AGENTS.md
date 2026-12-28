@@ -34,22 +34,25 @@ marbling/
     │   ├── bufferPool.ts     # Typed storage buffer & ping-pong helpers
     │   └── compute.ts        # Compute pipeline cache, bind groups, dispatch helpers
     ├── sim/
-    │   ├── types.ts          # Config, BoundaryMode, AdvectionMode, ViewMode, RecipeOp, SimMetrics, validators
+    │   ├── types.ts          # Config, PigmentSpec, BoundaryMode, AdvectionMode, OpticalMode, DropMode, ViewMode, RecipeOp, SimMetrics
     │   ├── prng.ts           # Deterministic Mulberry32 PRNG
     │   ├── inflowMask.ts     # BFS outlet reachability mask for blocked-inflow compatibility
     │   ├── flowMapMath.ts    # Pure CPU reference math for Catmull-Rom, SL(2) Jacobian, round-trip distortion, tile closure
+    │   ├── kubelkaMunk.ts    # Overflow-free thin-film Kubelka-Munk optics, preset/marbling palette generators & 288-byte uniform packer
+    │   ├── dropMath.ts       # Surface-pressure Pi(H), finite-tray Strang-split Jaffer pullback, Stone & Suminagashi generators, discrete Poisson RHS
     │   ├── grid.ts           # MAC staggered grid + Multigrid level buffers + inflowMask (at simRes)
-    │   ├── flowMap.ts        # LFM velocity ring buffer + decoupled inkRes bidirectional flow maps & local tile reinit
+    │   ├── flowMap.ts        # LFM velocity ring buffer + decoupled inkRes 8-channel bidirectional flow maps & local tile reinit
+    │   ├── drops.ts          # Analytic batched Jaffer drops & GPU-resident divergent-Poisson physics drop pipeline
     │   ├── multigrid.ts      # Geometric Multigrid V-cycle & 256-thread MGPCG Poisson solver
     │   ├── metrics.ts        # GPU parallel reductions (divergence, energy, enstrophy, velocity/pressure NaNs)
     │   ├── engine.ts         # Top-level SimulationEngine stepping, locking & recipe controller
-    │   ├── renderer.ts       # Canvas & offscreen COPY_SRC PNG renderer + debug colormaps (incl. Show Disp)
+    │   ├── renderer.ts       # Canvas & offscreen COPY_SRC PNG renderer + Kubelka-Munk optical shading & debug colormaps
     │   ├── debugApi.ts       # window.__marbling automation & inspection interface
     │   └── shaders/          # Modular .wgsl compute & render shaders (imported via ?raw)
     ├── ui/
     │   ├── pane.ts           # Tweakpane control panel synced with engine state
-    │   ├── toolbar.ts        # Floating canvas tool pill & keyboard shortcuts
-    │   └── viewport.ts       # Responsive safe-area 1:1 tray camera (zoom/pan) & pointer input
+    │   ├── toolbar.ts        # Floating canvas tool pill & keyboard shortcuts (Stir, Dye, Obstacle, Drop, Sumi)
+    │   └── viewport.ts       # Responsive safe-area 1:1 tray camera (zoom/pan) & pointer input with live drop radius preview
     └── tests/                # Vitest unit tests + Playwright WebGPU integration suite
 ```
 
@@ -60,8 +63,8 @@ marbling/
 1. **Strict `src/sim/` vs. `src/ui/` decoupling:** All simulation state, stepping, recipes, presets, and metrics live in `src/sim/`. The UI (`src/ui/`) only reads state and calls engine methods so headless scripts and `window.__marbling` drive the exact same codepath.
 2. **Storage buffers everywhere for simulation grids:** Do **not** rely on `float32-filterable` textures or `rgba32float` read-write storage textures. Use `storage` buffers (`array<f32>`, `array<vec2f>`, `array<vec4f>`) with explicit indexing and manual bilinear/bicubic interpolation in WGSL (staying within the default 8-storage-buffer-per-stage WebGPU limit). Only use `GPUTexture` for final canvas/PNG presentation.
 3. **MAC staggered grid dimensions** (for a cell-centered grid of size `N × N`, power-of-two `N`):
-   - Cell centers (`p`, `div`, `rhs`, `solid`, `vort`): `N × N`, cell `(i, j)` center is at `(i + 0.5, j + 0.5)` in grid units.
-   - Decoupled ink & bidirectional flow maps (`dye`, `dyeInit`, `psi`, `phi`, `cellEpoch`): `M × M` at `inkRes` (default `1024`, selectable `64..2048`), owned by `FlowMapSystem` (`src/sim/flowMap.ts`). `psi` and `phi` store continuous normalized displacements `psi(x) - x` and `phi(x) - x` in `[0, 1]` tray units.
+   - Cell centers (`p`, `div`, `rhs`, `solid`, `vort`, `cellRegion`): `N × N`, cell `(i, j)` center is at `(i + 0.5, j + 0.5)` in grid units (`cellRegion` labels 4-connected fluid components for per-region divergent-Poisson physics drops and blocked-inflow compatibility).
+   - Decoupled 8-channel ink thicknesses & bidirectional flow maps (`dye`, `dyeInit`, `dyeBase`, `psi`, `phi`, `phiBase`, `cellEpoch`): `M × M` at `inkRes` (default `1024`, selectable `64..2048`), owned by `FlowMapSystem` (`src/sim/flowMap.ts`). Each ink buffer packs 8 pigment thickness channels $(h_0,\dots,h_7)$ as `2 × vec4f` (`cells * 2` elements) inside one `StorageBuffer` to stay strictly `<= 8` storage buffers per shader stage. `psi` and `phi` store continuous normalized displacements `psi(x) - x` and `phi(x) - x` in `[0, 1]` tray units.
    - Horizontal velocity `u` (vertical faces): `(N + 1) × N`, face `(i, j)` sits at `(i, j + 0.5)`.
      - Under `Periodic` X: `u[N, j] == u[0, j]` (wrap index `i % N` for interior logic, keep `(N+1)` layout uniform across boundary modes so shaders stay unified).
      - Under `Walled` X: `u[0, j] = 0`, `u[N, j] = 0`.
@@ -71,6 +74,7 @@ marbling/
 4. **Power-of-two `simRes` and `inkRes`:** Geometric Multigrid halves `N → N/2 → ... → 4`. Keep `simRes` in `{64, 128, 256, 512, 1024}` and decoupled `inkRes` in `{64, 128, 256, 512, 1024, 2048}` (tiled in `16 × 16` blocks for per-tile distortion reduction & local reinit).
 5. **WGSL uniform alignment:** Always pad uniform structs to 16-byte boundaries (`vec4` / explicit `u32`/`f32` padding) and verify byte offsets match `ArrayBuffer` views in TypeScript.
 6. **Zero silent GPU failures:** Every shader module is compiled through `gpu/context.ts` which logs `getCompilationInfo()` diagnostics, and pipelines/dispatches capture `pushErrorScope` + `uncapturederror` into `window.__marbling.getErrors()`.
+7. **Zero wall-clock timers in tests:** Never use `waitForTimeout`, `setTimeout`, or `setInterval` in `src/tests/`. Wait deterministically via `page.waitForFunction(...)`, `requestAnimationFrame` layout/drag pacing, or `window.__marbling` calls (`getMetrics()` / `readField()`, which automatically drain queued interactive ops).
 
 ---
 
@@ -81,7 +85,7 @@ npm install                # Install dependencies (includes @tweakpane/core for 
 npm run dev                # Start Vite dev server (default http://localhost:5173)
 npm run build              # TypeScript check + production Vite bundle
 npm run typecheck          # tsc --noEmit
-npm test                   # Fast Vitest unit tests (math, PRNG, Multigrid CPU ref, flow-map math, inflow mask, URL/CLI parsers)
+npm test                   # Fast Vitest unit tests (math, PRNG, Multigrid CPU ref, flow-map math, Kubelka-Munk, drop math, inflow mask, URL/CLI parsers)
 npm run test:integration   # End-to-end headless WebGPU tests in Chrome via Playwright
 npm run inspect -- ...     # Headless Playwright inspection CLI (metrics JSON + PNG captures)
 ```
@@ -92,15 +96,18 @@ npm run inspect -- ...     # Headless Playwright inspection CLI (metrics JSON + 
 # Run a preset for 120 deterministic steps, assert invariants, and save PNG views
 npm run inspect -- --preset swirl --simRes 256 --inkRes 1024 --steps 120 --views dye,displacement,vorticity,divergence --out ./debug-out
 
-# Compare Rayleigh-Taylor sharpness under Covector/LFM vs Semi-Lagrangian
-npm run inspect -- --preset rayleigh-taylor --simRes 64 --inkRes 256 --advection lfm --steps 120 --views dye,displacement,vorticity --out ./debug-out/lfm
+# Generate a Stone multi-drop base and inspect Kubelka-Munk dye + thickness heatmap
+npm run inspect -- --preset stone --simRes 64 --inkRes 256 --numDrops 60 --dropRadius 0.065 --surfacePressure 1.2 --views dye,thickness --out ./debug-out/stone
+
+# Compare Rayleigh-Taylor sharpness under Covector/LFM vs Semi-Lagrangian and Marbling vs Turbulent K-M
+npm run inspect -- --preset rayleigh-taylor --simRes 64 --inkRes 256 --advection lfm --optical turbulent --steps 120 --views dye,displacement,vorticity --out ./debug-out/lfm
 npm run inspect -- --preset rayleigh-taylor --simRes 64 --inkRes 256 --advection semi-lagrangian --steps 120 --views dye,vorticity --out ./debug-out/sl
 
 # Test walled vs periodic boundary divergence
 npm run inspect -- --preset vortex-pair --bcX walled --bcY walled --simRes 256 --steps 60 --out ./debug-out
 
 # Run a custom JSON recipe file (exported via window.__marbling.exportRecipe())
-npm run inspect -- --recipe ./path/to/recipe.json --views dye,vorticity --out ./debug-out
+npm run inspect -- --recipe ./path/to/recipe.json --views dye,thickness,vorticity --out ./debug-out
 ```
 
 ---
@@ -113,15 +120,17 @@ When the app is running in any browser (interactive or Playwright), `window.__ma
   - `pause()`, `resume()`, `isPaused()`, `reset()`, `setSeed(seed: number)`
   - `await step(count?: number, dt?: number): Promise<SimMetrics>` — deterministic fixed-step advance, serialized against interactive rAF stepping, awaits GPU queue completion.
 - **Configuration & actions:**
-  - `getConfig()`, `setConfig(patch)` — validated before mutation, syncs with Tweakpane. Supports M2 fields: `inkRes`, `advectionMode` (`'lfm' | 'semi-lagrangian'`), `lfmWindow` (`1..16`), `reinitThreshold` (`> 0`), `localReinit` (`boolean`), `buoyancy`. Changing physics parameters (`damping`, `viscosity`, `buoyancy`, `wallSlip`, `advectionMode`, BCs, or shrinking `lfmWindow`) resets the LFM velocity window cleanly.
-  - `loadPreset(name)` — `'swirl' | 'vortex-pair' | 'shear-jet' | 'channel-obstacle' | 'rayleigh-taylor'`.
+  - `getConfig()`, `setConfig(patch)` — validated before mutation, syncs with Tweakpane. Supports M2 fields (`inkRes`, `advectionMode`, `lfmWindow`, `reinitThreshold`, `localReinit`, `buoyancy`) and M3 fields (`opticalMode`: `'marbling' | 'turbulent'`, `paperColor`, `numColors`, `activePigment`, `pigments` [8× `PigmentSpec`], `dropMode`: `'physics' | 'analytic'`, `numDrops`, `dropRadius`, `dropThickness`, `dropSurfactant`, `surfacePressure`, `suminagashiRings`). Updating pigment colors/opacities/paperColor/opticalMode live-recolors via Kubelka–Munk with zero re-simulation; changing physics parameters (`damping`, `viscosity`, `buoyancy`, pigment densities when `buoyancy != 0`, `wallSlip`, `advectionMode`, BCs, or shrinking `lfmWindow`) resets the LFM velocity window cleanly.
+  - `loadPreset(name)` — `'swirl' | 'vortex-pair' | 'shear-jet' | 'channel-obstacle' | 'rayleigh-taylor' | 'stone'`.
+  - `refreshColors(style?)` / `refreshDrops()` — deterministic live palette refresh (`'marbling' | 'suminagashi' | 'jovian'`) and analytic Stone drop regeneration.
   - `applyOp(op)` / `runRecipe(ops)` / `exportRecipe()`:
+    - Supports M1/M2 ops (`stir`, `splat-dye`, `set-obstacle`, `clear-obstacles`, `step`, `config`, `preset`) and M3 ops (`drop`, `suminagashi`, `generate-stone`, `set-palette`, `clear-ink`, plus `preset.keepPalette`).
     - `stir` and `set-obstacle` accept an optional `project?: boolean` (defaults to `true`). When `false`, the op stamps velocity/solid cells without running `refreshInflowMask` or MGPCG pressure projection.
     - Coalesced interactive pointer bursts record non-final ops in a batch with `project: false` and the final op with default projection (`project` omitted), while `runRecipe(ops)` replays ops sequentially honoring each op's `project` flag so replayed state matches bit-for-bit (and automatically finalizes any dangling unprojected obstacle before stepping/exiting).
 - **Inspection & capture:**
-  - `await getMetrics(): Promise<SimMetrics>` — returns `{ step, simTime, simRes, inkRes, maxDivergence, maxCellDivergence, meanDivergence, maxSpeed, kineticEnergy, enstrophy, maxMapDistortion, inkReinitCount, lastReinitTiles, nanCount, fluidCells, lastStepMs, fps }`.
-  - `await readField(field, rect?): Promise<number[]>` — raw values from `'u' | 'v' | 'p' | 'div' | 'vort' | 'solid'` (at `simRes`) or `'dye' | 'psi' | 'phi'` (at `inkRes`, plain `number[]` for clean Playwright serialization).
-  - `setViewMode(mode)` — `'dye' | 'displacement' | 'velocity' | 'vorticity' | 'pressure' | 'divergence'`.
+  - `await getMetrics(): Promise<SimMetrics>` — returns `{ step, simTime, simRes, inkRes, maxDivergence, maxCellDivergence, meanDivergence, maxSpeed, kineticEnergy, enstrophy, maxMapDistortion, inkReinitCount, lastReinitTiles, totalInkVolume, nanCount, fluidCells, lastStepMs, fps }`.
+  - `await readField(field, rect?): Promise<number[]>` — raw values from `'u' | 'v' | 'p' | 'div' | 'vort' | 'solid'` (at `simRes`), `'thickness'` (`M × M × 8` raw pigment thicknesses), `'dye'` (`M × M × 4` CPU-evaluated Kubelka–Munk sRGB + buoyancy density alpha), or `'psi' | 'phi'` (at `inkRes`, plain `number[]` for clean Playwright serialization).
+  - `setViewMode(mode)` — `'dye' | 'thickness' | 'displacement' | 'velocity' | 'vorticity' | 'pressure' | 'divergence'`.
   - `await capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number }): Promise<string>` — deterministic offscreen `COPY_SRC` render-target readback as PNG data URL.
   - `getErrors(): GpuDiagnosticError[]` — all captured WGSL compilation & WebGPU validation errors.
   - `getAdapterInfo(): GpuAdapterSummary` — adapter description, fallback flag, present mode, limits.
@@ -130,28 +139,33 @@ When the app is running in any browser (interactive or Playwright), `window.__ma
 
 Open the app with query params to jump straight to a reproducible state:
 
-- `?preset=swirl|vortex-pair|shear-jet|channel-obstacle|rayleigh-taylor`
+- `?preset=swirl|vortex-pair|shear-jet|channel-obstacle|rayleigh-taylor|stone`
 - `&simRes=256` / `&inkRes=1024`
 - `&advection=lfm|semi-lagrangian`
 - `&lfmWindow=8` / `&reinitThreshold=0.5` / `&localReinit=1|0` / `&buoyancy=1.8`
+- `&optical=marbling|turbulent` / `&dropMode=physics|analytic` / `&numDrops=60` / `&dropRadius=0.065` / `&dropThickness=0.6` / `&dropSurfactant=1.0` / `&surfacePressure=1.0` / `&numColors=5` / `&paperColor=%23f4efe6`
 - `&bcX=periodic|walled|inflow` / `&bcY=periodic|walled|inflow`
 - `&seed=42`
 - `&steps=100` (auto-runs `N` deterministic steps on load)
-- `&view=dye|displacement|velocity|vorticity|pressure|divergence`
+- `&view=dye|thickness|displacement|velocity|vorticity|pressure|divergence`
 - `&paused=1`
 - `&tiled=1`
 - `&present=offscreen` (forces offscreen RGBA8 + 2D blit instead of WebGPU swapchain)
 
 ---
 
-## Numerical Acceptance Targets (Milestones 1 & 2 — Verified)
+## Numerical Acceptance Targets (Milestones 1, 2 & 3 — Verified)
 
 - `errors.length === 0` (zero WGSL or WebGPU validation errors)
-- `metrics.nanCount === 0` (detected via IEEE-754 exponent bitcast `>= 190u` across velocity, pressure, divergence, vorticity, and full `inkRes` dye/psi/phi so WGSL fast-math cannot elide `val != val`)
-- `metrics.maxDivergence <= max(1e-4, simRes^2 * 1.5e-8 * max(1, maxSpeed))` — verified across all 5 presets (including `rayleigh-taylor` under Covector/LFM) at `64²` (`~7e-6` with LFM 2-iter polish) and `256²`.
+- `metrics.nanCount === 0` (detected via IEEE-754 exponent bitcast `>= 190u` across velocity, pressure, divergence, vorticity, and full `inkRes` 8-channel thickness/psi/phi so WGSL fast-math cannot elide `val != val`)
+- `metrics.maxDivergence <= max(1e-4, simRes^2 * 1.5e-8 * max(1, maxSpeed))` — verified across all 6 presets (including `rayleigh-taylor` under Covector/LFM and `stone`) at `64²` (`~7e-6` with LFM 2-iter polish) and `256²`.
 - Smooth kinetic energy decay under viscosity (adaptive Red-Black SOR) / damping with no checkerboard pressure blowup, including thin gapped walls (preserved via finite-volume coarse face apertures) and completely sealed inflow channels (handled by `inflowMask` BFS reachability).
 - Covector/LFM retains `> 2.5×` enstrophy and `> 3×` peak vorticity over Semi-Lagrangian on `vortex-pair`, and delivers `> 3×` sharper effective interface width (`2.19 px` vs `6.74 px`) and `> 2.4×` longer rolled-up interface perimeter on 120-step `rayleigh-taylor` while remaining stable through 300+ frames with `nanCount === 0`.
-- Per-tile `localReinit` uses a two-layer reference (`dyeBase`/`phiBase` immutable for epoch `0`, `dyeInit`/`phi` mutable for local epochs `>= 1`), Eulerian `psi -> phi` distortion measurement (excluding `SOLID_EPOCH_BIT` obstacle corners so solid `(0, 0)` never bleeds into free-slip fluid), dual-threshold hysteresis seeding (`0.5×` threshold when triggered), and 9+1 race-free propagation passes (early-outing on quiet frames via `mapStats.hasDirty`). Calm epoch-0 tiles never join local reinits, reinitializing only active shear/eddy tiles (`1%–35%` of `256..4096` tiles on `rayleigh-taylor`, `vortex-pair`, `channel-obstacle`, and localized stirs at up to `256²/1024²`) while preserving calm displacement (`|psi| > 0`) and matching global-reinit sharpness with zero seam artifacts; the Diagnostics panel also reports live `Reinit Tiles` (`<count>/<total>`).
+- Per-tile `localReinit` uses a two-layer reference (`dyeBase`/`phiBase` immutable for epoch `0`, `dyeInit`/`phi` mutable for local epochs `>= 1`), Eulerian `psi -> phi` distortion measurement (excluding `SOLID_EPOCH_BIT` obstacle corners so solid `(0, 0)` never bleeds into free-slip fluid), dual-threshold hysteresis seeding (`0.5×` threshold when triggered), and 9+1 race-free propagation passes (early-outing on quiet frames via `mapStats.hasDirty`). Calm epoch-0 tiles never join local reinits, reinitializing only active shear/eddy tiles (`1%–35%` of `256..4096` tiles on `rayleigh-taylor`, `vortex-pair`, `channel-obstacle`, and localized stirs at up to `256²/1024²`) while preserving calm displacement (`|psi| > 0`) and matching global-reinit sharpness with zero seam artifacts; the Diagnostics panel also reports live `Reinit Tiles` (`<count>/<total>`) and `Ink Volume`.
+- **Milestone 3 Ink Thickness, Drops & Kubelka–Munk Optics (Verified):**
+  - 55 divergent-Poisson physics drops into a walled tray conserve total injected pigment volume within **`< 1%`**, visibly contract early rings (`< 0.55×` area), thicken them (`> 1.6×` peak thickness), deepen their Kubelka–Munk saturation (`meanPaperDist` & luminance), shrink late drops under surface pressure $\Pi(H)$, and widen ox-gall high-surfactant drops.
+  - Analytic finite-tray Strang-split Jaffer drops (`stone`, `generate-stone`, `suminagashi`) conserve volume within **`< 1%`** across both walled and periodic trays and render crisp concentric alternating pigment + clear rings.
+  - Live pigment recoloring (`set-palette`, `setConfig({ pigments })`, `refreshColors`) leaves raw 8-channel `thickness` bit-for-bit identical while updating Kubelka–Munk output immediately, spanning transparent Beer–Lambert (`opacity = 0`), opaque marbling paint (`opacity ~ 0.65`), non-muddy subtractive yellow+cyan→green mixing, `Marbling (Sharp K–M)` vs `Turbulent (Soft K–M)`, and `Thickness Heatmap`.
 
 ---
 
@@ -164,7 +178,7 @@ Open the app with query params to jump straight to a reproducible state:
 ## Environment & WebGPU Gotchas (Verified on Linux VM)
 
 - **Headless Linux Chrome + SwiftShader swapchain quirk:** On headless Linux (Chrome 158) without a hardware Vulkan display, WebGPU compute shaders and offscreen `rgba8unorm` render passes work cleanly under `--enable-unsafe-webgpu --enable-unsafe-swiftshader --ignore-gpu-blocklist --no-sandbox`, **but** calling `canvas.getContext('webgpu').getCurrentTexture()` crashes the headless SwiftShader GPU process (`A valid external Instance reference no longer exists`). `GpuContext.init` therefore automatically switches to `presentMode: 'offscreen'` (offscreen `rgba8unorm` render target + 2D canvas blit) on software fallback adapters or when `?present=offscreen` is passed, while keeping zero-copy WebGPU swapchain on hardware GPUs.
-- **SwiftShader SPIR-V inlining hang on unrolled RK4:** Unrolling 4 RK4 stages × separate value + finite-difference gradient calls inside a `while` loop generates ~40 inlined sampler call sites that stall SwiftShader's LLVM backend (>60s compile). Always use a `for (var st = 0u; st < 4u; st++)` loop + combined value-and-gradient helpers (`sample_u_and_grad` / `sample_v_and_grad` in `lfm_velocity.wgsl`, compiling in <200ms).
+- **SwiftShader SPIR-V inlining hang on unrolled loops / repeated source-kernel call sites:** Unrolling 4 RK4 stages × separate value + finite-difference gradient calls inside a `while` loop (or unrolling 4 Strang-split calls × 4 Neumann images × 7 periodic-row calls in `drops.wgsl`) generates 40–200 inlined call sites that stall SwiftShader's LLVM backend (>60–180s compile). Always factor repeated evaluations into compact `for` loops with a single call site (as in `lfm_velocity.wgsl`, `drops.wgsl` `step_reg_rk2` / `periodic_source_eval`, and `render.wgsl` 5-tap turbulent blend, all compiling in <200ms).
 - **SwiftShader `workgroupBarrier()` overhead in heavy RK4 kernels:** Adding `var<workgroup>` + `workgroupBarrier()` inside a heavy 8×8 RK4 kernel forces SwiftShader to split lanes into coroutines and spill all RK4 locals, slowing execution ~2×. For threshold checks like LFM adaptive stretch reset (`||J||_F^2 > VEL_STRETCH_THRESHOLD`), issue a threshold-guarded `atomicMax(&ringMeta.maxFrob2Bits, bitcast<u32>(peakFrob2))` only when exceeded instead of a per-workgroup barrier reduction.
 - **LFM velocity stretch reset, pre-viscosity projection & open-outflow backflow:**
   - Keep `project_sl2` (exact `det(J) = 1`) inside the RK4 loop without premature Frobenius clipping, guard per-stage RK4 ODE stability (`length(G) * h <= 2.0`), and reset the GPU-resident velocity ring (`ringMeta`) automatically whenever `activeLen >= lfmWindow` OR peak `||J||_F^2 > VEL_STRETCH_THRESHOLD` (`3.8`) so tight vortex cores stay accurate across `lfmWindow = 1..16` with zero CPU-GPU readback.
@@ -177,9 +191,9 @@ Open the app with query params to jump straight to a reproducible state:
 - **WGSL reserved words:** Avoid WGSL reserved identifiers such as `active`, `unorm`, `snorm`, `target`, `ref`, `filter`, `null` in shaders.
 - **WGSL NaN checks:** Never rely on `val != val` in WGSL (compilers may assume finite floats and fold it to `false`); inspect IEEE-754 exponent bits via `((bitcast<u32>(val) >> 23u) & 0xffu) >= 190u`.
 - **1D workgroup dispatch limit (65,535):** Use `@workgroup_size(256)` on 1D kernels (such as `cg_ops.wgsl` and `record_delta_u/v`) so even `2048 × 2048` grids dispatch at most 16,384 workgroups per dimension.
-- **Uniform writes inside a single command encoder:** Never overwrite the same `UniformBuffer` multiple times within one `GPUCommandEncoder`; pre-allocate static per-level/per-parity/per-pass uniform buffers (as in `src/sim/multigrid.ts`, `viscosity`, and `src/sim/flowMap.ts`).
+- **Uniform writes inside a single command encoder:** Never overwrite the same `UniformBuffer` multiple times within one `GPUCommandEncoder`; pre-allocate static per-level/per-parity/per-pass uniform buffers (as in `src/sim/multigrid.ts`, `viscosity`, `src/sim/flowMap.ts`, and `src/sim/drops.ts`).
 - **`layout: 'auto'` sparse bindings:** Entry points that omit unused `@binding(i)` drop those slots from `getBindGroupLayout(0)`. Pass `null` in unused array positions to `ComputeKernel.dispatch*` so binding indices match exactly.
 - **`f32` MGPCG numerical stability & coarse fusion:** On singular all-Neumann/Periodic solves, the fused single-workgroup `@workgroup_size(4, 4)` `coarse_solve` kernel performs symmetric zero-mean projection + forward/reverse RBGS sweeps in shared memory (1 dispatch per V-cycle, eliminating constant pressure gauge drift), and CG guards `alpha`/`beta` against `sigma <= 0` and post-convergence roundoff (`rho <= rho0 * 1e-12`).
 - **Tweakpane v4 TypeScript types:** `@tweakpane/core` must be installed in `devDependencies` so `Pane` resolves `addFolder` and `refresh` under `moduleResolution: "bundler"`. Also refresh only the diagnostics folder inside `syncing = true` so periodic diagnostic updates never clamp out-of-range URL/API parameters back onto the engine.
-- **WGSL fast-trig / `f32` catastrophic cancellation:** WGSL only guarantees `cos`/`sin` within `2^-11` (`~5e-4`). Never write `1.0 - 2.0 * e1 * cos(s) + e1 * e1` or subtract singular `O(1/r) - O(1/r)` terms near `r = 0` — use the half-angle form `(1 - e1)^2 + 4 * e1 * sin^2(s/2)` and analytic Taylor/Laurent series near `r = 0` (as in `interact.wgsl` `periodic_row_vel` / `periodic_row_rem`).
-- **WebGPU integration test parallelism:** `vitest.integration.config.ts` keeps `fileParallelism: false` locally because SwiftShader already saturates CPU cores via its internal threadpool (running 2 local Chromes slows both down ~2× and causes timing contention), while the reusable `.github/workflows/tests.yml` (called by `.github/workflows/ci.yml` on owner pull requests to `main` and `.github/workflows/deploy.yml` on pushes to `main`) runs `simulator`, `invariants`, `benchmarks`, and `flowMap` in parallel across a 4-job CI matrix.
+- **WGSL fast-trig / `f32` catastrophic cancellation:** WGSL only guarantees `cos`/`sin` within `2^-11` (`~5e-4`). Never write `1.0 - 2.0 * e1 * cos(s) + e1 * e1` or subtract singular `O(1/r) - O(1/r)` terms near `r = 0` — use the half-angle form `(1 - e1)^2 + 4 * e1 * sin^2(s/2)` and analytic Taylor/Laurent series near `r = 0` (as in `interact.wgsl` `periodic_row_vel` / `periodic_row_rem` and `drops.wgsl` `periodic_row_source_vel` / `periodic_row_source_rem`).
+- **WebGPU integration test parallelism:** `vitest.integration.config.ts` keeps `fileParallelism: false` locally because SwiftShader already saturates CPU cores via its internal threadpool (running 2 local Chromes slows both down ~2× and causes timing contention), while the reusable `.github/workflows/tests.yml` (called by `.github/workflows/ci.yml` on owner pull requests to `main` and `.github/workflows/deploy.yml` on pushes to `main`) runs `simulator`, `invariants`, `benchmarks`, `flowMap`, and `inkThickness` in parallel across a 5-job CI matrix.

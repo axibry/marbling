@@ -22,6 +22,8 @@ struct LfmParams {
   pad0: u32,
   pad1: u32,
   pad2: u32,
+  dens03: vec4<f32>,
+  dens47: vec4<f32>,
 };
 
 struct RingMeta {
@@ -825,6 +827,13 @@ fn lfm_advect_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
+fn cell_density_anomaly(cid: u32) -> f32 {
+  let b = cid * 2u;
+  let h0 = dyeRo[b];
+  let h1 = dyeRo[b + 1u];
+  return 0.5 * (dot(h0, params.dens03) + dot(h1, params.dens47));
+}
+
 fn sample_density_at(uCoord: f32, vCoord: f32) -> f32 {
   let m = params.inkRes;
   let mf = f32(m);
@@ -836,13 +845,14 @@ fn sample_density_at(uCoord: f32, vCoord: f32) -> f32 {
   let j1 = resolve_i(i32(floor(fy)) + 1, m, params.bcY == 0u);
   let tx = fx - floor(fx);
   let ty = fy - floor(fy);
-  let a = mix(dyeRo[j0 * m + i0].a, dyeRo[j0 * m + i1].a, tx);
-  let b = mix(dyeRo[j1 * m + i0].a, dyeRo[j1 * m + i1].a, tx);
+  let a = mix(cell_density_anomaly(j0 * m + i0), cell_density_anomaly(j0 * m + i1), tx);
+  let b = mix(cell_density_anomaly(j1 * m + i0), cell_density_anomaly(j1 * m + i1), tx);
   return mix(a, b, ty);
 }
 
-// Boussinesq vertical buoyancy force from dye.a density contrast (heavy a > 0.5 sinks, light a < 0.5 rises).
-// Bindings: 0 (params), 7 (solid), 8 (outField = v_rw), 9 (dyeRo)
+// Boussinesq vertical buoyancy force from 8-channel pigment density anomaly:
+// delta_rho = 0.5 * sum_k(density_k * h_k); heavy (> 0) sinks, light (< 0) rises.
+// Bindings: 0 (params), 7 (solid), 8 (outField = v_rw), 9 (dyeRo = packed 8-ch ink)
 @compute @workgroup_size(8, 8)
 fn apply_buoyancy_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n = params.n;
@@ -872,7 +882,7 @@ fn apply_buoyancy_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   // 4x4 separable B-spline filter couples razor-sharp inkRes interfaces to simRes faces without grid staircases
   let offs = vec4<f32>(-0.75, -0.25, 0.25, 0.75) * invN;
   let wts = vec4<f32>(0.125, 0.375, 0.375, 0.125);
-  var rho = 0.0;
+  var rhoAnomaly = 0.0;
   for (var oy = 0; oy < 4; oy++) {
     let wy = wts[oy];
     let sy = cy + offs[oy];
@@ -880,10 +890,10 @@ fn apply_buoyancy_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var ox = 0; ox < 4; ox++) {
       row += wts[ox] * sample_density_at(cx + offs[ox], sy);
     }
-    rho += wy * row;
+    rhoAnomaly += wy * row;
   }
   let vid = idx_v(i, j, n);
-  outField[vid] -= params.buoyancy * (rho - 0.5) * params.stepDt;
+  outField[vid] -= params.buoyancy * rhoAnomaly * params.stepDt;
 }
 
 // Record impulse delta outField[slot * stride + id] = after[id] - before[id] for current slot (activeLen - 1)
