@@ -22,7 +22,12 @@ A running log of papers, blog posts, and algorithms informing this digital marbl
 - **Source:** Bridson, R. *Fluid Simulation for Computer Graphics* (2nd ed., 2015); McAdams, Sifakis & Teran (2010), *A Parallel Multigrid Poisson Solver for Fluids Simulation on Large Grids* (SCA 2010).
 - **Ideas adopted:**
   - 2D **MAC staggered grid** layout (`u` on vertical faces, `v` on horizontal faces, `p`/`div`/`solid` at cell centers) in `src/sim/grid.ts`, `src/sim/shaders/mac_bc.wgsl`, and `src/sim/shaders/divergence_project.wgsl` to avoid collocated pressure checkerboarding and cleanly enforce solid obstacle boundaries.
-  - Symmetric **Geometric Multigrid V-cycle** (Red-Black / Black-Red Gauss-Seidel smoothing + exact Galerkin $R = P^T$ sum restriction & piecewise-constant prolongation) used as a preconditioner inside **GPU-resident MGPCG** (`src/sim/multigrid.ts`, `src/sim/shaders/multigrid.wgsl`, `src/sim/shaders/cg_ops.wgsl`).
+  - Symmetric **Geometric Multigrid V-cycle** (Red-Black / Black-Red Gauss-Seidel smoothing + cell-centered bilinear prolongation $P$ + exact algebraic transpose restriction $R = P^T$) used as a preconditioner inside **GPU-resident MGPCG** (`src/sim/multigrid.ts`, `src/sim/shaders/multigrid.wgsl`, `src/sim/shaders/cg_ops.wgsl`).
+
+### Jeffrey B. Weiss & James C. McWilliams — Periodic 2D Point-Vortex Lattice (1991)
+- **Source:** Weiss, J. B., & McWilliams, J. C. (1991). *Nonergodicity of point vortices*. Physics of Fluids A, 3(5), 835–844.
+- **Ideas adopted:**
+  - Closed-form periodic 1D vortex-row summation (exponential form) with Lamb–Oseen core regularization (`periodic_row_vel` / `vortex_vel` in `src/sim/shaders/interact.wgsl`) for the `vortex-pair` dipole preset, avoiding antipodal velocity discontinuities on periodic domains.
 
 ---
 

@@ -162,6 +162,74 @@ fn lamb_oseen_vel(d: vec2<f32>, gamma: f32, a2: f32) -> vec2<f32> {
   return vec2<f32>(-d.y * coeff, d.x * coeff);
 }
 
+// Closed-form velocity of an infinite 1D periodic row of point vortices spaced by 1 along x
+// (Weiss & McWilliams 1991), written in overflow-free exponential form for full f32 precision.
+fn periodic_row_vel(dx: f32, dy: f32, gamma: f32) -> vec2<f32> {
+  let pi2 = 6.28318530718;
+  let t = pi2 * dy;
+  let s = pi2 * dx;
+  let e1 = exp(-abs(t));
+  let e2 = e1 * e1;
+  let denom = max(1.0 - 2.0 * e1 * cos(s) + e2, 1e-12);
+  let sgn = select(1.0, -1.0, t < 0.0);
+  let ux = -0.5 * gamma * sgn * (1.0 - e2) / denom;
+  let uy = 0.5 * gamma * (2.0 * e1 * sin(s)) / denom;
+  return vec2<f32>(ux, uy);
+}
+
+// Smooth Lamb-Oseen vortex velocity that respects per-axis periodicity without antipodal jump cuts.
+fn vortex_vel(pos: vec2<f32>, center: vec2<f32>, gamma: f32, a2: f32, perX: bool, perY: bool) -> vec2<f32> {
+  let pi = 3.14159265359;
+  let pi2 = 6.28318530718;
+
+  if (!perX && !perY) {
+    return lamb_oseen_vel(pos - center, gamma, a2);
+  }
+
+  // If only Y is periodic, rotate coordinates 90 deg so periodic axis is X, then rotate back.
+  if (!perX && perY) {
+    let dx = shortest_delta(pos.y - center.y, true);
+    let dy = -(pos.x - center.x);
+    let d = vec2<f32>(dx, dy);
+    let r2 = dot(d, d);
+    var vRot = lamb_oseen_vel(d, gamma, a2);
+    if (r2 < 1e-4) {
+      vRot += vec2<f32>(-gamma * (pi / 6.0) * dy, -gamma * (pi / 6.0) * dx);
+    } else {
+      let row0 = periodic_row_vel(dx, dy, gamma);
+      let pt0 = vec2<f32>(-dy, dx) * (gamma / (pi2 * r2));
+      vRot += row0 - pt0;
+    }
+    return vec2<f32>(-vRot.y, vRot.x);
+  }
+
+  let dx = shortest_delta(pos.x - center.x, true);
+  let dy = select(pos.y - center.y, shortest_delta(pos.y - center.y, true), perY);
+  let d = vec2<f32>(dx, dy);
+  let r2 = dot(d, d);
+
+  // Smooth Lamb-Oseen core + regular k=0 periodic remainder (cancels 1/r singularity analytically)
+  var vel = lamb_oseen_vel(d, gamma, a2);
+  if (r2 < 1e-4) {
+    vel += vec2<f32>(-gamma * (pi / 6.0) * dy, -gamma * (pi / 6.0) * dx);
+  } else {
+    let row0 = periodic_row_vel(dx, dy, gamma);
+    let pt0 = vec2<f32>(-dy, dx) * (gamma / (pi2 * r2));
+    vel += row0 - pt0;
+  }
+
+  // Doubly-periodic torus: sum image rows k = +-1, +-2, +-3 (truncation error < 1e-9 << f32 eps)
+  if (perY) {
+    vel += periodic_row_vel(dx, dy - 3.0, gamma);
+    vel += periodic_row_vel(dx, dy - 2.0, gamma);
+    vel += periodic_row_vel(dx, dy - 1.0, gamma);
+    vel += periodic_row_vel(dx, dy + 1.0, gamma);
+    vel += periodic_row_vel(dx, dy + 2.0, gamma);
+    vel += periodic_row_vel(dx, dy + 3.0, gamma);
+  }
+  return vel;
+}
+
 // Preset initializer on cell fields (dye + solid)
 // mode 0 = swirl, 1 = vortex-pair, 2 = shear-jet, 3 = channel-obstacle
 // Bindings: 0 (params), 3 (dye), 4 (solid)
@@ -228,14 +296,15 @@ fn init_preset_u(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Taylor-Green-like smooth counter-rotating swirl
     val = 0.55 * sin(pi2 * x) * cos(pi2 * y);
   } else if (params.mode == 1u) {
-    // Propagating Lamb-Oseen vortex dipole (equal & opposite net circulation)
+    // Smooth periodic Lamb-Oseen vortex dipole (equal & opposite net circulation)
+    let pos = vec2<f32>(x, y);
     let c1 = vec2<f32>(0.42, 0.30);
     let c2 = vec2<f32>(0.58, 0.30);
     let a2 = 0.045 * 0.045;
-    let d1 = vec2<f32>(shortest_delta(x - c1.x, params.bcX == 0u), shortest_delta(y - c1.y, params.bcY == 0u));
-    let d2 = vec2<f32>(shortest_delta(x - c2.x, params.bcX == 0u), shortest_delta(y - c2.y, params.bcY == 0u));
+    let perX = params.bcX == 0u;
+    let perY = params.bcY == 0u;
     // Left vortex positive (CCW), right vortex negative (CW) => mutual induction propels dipole upward (+y)
-    let vel = lamb_oseen_vel(d1, 0.35, a2) + lamb_oseen_vel(d2, -0.35, a2);
+    let vel = vortex_vel(pos, c1, 0.35, a2, perX, perY) + vortex_vel(pos, c2, -0.35, a2, perX, perY);
     val = vel.x;
   } else if (params.mode == 2u) {
     // Alternating zonal shear jets
@@ -265,12 +334,13 @@ fn init_preset_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (params.mode == 0u) {
     val = -0.55 * cos(pi2 * x) * sin(pi2 * y);
   } else if (params.mode == 1u) {
+    let pos = vec2<f32>(x, y);
     let c1 = vec2<f32>(0.42, 0.30);
     let c2 = vec2<f32>(0.58, 0.30);
     let a2 = 0.045 * 0.045;
-    let d1 = vec2<f32>(shortest_delta(x - c1.x, params.bcX == 0u), shortest_delta(y - c1.y, params.bcY == 0u));
-    let d2 = vec2<f32>(shortest_delta(x - c2.x, params.bcX == 0u), shortest_delta(y - c2.y, params.bcY == 0u));
-    let vel = lamb_oseen_vel(d1, 0.35, a2) + lamb_oseen_vel(d2, -0.35, a2);
+    let perX = params.bcX == 0u;
+    let perY = params.bcY == 0u;
+    let vel = vortex_vel(pos, c1, 0.35, a2, perX, perY) + vortex_vel(pos, c2, -0.35, a2, perX, perY);
     val = vel.y;
   } else if (params.mode == 2u) {
     // Small sinusoidal perturbation to trigger Kelvin-Helmholtz roll-up

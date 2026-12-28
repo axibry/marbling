@@ -309,31 +309,39 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(wallVort.j0 / wallVort.j1).toBeGreaterThan(0.85);
       expect(wallVort.j0 / wallVort.j1).toBeLessThan(1.15);
 
-      // 6. Lamb-Oseen vortex-pair dipole has nonzero circulation and propels upward (+y)
-      const dipoleShift = await page.evaluate(async () => {
-        const centroidY = async () => {
+      // 6. Smooth periodic Lamb-Oseen vortex-pair dipole has zero edge vortex sheets and propels upward (+y)
+      const dipoleCheck = await page.evaluate(async () => {
+        const inspectVort = async () => {
           const vort = await window.__marbling!.readField('vort');
           let wSum = 0;
           let wySum = 0;
+          let maxCore = 0;
+          let maxEdge = 0;
           for (let j = 0; j < 64; j++) {
             const y = (j + 0.5) / 64;
             for (let i = 0; i < 64; i++) {
+              const x = (i + 0.5) / 64;
               const w = Math.abs(vort[j * 64 + i]);
+              maxCore = Math.max(maxCore, w);
+              if (x < 0.15 || x > 0.85 || y > 0.72) {
+                maxEdge = Math.max(maxEdge, w);
+              }
               if (w > 2.0) {
                 wSum += w;
                 wySum += w * y;
               }
             }
           }
-          return wSum > 0 ? wySum / wSum : 0;
+          return { centroidY: wSum > 0 ? wySum / wSum : 0, maxCore, maxEdge };
         };
         await window.__marbling!.loadPreset('vortex-pair');
-        const y0 = await centroidY();
+        const v0 = await inspectVort();
         await window.__marbling!.step(40);
-        const y1 = await centroidY();
-        return { y0, y1 };
+        const v1 = await inspectVort();
+        return { v0, v1 };
       });
-      expect(dipoleShift.y1 - dipoleShift.y0).toBeGreaterThan(0.08);
+      expect(dipoleCheck.v0.maxEdge / dipoleCheck.v0.maxCore).toBeLessThan(0.01);
+      expect(dipoleCheck.v1.centroidY - dipoleCheck.v0.centroidY).toBeGreaterThan(0.08);
 
       const gpuErrors = await page.evaluate(() => window.__marbling!.getErrors());
       expect(gpuErrors).toEqual([]);
