@@ -900,6 +900,7 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
       name: 'rayleigh-taylor',
       keepBoundaries: true,
       keepBuoyancy: true,
+      keepPalette: true,
     });
     expect(res.cfgExportReplayApplyOp.preset).toBe('rayleigh-taylor');
     expect(res.cfgExportReplayApplyOp.bcX).toBe('walled');

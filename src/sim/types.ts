@@ -8,10 +8,11 @@ export const VALID_VIEW_MODES = [
   'pressure',
   'divergence',
   'displacement',
+  'thickness',
 ] as const;
 export type ViewMode = (typeof VALID_VIEW_MODES)[number];
 
-export type ToolMode = 'stir' | 'dye' | 'obstacle';
+export type ToolMode = 'stir' | 'dye' | 'obstacle' | 'drop' | 'suminagashi';
 
 export const VALID_PRESETS = [
   'swirl',
@@ -19,6 +20,7 @@ export const VALID_PRESETS = [
   'shear-jet',
   'channel-obstacle',
   'rayleigh-taylor',
+  'stone',
 ] as const;
 export type PresetName = (typeof VALID_PRESETS)[number];
 
@@ -28,11 +30,34 @@ export type WallSlipMode = (typeof VALID_WALL_SLIP_MODES)[number];
 export const VALID_ADVECTION_MODES = ['semi-lagrangian', 'lfm'] as const;
 export type AdvectionMode = (typeof VALID_ADVECTION_MODES)[number];
 
+export const VALID_OPTICAL_MODES = ['marbling', 'turbulent'] as const;
+export type OpticalMode = (typeof VALID_OPTICAL_MODES)[number];
+
+export const VALID_DROP_MODES = ['physics', 'analytic'] as const;
+export type DropMode = (typeof VALID_DROP_MODES)[number];
+
 export const VALID_SIM_RES = [64, 128, 256, 512, 1024] as const;
 export type SimRes = (typeof VALID_SIM_RES)[number];
 
 export const VALID_INK_RES = [64, 128, 256, 512, 1024, 2048] as const;
 export type InkRes = (typeof VALID_INK_RES)[number];
+
+export const MAX_PIGMENTS = 8;
+
+export interface PigmentSpec {
+  /** Hex RGB masstone color, e.g. '#174061'. */
+  color: string;
+  /** Optional exact float sRGB [0..1]^3 override (avoids 8-bit hex quantization for API splats). */
+  rgb?: [number, number, number];
+  /** Scattering / hiding power in [0, 1] (0 = transparent Beer-Lambert suminagashi, 1 = opaque paint). */
+  opacity: number;
+  /** Buoyancy density anomaly in [-1, 1] (0 = neutral, +1 = heavy sinking, -1 = light rising). */
+  density: number;
+  /** Viscosity weight in [0, 2] (stored for per-pigment rheology coupling). */
+  viscosity: number;
+  /** Spreading / ox-gall surfactant strength in [0, 3] (counteracts surface pressure Pi(H)). */
+  surfactant: number;
+}
 
 export function isValidSimRes(value: unknown): value is SimRes {
   return typeof value === 'number' && (VALID_SIM_RES as readonly number[]).includes(value);
@@ -62,6 +87,14 @@ export function isValidAdvectionMode(value: unknown): value is AdvectionMode {
   return typeof value === 'string' && (VALID_ADVECTION_MODES as readonly string[]).includes(value);
 }
 
+export function isValidOpticalMode(value: unknown): value is OpticalMode {
+  return typeof value === 'string' && (VALID_OPTICAL_MODES as readonly string[]).includes(value);
+}
+
+export function isValidDropMode(value: unknown): value is DropMode {
+  return typeof value === 'string' && (VALID_DROP_MODES as readonly string[]).includes(value);
+}
+
 export function getDefaultBoundaryModes(preset: PresetName): {
   bcX: BoundaryMode;
   bcY: BoundaryMode;
@@ -71,6 +104,9 @@ export function getDefaultBoundaryModes(preset: PresetName): {
   }
   if (preset === 'shear-jet' || preset === 'rayleigh-taylor') {
     return { bcX: 'periodic', bcY: 'walled' };
+  }
+  if (preset === 'stone') {
+    return { bcX: 'walled', bcY: 'walled' };
   }
   return { bcX: 'periodic', bcY: 'periodic' };
 }
@@ -107,6 +143,23 @@ export function computeViscositySorParams(alpha: number): { omega: number; iters
   return { omega, iters };
 }
 
+export const DEFAULT_PIGMENTS: readonly PigmentSpec[] = [
+  { color: '#174b78', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#eb9c3d', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#2e9e99', opacity: 0.65, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#e05b52', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#75479e', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#f0d99e', opacity: 0.65, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#3b7a57', opacity: 0.65, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#c83e5b', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+];
+
+export function clonePigments(pigments: readonly PigmentSpec[]): PigmentSpec[] {
+  return pigments.map((p) =>
+    p.rgb ? { ...p, rgb: [p.rgb[0], p.rgb[1], p.rgb[2]] as [number, number, number] } : { ...p },
+  );
+}
+
 export interface SimConfig {
   simRes: SimRes;
   inkRes: InkRes;
@@ -127,11 +180,23 @@ export interface SimConfig {
   mgPostSmooth: number;
   mgCoarseIters: number;
   viewMode: ViewMode;
+  opticalMode: OpticalMode;
   viewGain: number;
   tiledPreview: boolean;
   brushRadius: number;
   stirStrength: number;
   dyeColor: string;
+  paperColor: string;
+  numColors: number;
+  activePigment: number;
+  pigments: PigmentSpec[];
+  dropMode: DropMode;
+  numDrops: number;
+  dropRadius: number;
+  dropThickness: number;
+  dropSurfactant: number;
+  surfacePressure: number;
+  suminagashiRings: number;
   seed: number;
   preset: PresetName;
 }
@@ -156,11 +221,23 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   mgPostSmooth: 2,
   mgCoarseIters: 20,
   viewMode: 'dye',
+  opticalMode: 'marbling',
   viewGain: 1.0,
   tiledPreview: false,
   brushRadius: 0.06,
   stirStrength: 1.6,
   dyeColor: '#e85d75',
+  paperColor: '#f4efe6',
+  numColors: 5,
+  activePigment: -1,
+  pigments: clonePigments(DEFAULT_PIGMENTS),
+  dropMode: 'physics',
+  numDrops: 48,
+  dropRadius: 0.065,
+  dropThickness: 0.6,
+  dropSurfactant: 1.0,
+  surfacePressure: 1.0,
+  suminagashiRings: 5,
   seed: 42,
   preset: 'swirl',
 };
@@ -185,6 +262,46 @@ export type RecipeOp =
       y1?: number;
       radius: number;
       color: [number, number, number];
+    }
+  | {
+      type: 'drop';
+      x: number;
+      y: number;
+      radius: number;
+      /** Pigment channel in [0..7], or -1 for a clear surfactant drop (displaces ink without adding pigment). */
+      pigment: number;
+      thickness?: number;
+      surfactant?: number;
+      mode?: DropMode;
+    }
+  | {
+      type: 'suminagashi';
+      x: number;
+      y: number;
+      radius: number;
+      rings: number;
+      pigment?: number;
+      thickness?: number;
+      surfactant?: number;
+      clearSurfactant?: number;
+      mode?: DropMode;
+    }
+  | {
+      type: 'generate-stone';
+      numDrops?: number;
+      dropRadius?: number;
+      dropThickness?: number;
+      seed?: number;
+      clearFirst?: boolean;
+    }
+  | {
+      type: 'set-palette';
+      pigments: PigmentSpec[];
+      paperColor?: string;
+      numColors?: number;
+    }
+  | {
+      type: 'clear-ink';
     }
   | {
       type: 'set-obstacle';
@@ -214,6 +331,7 @@ export type RecipeOp =
       name: PresetName;
       keepBoundaries?: boolean;
       keepBuoyancy?: boolean;
+      keepPalette?: boolean;
     };
 
 export interface SimMetrics {
@@ -234,13 +352,25 @@ export interface SimMetrics {
   inkReinitCount: number;
   /** Number of 16x16 ink tiles reinitialized on the most recent reinitialization step. */
   lastReinitTiles: number;
+  /** Tray-integrated total ink volume (1/M^2) * sum_{i,j} sum_{k=0..7} h_k across all 8 pigment channels. */
+  totalInkVolume: number;
   nanCount: number;
   fluidCells: number;
   lastStepMs: number;
   fps: number;
 }
 
-export type InspectableField = 'u' | 'v' | 'p' | 'div' | 'vort' | 'solid' | 'dye' | 'psi' | 'phi';
+export type InspectableField =
+  | 'u'
+  | 'v'
+  | 'p'
+  | 'div'
+  | 'vort'
+  | 'solid'
+  | 'dye'
+  | 'thickness'
+  | 'psi'
+  | 'phi';
 
 export interface FieldRect {
   x: number;
@@ -274,18 +404,32 @@ export function viewModeToInt(mode: ViewMode): number {
       return 4;
     case 'displacement':
       return 5;
+    case 'thickness':
+      return 6;
   }
 }
 
+export function opticalModeToInt(mode: OpticalMode): number {
+  return mode === 'turbulent' ? 1 : 0;
+}
+
+export function isValidHexColor(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const clean = value.trim().replace(/^#/, '');
+  return /^[0-9a-fA-F]{3}$|^[0-9a-fA-F]{6}$/.test(clean);
+}
+
 export function hexToRgbNormalized(hex: string): [number, number, number] {
-  const clean = hex.replace('#', '').trim();
-  if (clean.length === 3) {
+  const clean = hex.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
     const r = parseInt(clean[0] + clean[0], 16) / 255;
     const g = parseInt(clean[1] + clean[1], 16) / 255;
     const b = parseInt(clean[2] + clean[2], 16) / 255;
     return [r, g, b];
   }
-  const num = parseInt(clean.slice(0, 6), 16);
-  if (Number.isNaN(num)) return [0.9, 0.35, 0.45];
-  return [((num >> 16) & 255) / 255, ((num >> 8) & 255) / 255, (num & 255) / 255];
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    const num = parseInt(clean, 16);
+    return [((num >> 16) & 255) / 255, ((num >> 8) & 255) / 255, (num & 255) / 255];
+  }
+  return [0.9, 0.35, 0.45];
 }

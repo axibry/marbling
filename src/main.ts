@@ -91,6 +91,7 @@ async function bootstrap(): Promise<void> {
   const syncAllUi = () => {
     pane.syncFromEngine();
     toolbar.sync();
+    viewport.syncCursorRing();
     updateHud();
   };
 
@@ -101,12 +102,14 @@ async function bootstrap(): Promise<void> {
     const cfg = engine.getConfig();
     const adapterTag = gpu.adapterInfo.isFallbackAdapter ? 'SW' : 'GPU';
     const advTag = cfg.advectionMode === 'lfm' ? 'LFM' : 'SL';
-    hudStatus.textContent = `${cfg.simRes}²/${cfg.inkRes}² · ${advTag} · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
+    const optTag = cfg.opticalMode === 'turbulent' ? 'SoftKM' : 'KM';
+    hudStatus.textContent = `${cfg.simRes}²/${cfg.inkRes}² · ${advTag} · ${optTag} · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
   };
 
   engine.onConfigChange(() => {
     pane.syncFromEngine();
     toolbar.sync();
+    viewport.syncCursorRing();
     updateHud();
   });
 
@@ -136,6 +139,7 @@ async function bootstrap(): Promise<void> {
       .then((m) => {
         lastDiagVersion = versionSnap;
         pane.updateDiagnostics(m);
+        viewport.syncCursorRing();
       })
       .catch(() => {})
       .finally(() => {

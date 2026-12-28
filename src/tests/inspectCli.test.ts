@@ -69,7 +69,33 @@ describe('inspect CLI argument validation & solver helper scaling', () => {
     expect(cli.views).toEqual(['dye', 'displacement', 'vorticity']);
   });
 
-  it('rejects invalid presets, resolutions, boundaries, views, M2 flags, and unknown flags', () => {
+  it('parses Milestone 3 stone preset, optical mode, drop flags, and thickness view', () => {
+    const cli = parseCli([
+      '--preset',
+      'stone',
+      '--optical',
+      'turbulent',
+      '--dropMode',
+      'analytic',
+      '--numDrops',
+      '64',
+      '--dropRadius',
+      '0.07',
+      '--surfacePressure',
+      '1.2',
+      '--views',
+      'dye,thickness',
+    ]);
+    expect(cli.preset).toBe('stone');
+    expect(cli.optical).toBe('turbulent');
+    expect(cli.dropMode).toBe('analytic');
+    expect(cli.numDrops).toBe(64);
+    expect(cli.dropRadius).toBe(0.07);
+    expect(cli.surfacePressure).toBe(1.2);
+    expect(cli.views).toEqual(['dye', 'thickness']);
+  });
+
+  it('rejects invalid presets, resolutions, boundaries, views, M2/M3 flags, and unknown flags', () => {
     expect(() => parseCli(['--preset', 'bogus'])).toThrow(/Invalid --preset/);
     expect(() => parseCli(['--simRes', '300'])).toThrow(/Invalid --simRes/);
     expect(() => parseCli(['--inkRes', '300'])).toThrow(/Invalid --inkRes/);
@@ -78,6 +104,11 @@ describe('inspect CLI argument validation & solver helper scaling', () => {
     expect(() => parseCli(['--reinitThreshold', '0'])).toThrow(/Invalid --reinitThreshold/);
     expect(() => parseCli(['--localReinit', 'maybe'])).toThrow(/Invalid --localReinit/);
     expect(() => parseCli(['--buoyancy', 'abc'])).toThrow(/Invalid --buoyancy/);
+    expect(() => parseCli(['--optical', 'bogus'])).toThrow(/Invalid --optical/);
+    expect(() => parseCli(['--dropMode', 'bogus'])).toThrow(/Invalid --dropMode/);
+    expect(() => parseCli(['--numDrops', '0'])).toThrow(/Invalid --numDrops/);
+    expect(() => parseCli(['--dropRadius', '0'])).toThrow(/Invalid --dropRadius/);
+    expect(() => parseCli(['--surfacePressure', '-1'])).toThrow(/Invalid --surfacePressure/);
     expect(() => parseCli(['--bcX', 'open'])).toThrow(/Invalid --bcX/);
     expect(() => parseCli(['--bcY', 'open'])).toThrow(/Invalid --bcY/);
     expect(() => parseCli(['--views', 'dye,bogus'])).toThrow(/Invalid view/);

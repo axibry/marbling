@@ -1,7 +1,10 @@
 import {
+  MAX_PIGMENTS,
   isValidAdvectionMode,
   isValidBoundaryMode,
+  isValidDropMode,
   isValidInkRes,
+  isValidOpticalMode,
   isValidPreset,
   isValidSimRes,
   isValidViewMode,
@@ -28,6 +31,15 @@ function parseNum(v: string | null): number | undefined {
   if (v === null) return undefined;
   const n = Number(v);
   return Number.isFinite(n) ? n : undefined;
+}
+
+function parseHexColor(v: string | null): string | undefined {
+  if (!v) return undefined;
+  const clean = v.startsWith('#') ? v.slice(1) : v;
+  if (/^[0-9a-fA-F]{6}$/.test(clean) || /^[0-9a-fA-F]{3}$/.test(clean)) {
+    return `#${clean.toLowerCase()}`;
+  }
+  return undefined;
 }
 
 export function parseUrlState(search: string): ParsedUrlState {
@@ -93,6 +105,51 @@ export function parseUrlState(search: string): ParsedUrlState {
   const view = qs.get('view') ?? qs.get('viewMode');
   if (isValidViewMode(view)) {
     configPatch.viewMode = view;
+  }
+
+  const optical = qs.get('optical') ?? qs.get('opticalMode');
+  if (isValidOpticalMode(optical)) {
+    configPatch.opticalMode = optical;
+  }
+
+  const dropMode = qs.get('dropMode');
+  if (isValidDropMode(dropMode)) {
+    configPatch.dropMode = dropMode;
+  }
+
+  const numDrops = parseNum(qs.get('numDrops'));
+  if (numDrops !== undefined && Number.isInteger(numDrops) && numDrops >= 1 && numDrops <= 512) {
+    configPatch.numDrops = numDrops;
+  }
+
+  const dropRadius = parseNum(qs.get('dropRadius'));
+  if (dropRadius !== undefined && dropRadius > 0 && dropRadius <= 0.45) {
+    configPatch.dropRadius = dropRadius;
+  }
+
+  const dropThickness = parseNum(qs.get('dropThickness'));
+  if (dropThickness !== undefined && dropThickness > 0 && dropThickness <= 10) {
+    configPatch.dropThickness = dropThickness;
+  }
+
+  const dropSurfactant = parseNum(qs.get('dropSurfactant'));
+  if (dropSurfactant !== undefined && dropSurfactant >= 0 && dropSurfactant <= 10) {
+    configPatch.dropSurfactant = dropSurfactant;
+  }
+
+  const surfacePressure = parseNum(qs.get('surfacePressure'));
+  if (surfacePressure !== undefined && surfacePressure >= 0 && surfacePressure <= 20) {
+    configPatch.surfacePressure = surfacePressure;
+  }
+
+  const numColors = parseNum(qs.get('numColors'));
+  if (numColors !== undefined && Number.isInteger(numColors) && numColors >= 1 && numColors <= MAX_PIGMENTS) {
+    configPatch.numColors = numColors;
+  }
+
+  const paperColor = parseHexColor(qs.get('paperColor'));
+  if (paperColor !== undefined) {
+    configPatch.paperColor = paperColor;
   }
 
   const seed = parseNum(qs.get('seed'));

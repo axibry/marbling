@@ -16,15 +16,17 @@ export interface InkMapStats {
   inkReinitCount: number;
   lastReinitTiles: number;
   inkNanCount: number;
+  totalInkVolume: number;
 }
 
 /**
- * Manages Milestone 2 GPU resources and compute passes:
+ * Manages Milestone 2 & 3 GPU resources and compute passes:
  * - Covector / Leapfrog Flow-Map (LFM) velocity ring buffer with GPU-resident adaptive stretch reset
  *   (Nabizadeh et al. 2022; Sun et al. 2025)
- * - Decoupled high-resolution (`inkRes`) bidirectional ink flow maps (Qu et al. 2019 BiMocq2)
+ * - Decoupled high-resolution (`inkRes`) 8-channel pigment thickness buffers (`2 * M * M` vec4f)
+ *   and bidirectional ink flow maps (Qu et al. 2019 BiMocq2)
  * - Per-tile local reinitialization with race-free dependency closure (Narita & Ando 2022)
- * - Boussinesq vertical buoyancy coupling from `dye.a`
+ * - Per-pigment Boussinesq vertical buoyancy coupling and tray-integrated ink volume reduction
  */
 export class FlowMapSystem {
   private readonly gpu: GpuContext;
@@ -41,7 +43,7 @@ export class FlowMapSystem {
   private vPreDelta: StorageBuffer;
   private readonly ringMeta: StorageBuffer;
 
-  // Decoupled ink & flow-map buffers at inkRes
+  // Decoupled 8-channel ink (2 * M * M vec4f) & flow-map buffers at inkRes
   private _dye: PingPongBuffer;
   private _dyeInit: StorageBuffer;
   private _dyeBase: StorageBuffer;
@@ -69,7 +71,7 @@ export class FlowMapSystem {
   private readonly inkReinitVerifyUniform: UniformBuffer;
   private readonly inkReinitSlUniform: UniformBuffer;
 
-  private readonly lfmData = new ArrayBuffer(64);
+  private readonly lfmData = new ArrayBuffer(96);
   private readonly lfmU32 = new Uint32Array(this.lfmData);
   private readonly lfmF32 = new Float32Array(this.lfmData);
 
@@ -143,9 +145,9 @@ export class FlowMapSystem {
     this.tileReinit = inkBufs.tileReinit;
     this.mapStats = new StorageBuffer(gpu, 'flowmap:mapStats', 8, 4);
 
-    this.lfmMidBuoyUniform = new UniformBuffer(gpu, 'lfm:midBuoy', 64);
-    this.lfmFullBuoyUniform = new UniformBuffer(gpu, 'lfm:fullBuoy', 64);
-    this.lfmAdvectUniform = new UniformBuffer(gpu, 'lfm:advect', 64);
+    this.lfmMidBuoyUniform = new UniformBuffer(gpu, 'lfm:midBuoy', 96);
+    this.lfmFullBuoyUniform = new UniformBuffer(gpu, 'lfm:fullBuoy', 96);
+    this.lfmAdvectUniform = new UniformBuffer(gpu, 'lfm:advect', 96);
     this.inkMapUniform = new UniformBuffer(gpu, 'ink:mapParams', 48);
     this.inkReinitUniform = new UniformBuffer(gpu, 'ink:reinitParams', 48);
     this.inkReinitOddUniform = new UniformBuffer(gpu, 'ink:reinitOddParams', 48);
@@ -207,6 +209,10 @@ export class FlowMapSystem {
     return this._phi;
   }
 
+  get mapStatsBuffer(): StorageBuffer {
+    return this.mapStats;
+  }
+
   get tilesPerSide(): number {
     return Math.max(1, this._inkRes >> 4);
   }
@@ -234,15 +240,17 @@ export class FlowMapSystem {
     const tps = Math.max(1, m >> 4);
     const numTiles = tps * tps;
     return {
-      dye: new PingPongBuffer(this.gpu, `ink:dye:${m}`, cells, 16),
-      dyeInit: new StorageBuffer(this.gpu, `ink:dyeInit:${m}`, cells, 16),
-      dyeBase: new StorageBuffer(this.gpu, `ink:dyeBase:${m}`, cells, 16),
+      // Packed 8-channel pigment thickness: 2 consecutive vec4f per cell (h0..h3, h4..h7)
+      dye: new PingPongBuffer(this.gpu, `ink:thick:${m}`, cells * 2, 16),
+      dyeInit: new StorageBuffer(this.gpu, `ink:init:${m}`, cells * 2, 16),
+      dyeBase: new StorageBuffer(this.gpu, `ink:base:${m}`, cells * 2, 16),
       psi: new PingPongBuffer(this.gpu, `ink:psi:${m}`, cells, 8),
       phi: new StorageBuffer(this.gpu, `ink:phi:${m}`, cells, 8),
       phiBase: new StorageBuffer(this.gpu, `ink:phiBase:${m}`, cells, 8),
       cellEpoch: new PingPongBuffer(this.gpu, `ink:epoch:${m}`, cells, 4),
       tileEpoch: new StorageBuffer(this.gpu, `ink:tileEpoch:${m}`, numTiles, 4),
-      tileDist: new StorageBuffer(this.gpu, `ink:tileDist:${m}`, numTiles, 4),
+      // vec2<f32> per tile: .x = max distortion, .y = tile ink thickness sum
+      tileDist: new StorageBuffer(this.gpu, `ink:tileDist:${m}`, numTiles, 8),
       tileReinit: new StorageBuffer(this.gpu, `ink:tileReinit:${m}`, numTiles, 4),
     };
   }
@@ -338,6 +346,9 @@ export class FlowMapSystem {
     this.lfmU32[13] = 0;
     this.lfmU32[14] = 0;
     this.lfmU32[15] = 0;
+    for (let k = 0; k < 8; k++) {
+      this.lfmF32[16 + k] = cfg.pigments[k]?.density ?? 0;
+    }
     target.write(new Uint8Array(this.lfmData));
   }
 
@@ -873,41 +884,52 @@ export class FlowMapSystem {
   }
 
   /**
-   * Reads `mapStats` from the GPU, refreshing `inkNanCount` first if ink was mutated out-of-step
-   * (e.g., after `splat-dye` or `injectNaNForTest('dye')`).
+   * Encodes an in-command-encoder scan of `dye.read` updating `mapStats.inkNanCount` and
+   * `mapStats.totalVolBits` (without altering distortion or reinit counters).
+   * Used after drops, splats, and preset loads so downstream physics drops see live tray volume on GPU.
+   */
+  encodeRefreshInkStats(encoder: GPUCommandEncoder, cfg: SimConfig): void {
+    const m = this._inkRes;
+    this.writeInkReinitUniform(this.inkReinitVerifyUniform, cfg, 1);
+    const pass = encoder.beginComputePass({ label: 'ink:stats-refresh' });
+    this.reinitKernels.measure_ink_nan_sl.dispatch2D(
+      pass,
+      [this.inkReinitVerifyUniform, null, null, null, null, this.tileDist, this.tileReinit, null, this._dye.read],
+      m,
+      m,
+      16,
+      16,
+    );
+    this.reinitKernels.finalize_tile_reinit.dispatch1D(
+      pass,
+      [this.inkReinitVerifyUniform, null, null, null, null, this.tileDist, this.tileReinit, this.mapStats],
+      256,
+      256,
+    );
+    pass.end();
+    this.inkNanDirty = false;
+  }
+
+  /**
+   * Reads `mapStats` from the GPU, refreshing `inkNanCount` & `totalInkVolume` first if ink was
+   * mutated out-of-step (e.g., after `splat-dye`, `drop`, or `injectNaNForTest('dye')`).
    */
   async readMapStats(cfg: SimConfig): Promise<InkMapStats> {
     if (this.inkNanDirty) {
-      const m = this._inkRes;
-      this.writeInkReinitUniform(this.inkReinitVerifyUniform, cfg, 1);
-      const encoder = this.gpu.device.createCommandEncoder({ label: 'ink:nan-refresh' });
-      const pass = encoder.beginComputePass({ label: 'ink:nan-refresh' });
-      this.reinitKernels.measure_ink_nan_sl.dispatch2D(
-        pass,
-        [this.inkReinitVerifyUniform, null, null, null, null, this.tileDist, this.tileReinit, null, this._dye.read],
-        m,
-        m,
-        16,
-        16,
-      );
-      this.reinitKernels.finalize_tile_reinit.dispatch1D(
-        pass,
-        [this.inkReinitVerifyUniform, null, null, null, null, this.tileDist, this.tileReinit, this.mapStats],
-        256,
-        256,
-      );
-      pass.end();
+      const encoder = this.gpu.device.createCommandEncoder({ label: 'ink:stats-refresh' });
+      this.encodeRefreshInkStats(encoder, cfg);
       this.gpu.device.queue.submit([encoder.finish()]);
-      this.inkNanDirty = false;
     }
 
     const raw = await this.mapStats.readUint32(0, 8);
-    const f32View = new Float32Array(raw.buffer, raw.byteOffset, 1);
+    const distView = new Float32Array(raw.buffer, raw.byteOffset, 1);
+    const volView = new Float32Array(raw.buffer, raw.byteOffset + 6 * 4, 1);
     return {
-      maxMapDistortion: f32View[0],
+      maxMapDistortion: distView[0],
       inkReinitCount: raw[1],
       lastReinitTiles: raw[2],
       inkNanCount: raw[4],
+      totalInkVolume: volView[0],
     };
   }
 

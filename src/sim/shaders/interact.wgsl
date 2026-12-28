@@ -94,7 +94,25 @@ fn stir_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
-// Bindings: 0 (params: n=inkRes, mode=simRes), 3 (dye), 4 (solid)
+fn one_hot_h0(slot: u32, thickness: f32) -> vec4<f32> {
+  return vec4<f32>(
+    select(0.0, thickness, slot == 0u),
+    select(0.0, thickness, slot == 1u),
+    select(0.0, thickness, slot == 2u),
+    select(0.0, thickness, slot == 3u),
+  );
+}
+
+fn one_hot_h1(slot: u32, thickness: f32) -> vec4<f32> {
+  return vec4<f32>(
+    select(0.0, thickness, slot == 4u),
+    select(0.0, thickness, slot == 5u),
+    select(0.0, thickness, slot == 6u),
+    select(0.0, thickness, slot == 7u),
+  );
+}
+
+// Bindings: 0 (params: n=inkRes, mode=simRes, r=pigmentIndex, strength=targetThickness), 3 (dye=packed 8-ch ink), 4 (solid)
 @compute @workgroup_size(8, 8)
 fn splat_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.n;
@@ -120,9 +138,13 @@ fn splat_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let edge = max(1.5 / f32(m), params.radius * 0.12);
   let mask = 1.0 - smoothstep(params.radius - edge, params.radius + edge, d);
   if (mask > 1e-4) {
-    let cur = dye[cid];
-    let targetCol = vec4<f32>(params.r, params.g, params.b, cur.a);
-    dye[cid] = mix(cur, targetCol, mask);
+    let b = cid * 2u;
+    let slot = min(u32(max(params.r, 0.0) + 0.5), 7u);
+    let thick = max(params.strength, 0.0);
+    let t0 = one_hot_h0(slot, thick);
+    let t1 = one_hot_h1(slot, thick);
+    dye[b] = mix(dye[b], t0, mask);
+    dye[b + 1u] = mix(dye[b + 1u], t1, mask);
   }
 }
 
@@ -147,14 +169,6 @@ fn paint_obstacle(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
-fn palette_color(band: f32) -> vec3<f32> {
-  let idx_b = u32(floor(band)) % 5u;
-  if (idx_b == 0u) { return vec3<f32>(0.09, 0.25, 0.38); } // deep indigo-teal
-  if (idx_b == 1u) { return vec3<f32>(0.18, 0.62, 0.60); } // seafoam
-  if (idx_b == 2u) { return vec3<f32>(0.94, 0.85, 0.62); } // warm cream
-  if (idx_b == 3u) { return vec3<f32>(0.88, 0.42, 0.34); } // terracotta coral
-  return vec3<f32>(0.46, 0.28, 0.62);                      // plum violet
-}
 
 // True Lamb-Oseen vortex velocity with nonzero circulation Gamma:
 // u_theta(r) = (Gamma / (2*pi*r)) * (1 - exp(-r^2 / a^2))
@@ -277,9 +291,9 @@ fn init_preset_solid(@builtin(global_invocation_id) gid: vec3<u32>) {
   solid[cid] = isSolid;
 }
 
-// Preset initializer on decoupled high-res dye (at inkRes)
-// Stores Boussinesq density in dye.a (0.5 = neutral, 1.0 = heavy upper layer, 0.0 = light lower layer)
-// Bindings: 0 (params: n=inkRes), 3 (dye)
+// Preset initializer on decoupled high-res 8-channel ink thickness (at inkRes)
+// mode 0 = swirl, 1 = vortex-pair, 2 = shear-jet, 3 = channel-obstacle, 4 = rayleigh-taylor, 5 = stone (bare bath)
+// Bindings: 0 (params: n=inkRes), 3 (dye = packed 2*M*M vec4f)
 @compute @workgroup_size(8, 8)
 fn init_preset_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.n;
@@ -288,46 +302,43 @@ fn init_preset_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= m || j >= m) { return; }
 
   let cid = idx_cell(i, j, m);
+  let b = cid * 2u;
   let x = (f32(i) + 0.5) / f32(m);
   let y = (f32(j) + 0.5) / f32(m);
-  var col = vec3<f32>(0.1, 0.1, 0.1);
-  var density = 0.5;
+  var h0 = vec4<f32>(0.0);
+  var h1 = vec4<f32>(0.0);
 
   if (params.mode == 0u) {
-    // Swirl: vibrant horizontal marbling stripes with subtle wave
+    // Swirl: vibrant 5-pigment horizontal marbling stripes with subtle wave
     let wy = y + 0.025 * sin(x * 6.2831853 * 2.0 + params.strength);
-    let band = fract(wy) * 10.0;
-    col = palette_color(band);
+    let slot = u32(floor(fract(wy) * 10.0)) % 5u;
+    h0 = one_hot_h0(slot, 1.4);
+    h1 = one_hot_h1(slot, 1.4);
   } else if (params.mode == 1u) {
-    // Vortex-pair: crisp 8-band marbled canvas
-    let band = floor(y * 8.0);
-    col = palette_color(band);
+    // Vortex-pair: crisp 8-band marbled canvas across 5 pigments
+    let slot = u32(floor(y * 8.0)) % 5u;
+    h0 = one_hot_h0(slot, 1.4);
+    h1 = one_hot_h1(slot, 1.4);
   } else if (params.mode == 2u) {
-    // Shear-jet (Jovian preview): alternating ochre/cream/rust/slate atmospheric bands
-    let band = floor(y * 10.0);
-    let idx_b = u32(band) % 4u;
-    if (idx_b == 0u) { col = vec3<f32>(0.86, 0.78, 0.66); }
-    else if (idx_b == 1u) { col = vec3<f32>(0.76, 0.45, 0.28); }
-    else if (idx_b == 2u) { col = vec3<f32>(0.52, 0.36, 0.28); }
-    else { col = vec3<f32>(0.93, 0.89, 0.80); }
+    // Shear-jet (Jovian preview): alternating 4 atmospheric cloud bands
+    let slot = u32(floor(y * 10.0)) % 4u;
+    h0 = one_hot_h0(slot, 1.4);
   } else if (params.mode == 3u) {
-    // Channel-obstacle: banded stream
+    // Channel-obstacle: alternating pigment 0 (blue) / pigment 1 (amber) banded stream
     let band = step(0.5, fract(y * 8.0));
-    col = mix(vec3<f32>(0.11, 0.30, 0.48), vec3<f32>(0.93, 0.67, 0.28), band);
-  } else {
-    // Rayleigh-Taylor benchmark: sharp heavy marine-cobalt layer over light saffron-amber layer
-    // with classic periodic cosine perturbation that develops a mushroom plume + secondary KH roll-up.
+    h0 = vec4<f32>((1.0 - band) * 2.0, band * 2.0, 0.0, 0.0);
+  } else if (params.mode == 4u) {
+    // Rayleigh-Taylor benchmark: sharp heavy cobalt (slot 1, density=+1) over light amber (slot 0, density=-1)
     let pi2 = 6.28318530718;
     let yMid = 0.5 + 0.035 * cos(pi2 * x);
     let aa = 0.75 / f32(m);
     let t = smoothstep(-aa, aa, y - yMid);
-    let cLight = vec3<f32>(0.95, 0.66, 0.22);
-    let cHeavy = vec3<f32>(0.09, 0.22, 0.46);
-    col = mix(cLight, cHeavy, t);
-    density = t;
+    h0 = vec4<f32>(1.0 - t, t, 0.0, 0.0);
   }
+  // mode 5u (stone) starts as bare bath (h0 = 0, h1 = 0) before analytic Stone drops are stamped
 
-  dye[cid] = vec4<f32>(col, density);
+  dye[b] = h0;
+  dye[b + 1u] = h1;
 }
 
 // Preset velocity initializer on u faces

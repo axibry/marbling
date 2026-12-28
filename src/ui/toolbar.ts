@@ -48,6 +48,8 @@ export function createToolbar(
   addButton('stir', 'Stir', '1', () => selectTool('stir'));
   addButton('dye', 'Dye', '2', () => selectTool('dye'));
   addButton('obstacle', 'Obstacle', '3', () => selectTool('obstacle'));
+  addButton('drop', 'Drop', '4', () => selectTool('drop'));
+  addButton('suminagashi', 'Sumi', '5', () => selectTool('suminagashi'));
   addSep();
 
   const pauseBtn = addButton('pause', 'Pause', 'P', () => {
@@ -85,7 +87,7 @@ export function createToolbar(
 
   const sync = () => {
     const activeTool = viewport.getTool();
-    for (const tool of ['stir', 'dye', 'obstacle'] as const) {
+    for (const tool of ['stir', 'dye', 'obstacle', 'drop', 'suminagashi'] as const) {
       buttons.get(tool)?.classList.toggle('active', activeTool === tool);
     }
     const paused = engine.isPaused();
@@ -110,6 +112,12 @@ export function createToolbar(
         break;
       case '3':
         selectTool('obstacle');
+        break;
+      case '4':
+        selectTool('drop');
+        break;
+      case '5':
+        selectTool('suminagashi');
         break;
       case 'p':
         if (engine.isPaused()) engine.resume();

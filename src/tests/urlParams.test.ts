@@ -47,9 +47,28 @@ describe('parseUrlState', () => {
     });
   });
 
+  it('parses Milestone 3 stone preset, optical mode, thickness view, drop physics, and palette params', () => {
+    const parsed = parseUrlState(
+      '?preset=stone&optical=turbulent&view=thickness&dropMode=analytic&numDrops=64&dropRadius=0.07&dropThickness=0.8&dropSurfactant=1.4&surfacePressure=1.5&numColors=6&paperColor=f8f4ec',
+    );
+    expect(parsed.configPatch).toEqual({
+      preset: 'stone',
+      opticalMode: 'turbulent',
+      viewMode: 'thickness',
+      dropMode: 'analytic',
+      numDrops: 64,
+      dropRadius: 0.07,
+      dropThickness: 0.8,
+      dropSurfactant: 1.4,
+      surfacePressure: 1.5,
+      numColors: 6,
+      paperColor: '#f8f4ec',
+    });
+  });
+
   it('ignores invalid or out-of-range parameters safely', () => {
     const parsed = parseUrlState(
-      '?preset=bogus&simRes=300&inkRes=999&advection=bogus&lfmWindow=99&reinitThreshold=-1&buoyancy=NaN&bcX=nope&steps=-5&dt=99&view=nope',
+      '?preset=bogus&simRes=300&inkRes=999&advection=bogus&lfmWindow=99&reinitThreshold=-1&buoyancy=NaN&optical=bogus&dropMode=bogus&numDrops=0&paperColor=xyz&bcX=nope&steps=-5&dt=99&view=nope',
     );
     expect(parsed.configPatch).toEqual({});
     expect(parsed.bcOverride).toEqual({});
@@ -70,6 +89,7 @@ describe('types helpers', () => {
     expect(viewModeToInt('pressure')).toBe(3);
     expect(viewModeToInt('divergence')).toBe(4);
     expect(viewModeToInt('displacement')).toBe(5);
+    expect(viewModeToInt('thickness')).toBe(6);
   });
 
   it('converts 3-digit and 6-digit hex colors', () => {

@@ -1,3 +1,8 @@
+// Digital Marbling WebGPU Renderer — Thin-Film Kubelka-Munk Optics & Solver Debug Views
+// References:
+// - Kubelka & Munk (1931); Kubelka (1948): analytical thin-film reflectance over substrate
+// - Amanda Ghassaei (2022): 2x2 seamless tiling preview & solver debug visualizations
+
 struct RenderParams {
   n: u32,
   viewMode: u32,
@@ -7,6 +12,17 @@ struct RenderParams {
   gain: f32,
   inkRes: u32,
   pad1: u32,
+};
+
+struct PaletteUniform {
+  // K[i].rgb = absorption coefficients, K[i].a = buoyancy density
+  K: array<vec4<f32>, 8>,
+  // S[i].rgb = scattering coefficients, S[i].a = opacity
+  S: array<vec4<f32>, 8>,
+  // paperAndMode.rgb = linear paper/bath reflectance R_g, paperAndMode.a = opticalMode (0=marbling, 1=turbulent)
+  paperAndMode: vec4<f32>,
+  // opticalParams.x = depthScale, opticalParams.y = softOpticalBlend
+  opticalParams: vec4<f32>,
 };
 
 struct VsOut {
@@ -30,7 +46,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 }
 
 @group(0) @binding(0) var<uniform> params: RenderParams;
-@group(0) @binding(1) var<storage, read> dye: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> ink: array<vec4<f32>>;      // packed 2*M*M: h03, h47
 @group(0) @binding(2) var<storage, read> u_field: array<f32>;
 @group(0) @binding(3) var<storage, read> v_field: array<f32>;
 @group(0) @binding(4) var<storage, read> p_field: array<f32>;
@@ -38,6 +54,12 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 @group(0) @binding(6) var<storage, read> vort_field: array<f32>;
 @group(0) @binding(7) var<storage, read> solid: array<f32>;
 @group(0) @binding(8) var<storage, read> psi_field: array<vec2<f32>>;
+@group(0) @binding(9) var<uniform> palette: PaletteUniform;
+
+struct Ink8 {
+  h0: vec4<f32>,
+  h1: vec4<f32>,
+};
 
 fn idx_cell(i: u32, j: u32, n: u32) -> u32 {
   return j * n + i;
@@ -101,6 +123,109 @@ fn is_solid_ink(i: u32, j: u32, m: u32) -> bool {
   return solid[idx_cell(sx, sy, n)] > 0.5;
 }
 
+fn read_ink_cell(cid: u32) -> Ink8 {
+  let b = cid * 2u;
+  return Ink8(ink[b], ink[b + 1u]);
+}
+
+fn sample_ink_bilinear(uvIn: vec2<f32>, m: u32) -> Ink8 {
+  let uv = vec2<f32>(
+    select(clamp(uvIn.x, 0.0, 1.0), uvIn.x - floor(uvIn.x), params.bcX == 0u),
+    select(clamp(uvIn.y, 0.0, 1.0), uvIn.y - floor(uvIn.y), params.bcY == 0u),
+  );
+  let cm = cell_coords_res(uv, m);
+  let tm = cell_frac_res(uv, m);
+  let id00 = idx_cell(cm.x, cm.z, m);
+  let id10 = idx_cell(cm.y, cm.z, m);
+  let id01 = idx_cell(cm.x, cm.w, m);
+  let id11 = idx_cell(cm.y, cm.w, m);
+  let w00 = select((1.0 - tm.x) * (1.0 - tm.y), 0.0, is_solid_ink(cm.x, cm.z, m));
+  let w10 = select(tm.x * (1.0 - tm.y), 0.0, is_solid_ink(cm.y, cm.z, m));
+  let w01 = select((1.0 - tm.x) * tm.y, 0.0, is_solid_ink(cm.x, cm.w, m));
+  let w11 = select(tm.x * tm.y, 0.0, is_solid_ink(cm.y, cm.w, m));
+  let wSum = w00 + w10 + w01 + w11;
+  if (wSum <= 1e-6) {
+    let im = min(u32(floor(uv.x * f32(m))), m - 1u);
+    let jm = min(u32(floor(uv.y * f32(m))), m - 1u);
+    return read_ink_cell(idx_cell(im, jm, m));
+  }
+  let c00 = read_ink_cell(id00);
+  let c10 = read_ink_cell(id10);
+  let c01 = read_ink_cell(id01);
+  let c11 = read_ink_cell(id11);
+  let invW = 1.0 / wSum;
+  return Ink8(
+    max(vec4<f32>(0.0), (c00.h0 * w00 + c10.h0 * w10 + c01.h0 * w01 + c11.h0 * w11) * invW),
+    max(vec4<f32>(0.0), (c00.h1 * w00 + c10.h1 * w10 + c01.h1 * w01 + c11.h1 * w11) * invW),
+  );
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+  let x = clamp(c, 0.0, 1.0);
+  if (x <= 0.0031308) {
+    return x * 12.92;
+  }
+  return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(linear_to_srgb_ch(c.r), linear_to_srgb_ch(c.g), linear_to_srgb_ch(c.b));
+}
+
+// Overflow-free exact single-channel thin-film Kubelka-Munk reflectance over substrate R_g.
+fn eval_km_channel(kh: f32, sh: f32, rg: f32) -> f32 {
+  let k = max(0.0, kh);
+  let s = max(0.0, sh);
+  let g = clamp(rg, 0.0, 1.0);
+  let a = k + s;
+  if (a <= 1e-7) {
+    return g;
+  }
+  let b = sqrt(max(0.0, k * (k + 2.0 * s)));
+  if (b < 1e-4) {
+    let r0 = s / (1.0 + s);
+    let t0 = 1.0 / (1.0 + s);
+    return clamp(r0 + (t0 * t0 * g) / max(1e-7, 1.0 - r0 * g), 0.0, 1.0);
+  }
+  let e1 = exp(-min(b, 40.0));
+  let e2 = e1 * e1;
+  let oneMinusE2 = 1.0 - e2;
+  let denom = max(1e-12, a * oneMinusE2 + b * (1.0 + e2));
+  let r0 = (s * oneMinusE2) / denom;
+  let t0 = (2.0 * b * e1) / denom;
+  return clamp(r0 + (t0 * t0 * g) / max(1e-7, 1.0 - r0 * g), 0.0, 1.0);
+}
+
+fn eval_km_srgb(h: Ink8, depthScale: f32) -> vec3<f32> {
+  let h0 = max(vec4<f32>(0.0), h.h0) * depthScale;
+  let h1 = max(vec4<f32>(0.0), h.h1) * depthScale;
+  let kh =
+    h0.x * palette.K[0].rgb +
+    h0.y * palette.K[1].rgb +
+    h0.z * palette.K[2].rgb +
+    h0.w * palette.K[3].rgb +
+    h1.x * palette.K[4].rgb +
+    h1.y * palette.K[5].rgb +
+    h1.z * palette.K[6].rgb +
+    h1.w * palette.K[7].rgb;
+  let sh =
+    h0.x * palette.S[0].rgb +
+    h0.y * palette.S[1].rgb +
+    h0.z * palette.S[2].rgb +
+    h0.w * palette.S[3].rgb +
+    h1.x * palette.S[4].rgb +
+    h1.y * palette.S[5].rgb +
+    h1.z * palette.S[6].rgb +
+    h1.w * palette.S[7].rgb;
+  let rg = palette.paperAndMode.rgb;
+  let lin = vec3<f32>(
+    eval_km_channel(kh.r, sh.r, rg.r),
+    eval_km_channel(kh.g, sh.g, rg.g),
+    eval_km_channel(kh.b, sh.b, rg.b),
+  );
+  return linear_to_srgb(lin);
+}
+
 fn diverging_cmap(val: f32) -> vec3<f32> {
   let x = clamp(val, -1.0, 1.0);
   let neg = vec3<f32>(0.14, 0.52, 0.92);
@@ -123,13 +248,34 @@ fn heat_cmap(t_in: f32) -> vec3<f32> {
   return mix(c2, c3, (t - 0.66) / 0.34);
 }
 
+fn thickness_cmap(hTotal: f32, gain: f32) -> vec3<f32> {
+  let t = clamp(1.0 - exp(-max(0.0, hTotal) * 0.65 * gain), 0.0, 1.0);
+  let c0 = vec3<f32>(0.055, 0.07, 0.10);
+  let c1 = vec3<f32>(0.09, 0.40, 0.52);
+  let c2 = vec3<f32>(0.24, 0.72, 0.60);
+  let c3 = vec3<f32>(0.93, 0.66, 0.22);
+  let c4 = vec3<f32>(0.99, 0.96, 0.84);
+  var base: vec3<f32>;
+  if (t < 0.25) { base = mix(c0, c1, t / 0.25); }
+  else if (t < 0.50) { base = mix(c1, c2, (t - 0.25) / 0.25); }
+  else if (t < 0.78) { base = mix(c2, c3, (t - 0.50) / 0.28); }
+  else { base = mix(c3, c4, (t - 0.78) / 0.22); }
+
+  // Subtle iso-thickness contour lines every 0.5 thickness units above bare bath
+  if (hTotal > 0.05) {
+    let phase = fract(hTotal * 2.0);
+    let dist = min(phase, 1.0 - phase);
+    let contour = 1.0 - smoothstep(0.015, 0.045, dist);
+    base = mix(base, vec3<f32>(1.0, 1.0, 1.0), contour * 0.18);
+  }
+  return base;
+}
+
 fn displacement_cmap(d: vec2<f32>, uv: vec2<f32>, gain: f32) -> vec3<f32> {
   let mag = length(d) * gain * 3.0;
   let ang = atan2(d.y, d.x);
-  // Smooth cyclic hue from displacement direction
   let hue = 0.55 + 0.45 * cos(vec3<f32>(0.0, 2.0943951, 4.1887902) + ang);
   let base = mix(vec3<f32>(0.07, 0.08, 0.11), hue, clamp(tanh(mag * 1.15), 0.0, 1.0));
-  // Subtle Lagrangian pullback reference grid lines (uv + d) to expose stretching/folding
   let src = fract((uv + d) * 16.0);
   let lineDist = min(min(src.x, 1.0 - src.x), min(src.y, 1.0 - src.y));
   let gridLine = 1.0 - smoothstep(0.02, 0.06, lineDist);
@@ -160,43 +306,42 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   var color = vec3<f32>(0.0);
 
   if (isSolid) {
-    // Subtle dark metallic hatch for solid obstacles
     let hatch = 0.5 + 0.5 * sin((uv.x + uv.y) * 140.0);
     color = mix(vec3<f32>(0.16, 0.18, 0.22), vec3<f32>(0.24, 0.27, 0.32), hatch * 0.35);
   } else if (params.viewMode == 0u) {
-    // High-resolution dye view at inkRes (zero-weight solid neighbors to prevent obstacle halo)
-    let cm = cell_coords_res(uv, m);
-    let tm = cell_frac_res(uv, m);
-    let id00 = idx_cell(cm.x, cm.z, m);
-    let id10 = idx_cell(cm.y, cm.z, m);
-    let id01 = idx_cell(cm.x, cm.w, m);
-    let id11 = idx_cell(cm.y, cm.w, m);
-    let w00 = select((1.0 - tm.x) * (1.0 - tm.y), 0.0, is_solid_ink(cm.x, cm.z, m));
-    let w10 = select(tm.x * (1.0 - tm.y), 0.0, is_solid_ink(cm.y, cm.z, m));
-    let w01 = select((1.0 - tm.x) * tm.y, 0.0, is_solid_ink(cm.x, cm.w, m));
-    let w11 = select(tm.x * tm.y, 0.0, is_solid_ink(cm.y, cm.w, m));
-    let wSum = w00 + w10 + w01 + w11;
-    if (wSum <= 1e-6) {
-      let im = min(u32(floor(uv.x * f32(m))), m - 1u);
-      let jm = min(u32(floor(uv.y * f32(m))), m - 1u);
-      color = dye[idx_cell(im, jm, m)].rgb;
+    // High-resolution 8-channel thin-film Kubelka-Munk optical shading
+    let depthScale = palette.opticalParams.x;
+    if (palette.paperAndMode.a > 0.5) {
+      // Turbulent (Soft Optical K-M): 5-tap subpixel optical-depth integration prevents muddy RGB averaging
+      let stepUv = 0.75 / f32(m);
+      let offsets = array<vec2<f32>, 5>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(stepUv, stepUv),
+        vec2<f32>(-stepUv, stepUv),
+        vec2<f32>(stepUv, -stepUv),
+        vec2<f32>(-stepUv, -stepUv),
+      );
+      let weights = array<f32, 5>(0.4, 0.15, 0.15, 0.15, 0.15);
+      var sum0 = vec4<f32>(0.0);
+      var sum1 = vec4<f32>(0.0);
+      for (var tap = 0u; tap < 5u; tap++) {
+        let s = sample_ink_bilinear(uv + offsets[tap], m);
+        sum0 += s.h0 * weights[tap];
+        sum1 += s.h1 * weights[tap];
+      }
+      color = eval_km_srgb(Ink8(sum0, sum1), depthScale);
     } else {
-      color = (
-        dye[id00].rgb * w00 +
-        dye[id10].rgb * w10 +
-        dye[id01].rgb * w01 +
-        dye[id11].rgb * w11
-      ) / wSum;
+      // Marbling (Sharp K-M): crisp single-tap thin-film Kubelka-Munk
+      let h = sample_ink_bilinear(uv, m);
+      color = eval_km_srgb(h, depthScale);
     }
   } else if (params.viewMode == 1u) {
-    // Velocity field: speed magnitude + subtle direction hue
     let ux = 0.5 * (u_field[jNear * (n + 1u) + iNear] + u_field[jNear * (n + 1u) + iNear + 1u]);
     let vy = 0.5 * (v_field[jNear * n + iNear] + v_field[(jNear + 1u) * n + iNear]);
     let spd = sqrt(ux * ux + vy * vy) * params.gain * 1.4;
     let dirTint = vec3<f32>(0.5 + 0.5 * (ux / max(spd, 0.05)), 0.55, 0.5 + 0.5 * (vy / max(spd, 0.05)));
     color = mix(heat_cmap(spd), dirTint * clamp(spd, 0.0, 1.0), 0.32);
   } else if (params.viewMode == 2u) {
-    // Vorticity
     let v00 = vort_field[idx_cell(c.x, c.z, n)];
     let v10 = vort_field[idx_cell(c.y, c.z, n)];
     let v01 = vort_field[idx_cell(c.x, c.w, n)];
@@ -204,7 +349,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let vVal = mix(mix(v00, v10, t.x), mix(v01, v11, t.x), t.y);
     color = diverging_cmap(tanh(vVal * 0.12 * params.gain));
   } else if (params.viewMode == 3u) {
-    // Pressure
     let p00 = p_field[idx_cell(c.x, c.z, n)];
     let p10 = p_field[idx_cell(c.y, c.z, n)];
     let p01 = p_field[idx_cell(c.x, c.w, n)];
@@ -212,13 +356,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let pVal = mix(mix(p00, p10, t.x), mix(p01, p11, t.x), t.y);
     color = diverging_cmap(tanh(pVal * 2.5 * params.gain));
   } else if (params.viewMode == 4u) {
-    // Divergence error (log-scaled heatmap so 1e-6 .. 1e0 are inspectable)
     let dv = abs(div_field[idx_cell(iNear, jNear, n)]);
     let logv = clamp((log2(max(dv, 1e-7)) + 20.0) / 20.0, 0.0, 1.0);
     color = heat_cmap(logv * params.gain);
-  } else {
-    // Show Disp (viewMode == 5u): backward flow-map displacement d_psi(x) = psi(x) - x
-    // Zero-weight solid neighbors to prevent zero-displacement halo around obstacles
+  } else if (params.viewMode == 5u) {
     let cm = cell_coords_res(uv, m);
     let tm = cell_frac_res(uv, m);
     let id00 = idx_cell(cm.x, cm.z, m);
@@ -244,6 +385,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       ) / wSum;
     }
     color = displacement_cmap(dVal, uv, params.gain);
+  } else {
+    // Thickness Heatmap (viewMode == 6u): total ink thickness H = sum_{k=0..7} h_k
+    let h = sample_ink_bilinear(uv, m);
+    let hTotal = dot(h.h0, vec4<f32>(1.0)) + dot(h.h1, vec4<f32>(1.0));
+    color = thickness_cmap(hTotal, params.gain);
   }
 
   if (tileLine > 0.5) {

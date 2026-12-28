@@ -1,4 +1,5 @@
 import type { SimulationEngine } from '../sim/engine';
+import { computeEffectiveDropParams } from '../sim/dropMath';
 import { hexToRgbNormalized, type BoundaryMode, type RecipeOp, type ToolMode } from '../sim/types';
 
 export interface TraySegment {
@@ -144,6 +145,7 @@ export class CanvasViewport {
   private activePointerId: number | null = null;
   private lastClientX = 0;
   private lastClientY = 0;
+  private pointerInside = false;
   private lastCanvasU = 0;
   private lastCanvasV = 0;
 
@@ -175,10 +177,17 @@ export class CanvasViewport {
 
   setTool(tool: ToolMode): void {
     this.tool = tool;
+    this.syncCursorRing();
   }
 
   getTool(): ToolMode {
     return this.tool;
+  }
+
+  syncCursorRing(): void {
+    if (this.pointerInside) {
+      this.updateCursorRing(this.lastClientX, this.lastClientY, true);
+    }
   }
 
   resetCamera(): void {
@@ -237,8 +246,30 @@ export class CanvasViewport {
     const cfg = this.engine.getConfig();
     const rect = this.canvas.getBoundingClientRect();
     const tileScale = cfg.tiledPreview ? 2.0 : 1.0;
-    const radiusScale = this.tool === 'obstacle' ? 0.75 : 1.0;
-    const radiusPx = ((cfg.brushRadius * radiusScale) / tileScale) * rect.width;
+
+    let trayRadius: number;
+    if (this.tool === 'drop' || this.tool === 'suminagashi') {
+      const slot = this.engine.peekNextDropPigment();
+      const pig = cfg.pigments[slot];
+      const surf = Math.max(0.15, (pig?.surfactant ?? 1.0) * cfg.dropSurfactant);
+      const eff = computeEffectiveDropParams(
+        cfg.dropRadius,
+        cfg.dropThickness,
+        this.engine.getCachedTotalInkVolume(),
+        cfg.surfacePressure,
+        surf,
+      );
+      trayRadius = this.tool === 'suminagashi' ? eff.radius * 1.45 : eff.radius;
+      this.cursorRing.style.borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.85)';
+      this.cursorRing.style.borderStyle = this.tool === 'suminagashi' ? 'dashed' : 'solid';
+    } else {
+      const radiusScale = this.tool === 'obstacle' ? 0.75 : 1.0;
+      trayRadius = cfg.brushRadius * radiusScale;
+      this.cursorRing.style.borderColor = 'rgba(255, 255, 255, 0.72)';
+      this.cursorRing.style.borderStyle = 'solid';
+    }
+
+    const radiusPx = (trayRadius / tileScale) * rect.width;
     this.cursorRing.style.display = 'block';
     this.cursorRing.style.left = `${clientX}px`;
     this.cursorRing.style.top = `${clientY}px`;
@@ -251,6 +282,7 @@ export class CanvasViewport {
     this.isPanning = false;
     this.isDrawing = false;
     this.spaceHeld = false;
+    this.pointerInside = false;
     this.viewportEl.classList.remove('panning');
     this.cursorRing.style.display = 'none';
   }
@@ -285,7 +317,9 @@ export class CanvasViewport {
         const factor = computeWheelZoomFactor(e.deltaY, e.deltaMode);
         this.zoom = Math.max(0.4, Math.min(8.0, this.zoom * factor));
         this.applyTransform();
-        this.updateCursorRing(e.clientX, e.clientY, true);
+        this.lastClientX = e.clientX;
+        this.lastClientY = e.clientY;
+        this.updateCursorRing(e.clientX, e.clientY, this.pointerInside);
       },
       { passive: false },
     );
@@ -303,6 +337,7 @@ export class CanvasViewport {
       this.activePointerId = e.pointerId;
       this.lastClientX = e.clientX;
       this.lastClientY = e.clientY;
+      this.pointerInside = e.pointerType !== 'touch';
 
       if (e.button === 1 || this.spaceHeld) {
         this.isPanning = true;
@@ -320,6 +355,9 @@ export class CanvasViewport {
       const cfg = this.engine.getConfig();
       const [tx, ty] = mapCanvasPointToTray(u, v, cfg.tiledPreview);
       this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+      if (e.pointerType !== 'touch') {
+        this.updateCursorRing(e.clientX, e.clientY, true);
+      }
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
@@ -327,6 +365,9 @@ export class CanvasViewport {
         return;
       }
       if (e.pointerType !== 'touch') {
+        this.pointerInside = true;
+        this.lastClientX = e.clientX;
+        this.lastClientY = e.clientY;
         this.updateCursorRing(e.clientX, e.clientY, true);
       }
 
@@ -377,6 +418,7 @@ export class CanvasViewport {
     this.canvas.addEventListener('pointercancel', endPointer);
     this.canvas.addEventListener('lostpointercapture', endPointer);
     this.canvas.addEventListener('pointerleave', () => {
+      this.pointerInside = false;
       this.cursorRing.style.display = 'none';
     });
   }
@@ -407,6 +449,35 @@ export class CanvasViewport {
           y,
           radius: cfg.brushRadius * 0.75,
           solid: !eraseMode,
+        },
+      ];
+    }
+    if (tool === 'drop') {
+      const pigment = eraseMode ? -1 : this.engine.consumeNextDropPigment();
+      return [
+        {
+          type: 'drop',
+          x,
+          y,
+          radius: cfg.dropRadius,
+          pigment,
+          thickness: pigment < 0 ? 0 : cfg.dropThickness,
+          mode: cfg.dropMode,
+        },
+      ];
+    }
+    if (tool === 'suminagashi') {
+      const pigment = this.engine.consumeNextDropPigment();
+      return [
+        {
+          type: 'suminagashi',
+          x,
+          y,
+          radius: cfg.dropRadius,
+          rings: cfg.suminagashiRings,
+          pigment,
+          thickness: cfg.dropThickness,
+          mode: cfg.dropMode,
         },
       ];
     }

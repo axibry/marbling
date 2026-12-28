@@ -675,8 +675,11 @@ describe('WebGPU Digital Marbling integration suite', () => {
     // 2. Desktop short viewport, Space-key focus guards, 2x2 cross-seam & cursor ring, segment dye, and multi-touch + lostpointercapture
     const page = sharedPage;
     try {
+      await page.bringToFront();
       await page.setViewportSize({ width: 1024, height: 480 });
-      await page.waitForTimeout(100);
+      await page.evaluate(
+        () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+      );
       const shortLayout = await page.evaluate(() => {
         const vw = window.innerWidth;
         const vh = window.innerHeight;

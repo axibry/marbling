@@ -59,12 +59,27 @@ A running log of papers, blog posts, and algorithms informing this digital marbl
 
 ---
 
-## Planned for Upcoming Milestones
+## Implemented in Milestone 3
 
-### Milestone 3 — Ink Layer Thickness Physics & Optics
-- **Aubrey Jaffer — *Dropping Paint* & *Mathematical Marbling*:** Jaffer, A. ([Dropping Paint](https://people.csail.mit.edu/jaffer/Marbling/Dropping-Paint)); Lu, S., Jaffer, A., Jin, X., Zhao, H., & Mao, X. (2012), *Mathematical Marbling*, IEEE CG&A. *(Area-preserving radial ink drop equations and suminagashi / stone base generation.)*
-- **Compressible Flow Maps:** Chen, D., Li, Z., Zhang, T., He, J., Zhou, J., van Bloemen Waanders, B. G., & Zhu, B. (2025). *Fluid Simulation on Compressible Flow Maps*. ACM Trans. Graph. (SIGGRAPH 2025). *(Conservative film thickness / density transport along flow maps paired with impulse dynamics.)*
-- **Kubelka–Munk Thin-Film Optics:** Kubelka, P., & Munk, F. (1931). *Ein Beitrag zur Optik der Farbanstriche*. *(Analytical thin-film scattering/absorption over paper reflectance for single-pigment thickness saturation and non-muddy turbulent pigment mixing.)*
+### Aubrey Jaffer & Shufang Lu et al. — *Dropping Paint* & *Mathematical Marbling* (2012)
+- **Source:** Jaffer, A. ([Dropping Paint](https://people.csail.mit.edu/jaffer/Marbling/Dropping-Paint)); Lu, S., Jaffer, A., Jin, X., Zhao, H., & Mao, X. (2012). *Mathematical Marbling*. IEEE Computer Graphics and Applications 32(6), 26–35.
+- **Ideas adopted:**
+  - Exact area-preserving radial pullback $\mathbf{p}' = \mathbf{c} + (\mathbf{p} - \mathbf{c})\sqrt{1 - r^2 / \|\mathbf{p} - \mathbf{c}\|^2}$, extended via symmetric Strang splitting with closed-form periodic / walled Neumann image-source remainders (`src/sim/dropMath.ts`, `apply_analytic_drops` in `src/sim/shaders/drops.wgsl`) for zero-blur multi-drop "Stone" base generation (`preset: 'stone'`, `generate-stone`) and concentric alternating pigment + clear surfactant **Suminagashi** rings (`suminagashi`).
+
+### Duowen Chen, Ziyin Li, Tianyu Zhang, Junwei He, Jingyu Zhou, Bart G. van Bloemen Waanders & Bo Zhu — *Fluid Simulation on Compressible Flow Maps* (SIGGRAPH 2025)
+- **Source:** Chen, D., Li, Z., Zhang, T., He, J., Zhou, J., van Bloemen Waanders, B. G., & Zhu, B. (2025). *Fluid Simulation on Compressible Flow Maps*. ACM Trans. Graph. 44(4) (SIGGRAPH 2025).
+- **Ideas adopted:**
+  - Conservative scalar/thickness transport along compressible characteristics $h(\mathbf{x}, \tau) = h_0(\Psi(\mathbf{x})) \exp(-\int_0^\tau \nabla \cdot \mathbf{u}\,dt) + \int_0^\tau \exp(-\int_t^\tau \nabla \cdot \mathbf{u}\,ds)\,s_1(\mathbf{x}(t)) h_{\text{src}}\,dt$, coupled with GPU-resident divergent-Poisson drop projection $\nabla \cdot \mathbf{u}_{\text{drop}} = s_1 - c_1$ solved via MGPCG (`src/sim/drops.ts`, `src/sim/shaders/drops.wgsl`), yielding visible finite-tray contraction, thickness deepening, and `< 1%` total pigment volume conservation across 50+ drops.
+  - Surface-pressure spreading resistance $\Pi(H) = k_{\Pi} H_{\text{eff}}$ counterbalanced by per-pigment and per-drop surfactant (ox-gall) strength, evaluated directly on GPU from `mapStats` total volume and local radial thickness sampling (`measure_local_thickness` in `src/sim/shaders/drops.wgsl`).
+
+### Paul Kubelka & Franz Munk — *Analytical Thin-Film Kubelka–Munk Optics* (1931 / 1948)
+- **Source:** Kubelka, P., & Munk, F. (1931). *Ein Beitrag zur Optik der Farbanstriche*. Zeitschrift für Technische Physik 12, 593–601; Kubelka, P. (1948). *New Contributions to the Optics of Intensely Light-Scattering Materials. Part I*. J. Opt. Soc. Am. 38(5), 448–457.
+- **Ideas adopted:**
+  - Overflow-free exact thin-film reflectance $R(K h, S h, R_g)$ formulated purely in terms of $e^{-b}$ and $e^{-2b}$ over an 8-channel pigment thickness buffer (`2 × vec4f` at `inkRes`), seamlessly spanning transparent Beer–Lambert glazing (`opacity = 0` suminagashi ink), opaque high-scattering marbling paint (thin pastel over paper -> rich deep masstone when contracted), non-muddy subtractive pigment mixing, live recoloring without re-simulating, and live switching between `Marbling (Sharp K–M)`, `Turbulent (Soft Optical K–M)` (5-tap subpixel optical-depth integration), and `Thickness Heatmap` (`src/sim/kubelkaMunk.ts`, `src/sim/shaders/render.wgsl`, `src/sim/renderer.ts`).
+
+---
+
+## Planned for Upcoming Milestones
 
 ### Milestone 4 — Combing, Curl Noise & SVG Patterns
 - **Mixwell:** James, D. L., & James, E. (2026). *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing*. ACM Trans. Graph. 45(4) (SIGGRAPH 2026 Best Paper). *(Potential-flow cylindrical tine brushes and composable Reverse-Drift Functions for zero-blur combing.)*
