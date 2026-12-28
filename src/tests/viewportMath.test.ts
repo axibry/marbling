@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeWheelZoomFactor,
   mapCanvasPointToTray,
   mapCanvasStrokeToTray,
   mapCanvasStrokeToTraySegments,
@@ -73,5 +74,27 @@ describe('viewport 2x2 tiled coordinate mapping', () => {
       expect(s.x1 - s.x0).toBeGreaterThan(0);
       expect(s.x1 - s.x0).toBeLessThanOrEqual(0.25 + 1e-6);
     }
+  });
+
+  it('scales wheel zoom smoothly for precision trackpads and discrete mouse notches', () => {
+    // 20 tiny trackpad scrolls (deltaY = -2px) must produce gentle zoom, not hit 8x ceiling
+    let zoom = 1.0;
+    for (let k = 0; k < 20; k++) {
+      zoom *= computeWheelZoomFactor(-2, 0);
+    }
+    expect(zoom).toBeGreaterThan(1.04);
+    expect(zoom).toBeLessThan(1.15);
+
+    // Discrete mouse wheel notch (-100px) zooms ~16%, and +100px is exact inverse
+    const inNotch = computeWheelZoomFactor(-100, 0);
+    const outNotch = computeWheelZoomFactor(100, 0);
+    expect(inNotch).toBeGreaterThan(1.1);
+    expect(inNotch).toBeLessThan(1.22);
+    expect(inNotch * outNotch).toBeCloseTo(1.0, 8);
+
+    // Line-mode wheel (deltaMode = 1) and invalid/zero deltas behave safely
+    expect(computeWheelZoomFactor(-3, 1)).toBeGreaterThan(1.05);
+    expect(computeWheelZoomFactor(0, 0)).toBe(1.0);
+    expect(computeWheelZoomFactor(Number.NaN, 0)).toBe(1.0);
   });
 });

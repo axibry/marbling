@@ -65,7 +65,7 @@ marbling/
    - Vertical velocity `v` (horizontal faces): `N × (N + 1)`, face `(i, j)` sits at `(i + 0.5, j)`.
      - Under `Periodic` Y: `v[i, N] == v[i, 0]`.
      - Under `Walled` Y: `v[i, 0] = 0`, `v[i, N] = 0`.
-4. **Power-of-two `simRes` and `inkRes`:** Geometric Multigrid halves `N → N/2 → ... → 4`. Keep `simRes` and `inkRes` powers of two (`64`, `128`, `256`, `512`, `1024`, `2048`).
+4. **Power-of-two `simRes` and `inkRes`:** Geometric Multigrid halves `N → N/2 → ... → 4`. Keep `simRes` in `{64, 128, 256, 512, 1024}` (and future decoupled `inkRes` up to `2048`).
 5. **WGSL uniform alignment:** Always pad uniform structs to 16-byte boundaries (`vec4` / explicit `u32`/`f32` padding) and verify byte offsets match `ArrayBuffer` views in TypeScript.
 6. **Zero silent GPU failures:** Every shader module is compiled through `gpu/context.ts` which logs `getCompilationInfo()` diagnostics, and pipelines/dispatches capture `pushErrorScope` + `uncapturederror` into `window.__marbling.getErrors()`.
 
@@ -92,8 +92,8 @@ npm run inspect -- --preset swirl --simRes 256 --steps 120 --views dye,vorticity
 # Test walled vs periodic boundary divergence
 npm run inspect -- --preset vortex-pair --bcX walled --bcY walled --simRes 256 --steps 60 --out ./debug-out
 
-# Run a custom JSON recipe file
-npm run inspect -- --recipe ./recipes/test.json --views dye,vorticity --out ./debug-out
+# Run a custom JSON recipe file (exported via window.__marbling.exportRecipe())
+npm run inspect -- --recipe ./path/to/recipe.json --views dye,vorticity --out ./debug-out
 ```
 
 ---
@@ -137,8 +137,8 @@ Open the app with query params to jump straight to a reproducible state:
 
 - `errors.length === 0` (zero WGSL or WebGPU validation errors)
 - `metrics.nanCount === 0` (detected via IEEE-754 exponent bitcast `>= 190u` across velocity, pressure, divergence, vorticity, and dye so WGSL fast-math cannot elide `val != val`)
-- `metrics.maxCellDivergence < 2e-6` — equivalently `metrics.maxDivergence < max(1e-4, simRes * 2e-6)` (`f32` cell flux residual hits an `O(1e-6)` floor, so physical `|∇·u| = |d_cell| * N` scales linearly with `N`: `< 1e-4` at `64²`, `~1.5e-4` at `256²` swirl, `~2–3e-4` at `256²` channel-obstacle with 10-iter MGPCG)
-- Smooth kinetic energy decay under viscosity/damping with no checkerboard pressure blowup, including when obstacles completely seal an inflow channel (handled by `inflowMask` BFS reachability).
+- `metrics.maxDivergence <= max(1e-4, simRes^2 * 1.5e-8 * max(1, maxSpeed))` (unscaled `|p| = O(N * U)` in `f32` sets an `O(N^2 * U * eps)` rounding floor on physical `|∇·u| = |d_cell| * N`: `< 1e-4` at `64²`, `~1.5e-4` on `256²` swirl, `~6e-4` on `256²` vortex-pair)
+- Smooth kinetic energy decay under viscosity (adaptive Red-Black SOR) / damping with no checkerboard pressure blowup, including thin gapped walls (preserved via finite-volume coarse face apertures) and completely sealed inflow channels (handled by `inflowMask` BFS reachability).
 
 ---
 

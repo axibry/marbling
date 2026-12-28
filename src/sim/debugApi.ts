@@ -31,6 +31,8 @@ export interface MarblingDebugApi {
   getErrors(): GpuDiagnosticError[];
   clearErrors(): void;
   getAdapterInfo(): GpuAdapterSummary;
+  /** Internal test hook to verify GPU IEEE-754 NaN detection while keeping applyOp strictly validated. */
+  __injectNaNForTest(field: 'u' | 'dye'): Promise<void>;
 }
 
 declare global {
@@ -123,6 +125,9 @@ export function attachDebugApi(
     },
     getAdapterInfo() {
       return engine.gpu.adapterInfo;
+    },
+    async __injectNaNForTest(field: 'u' | 'dye') {
+      await engine.injectNaNForTest(field);
     },
   };
 

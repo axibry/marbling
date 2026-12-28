@@ -8,6 +8,8 @@ export interface MultigridLevel {
   b: StorageBuffer;
   r: StorageBuffer;
   solid: StorageBuffer;
+  /** Per-cell right (.x) and top (.y) open-face conductances in [0, 1] for finite-volume coarsening. */
+  face: StorageBuffer;
 }
 
 /**
@@ -83,6 +85,7 @@ export class MacGrid {
           levelIdx === 0
             ? this.solid
             : new StorageBuffer(gpu, `mg:solid:L${levelIdx}:${levelN}`, count, 4),
+        face: new StorageBuffer(gpu, `mg:face:L${levelIdx}:${levelN}`, count, 8),
       });
       levelN >>= 1;
       levelIdx++;
@@ -107,6 +110,7 @@ export class MacGrid {
       lvl.b.clear(encoder);
       lvl.r.clear(encoder);
       if (lvl.level > 0) lvl.solid.clear(encoder);
+      lvl.face.clear(encoder);
     }
   }
 
@@ -129,6 +133,7 @@ export class MacGrid {
       lvl.b.destroy();
       lvl.r.destroy();
       if (lvl.level > 0) lvl.solid.destroy();
+      lvl.face.destroy();
     }
   }
 }

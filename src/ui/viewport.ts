@@ -1,5 +1,5 @@
 import type { SimulationEngine } from '../sim/engine';
-import { hexToRgbNormalized, type BoundaryMode, type ToolMode } from '../sim/types';
+import { hexToRgbNormalized, type BoundaryMode, type RecipeOp, type ToolMode } from '../sim/types';
 
 export interface TraySegment {
   x0: number;
@@ -13,6 +13,17 @@ const MAX_STROKE_SEG_LEN = 0.25;
 
 export function wrapUnit(v: number): number {
   return v - Math.floor(v);
+}
+
+/**
+ * Converts a WheelEvent deltaY + deltaMode into a smooth exponential zoom multiplier
+ * so both discrete mouse notches and high-frequency precision trackpads scale naturally.
+ */
+export function computeWheelZoomFactor(deltaY: number, deltaMode = 0): number {
+  if (!Number.isFinite(deltaY) || deltaY === 0) return 1.0;
+  const modeScale = deltaMode === 1 ? 16 : deltaMode === 2 ? 400 : 1;
+  const deltaPx = Math.max(-120, Math.min(120, deltaY * modeScale));
+  return Math.exp(-deltaPx * 0.0015);
 }
 
 export function mapCanvasPointToTray(u: number, v: number, tiled: boolean): [number, number] {
@@ -121,6 +132,7 @@ export class CanvasViewport {
   private readonly resizeObserver: ResizeObserver | null;
 
   private tool: ToolMode = 'stir';
+  private strokeTool: ToolMode = 'stir';
   private zoom = 1.0;
   private panX = 0;
   private panY = 0;
@@ -242,6 +254,10 @@ export class CanvasViewport {
     this.cursorRing.style.display = 'none';
   }
 
+  private enqueueOps(ops: RecipeOp[]): void {
+    this.engine.enqueueInteractiveOps(ops);
+  }
+
   private bindEvents(): void {
     window.addEventListener('keydown', (e) => {
       if (e.code === 'Space' && !isTypingTarget(e.target)) {
@@ -265,7 +281,7 @@ export class CanvasViewport {
       'wheel',
       (e) => {
         e.preventDefault();
-        const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+        const factor = computeWheelZoomFactor(e.deltaY, e.deltaMode);
         this.zoom = Math.max(0.4, Math.min(8.0, this.zoom * factor));
         this.applyTransform();
         this.updateCursorRing(e.clientX, e.clientY, true);
@@ -295,12 +311,14 @@ export class CanvasViewport {
       }
 
       this.isDrawing = true;
+      this.strokeTool = this.tool;
       this.eraseMode = e.button === 2 || e.altKey;
       const [u, v] = this.clientToCanvasUV(e.clientX, e.clientY);
       this.lastCanvasU = u;
       this.lastCanvasV = v;
-      const [tx, ty] = mapCanvasPointToTray(u, v, this.engine.getConfig().tiledPreview);
-      void this.applyPointAction(tx, ty);
+      const cfg = this.engine.getConfig();
+      const [tx, ty] = mapCanvasPointToTray(u, v, cfg.tiledPreview);
+      this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
@@ -334,7 +352,7 @@ export class CanvasViewport {
       );
       this.lastCanvasU = u1;
       this.lastCanvasV = v1;
-      void this.applyDragSegments(segments);
+      this.enqueueOps(this.buildDragOps(segments, this.strokeTool, this.eraseMode, cfg));
     });
 
     const endPointer = (e: PointerEvent) => {
@@ -362,70 +380,80 @@ export class CanvasViewport {
     });
   }
 
-  private async applyPointAction(x: number, y: number): Promise<void> {
-    const cfg = this.engine.getConfig();
-    if (this.tool === 'dye') {
-      await this.engine.applyOp({
-        type: 'splat-dye',
-        x,
-        y,
-        radius: cfg.brushRadius,
-        color: hexToRgbNormalized(cfg.dyeColor),
-      });
-      this.engine.render();
-    } else if (this.tool === 'obstacle') {
-      await this.engine.applyOp({
-        type: 'set-obstacle',
-        x,
-        y,
-        radius: cfg.brushRadius * 0.75,
-        solid: !this.eraseMode,
-      });
-      this.engine.render();
+  private buildPointOps(
+    x: number,
+    y: number,
+    tool: ToolMode,
+    eraseMode: boolean,
+    cfg: ReturnType<SimulationEngine['getConfig']>,
+  ): RecipeOp[] {
+    if (tool === 'dye') {
+      return [
+        {
+          type: 'splat-dye',
+          x,
+          y,
+          radius: cfg.brushRadius,
+          color: hexToRgbNormalized(cfg.dyeColor),
+        },
+      ];
     }
+    if (tool === 'obstacle') {
+      return [
+        {
+          type: 'set-obstacle',
+          x,
+          y,
+          radius: cfg.brushRadius * 0.75,
+          solid: !eraseMode,
+        },
+      ];
+    }
+    return [];
   }
 
-  private async applyDragSegments(segments: TraySegment[]): Promise<void> {
+  private buildDragOps(
+    segments: TraySegment[],
+    tool: ToolMode,
+    eraseMode: boolean,
+    cfg: ReturnType<SimulationEngine['getConfig']>,
+  ): RecipeOp[] {
+    const ops: RecipeOp[] = [];
     for (const seg of segments) {
-      await this.applyDragAction(seg.x0, seg.y0, seg.x1, seg.y1);
+      if (tool === 'stir') {
+        if (Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0) < 1e-4) continue;
+        ops.push({
+          type: 'stir',
+          x0: seg.x0,
+          y0: seg.y0,
+          x1: seg.x1,
+          y1: seg.y1,
+          radius: cfg.brushRadius,
+          strength: cfg.stirStrength,
+        });
+      } else if (tool === 'dye') {
+        ops.push({
+          type: 'splat-dye',
+          x: seg.x0,
+          y: seg.y0,
+          x1: seg.x1,
+          y1: seg.y1,
+          radius: cfg.brushRadius,
+          color: hexToRgbNormalized(cfg.dyeColor),
+        });
+      } else if (tool === 'obstacle') {
+        ops.push({
+          type: 'set-obstacle',
+          x: seg.x0,
+          y: seg.y0,
+          x1: seg.x1,
+          y1: seg.y1,
+          radius: cfg.brushRadius * 0.75,
+          solid: !eraseMode,
+        });
+      }
     }
-    this.engine.render();
-  }
-
-  private async applyDragAction(x0: number, y0: number, x1: number, y1: number): Promise<void> {
-    const cfg = this.engine.getConfig();
-    if (this.tool === 'stir') {
-      if (Math.hypot(x1 - x0, y1 - y0) < 1e-4) return;
-      await this.engine.applyOp({
-        type: 'stir',
-        x0,
-        y0,
-        x1,
-        y1,
-        radius: cfg.brushRadius,
-        strength: cfg.stirStrength,
-      });
-    } else if (this.tool === 'dye') {
-      await this.engine.applyOp({
-        type: 'splat-dye',
-        x: x0,
-        y: y0,
-        x1,
-        y1,
-        radius: cfg.brushRadius,
-        color: hexToRgbNormalized(cfg.dyeColor),
-      });
-    } else if (this.tool === 'obstacle') {
-      await this.engine.applyOp({
-        type: 'set-obstacle',
-        x: x0,
-        y: y0,
-        x1,
-        y1,
-        radius: cfg.brushRadius * 0.75,
-        solid: !this.eraseMode,
-      });
-    }
+    return ops;
   }
 }
 

@@ -114,40 +114,69 @@ async function bootstrap(): Promise<void> {
   viewport.resize();
   engine.render();
 
-  // Interactive loop with in-flight step pacing and throttled GPU metrics readback (~4 Hz)
+  // Interactive loop with refresh-rate-independent fixed-dt accumulator, real GPU step timing,
+  // and throttled diagnostics readback (~4 Hz) that stays live while running.
   let lastFrameTime = performance.now();
-  let smoothFps = 60;
+  let lastStepDoneTime = lastFrameTime;
+  let smoothSimFps = 0;
+  let simAccumSec = engine.getConfig().dt;
   let lastMetricsTime = 0;
   let metricsPending = false;
   let stepInFlight = false;
 
-  const frame = (now: number) => {
-    const elapsed = Math.max(1, now - lastFrameTime);
-    lastFrameTime = now;
-    smoothFps = smoothFps * 0.9 + (1000 / elapsed) * 0.1;
-    engine.setFps(smoothFps);
-
-    if (!engine.isPaused() && !engine.isBusy() && !stepInFlight) {
-      stepInFlight = true;
-      engine.submitInteractiveStep();
-      void gpu.device.queue.onSubmittedWorkDone().finally(() => {
-        stepInFlight = false;
+  const refreshDiagnostics = () => {
+    if (metricsPending || engine.isBusy()) return;
+    metricsPending = true;
+    lastMetricsTime = performance.now();
+    void engine
+      .getMetrics()
+      .then((m) => pane.updateDiagnostics(m))
+      .catch(() => {})
+      .finally(() => {
+        metricsPending = false;
       });
+  };
+
+  refreshDiagnostics();
+
+  const frame = (now: number) => {
+    const elapsedSec = Math.min(0.05, Math.max(0, (now - lastFrameTime) / 1000));
+    lastFrameTime = now;
+
+    if (engine.isPaused() || engine.isBusy()) {
+      simAccumSec = 0;
+      if (engine.isPaused()) {
+        smoothSimFps = 0;
+        engine.setFps(0);
+      }
+    } else {
+      const dt = engine.getConfig().dt;
+      simAccumSec = Math.min(simAccumSec + elapsedSec, dt * 1.5);
+      if (!stepInFlight && simAccumSec >= dt) {
+        simAccumSec -= dt;
+        stepInFlight = true;
+        const stepStart = performance.now();
+        engine.submitInteractiveStep();
+        void gpu.device.queue.onSubmittedWorkDone().finally(() => {
+          const doneTime = performance.now();
+          const stepMs = doneTime - stepStart;
+          engine.recordInteractiveStepDuration(stepMs);
+          const interStepMs = Math.max(1, smoothSimFps > 0 ? doneTime - lastStepDoneTime : stepMs);
+          lastStepDoneTime = doneTime;
+          const instFps = 1000 / interStepMs;
+          smoothSimFps = smoothSimFps > 0 ? smoothSimFps * 0.85 + instFps * 0.15 : instFps;
+          engine.setFps(smoothSimFps);
+          stepInFlight = false;
+        });
+      }
     }
+
     if (!engine.isBusy()) {
       engine.render();
     }
 
-    if (!metricsPending && !engine.isBusy() && !stepInFlight && now - lastMetricsTime > 250) {
-      metricsPending = true;
-      lastMetricsTime = now;
-      void engine
-        .getMetrics()
-        .then((m) => pane.updateDiagnostics(m))
-        .catch(() => {})
-        .finally(() => {
-          metricsPending = false;
-        });
+    if (!metricsPending && !engine.isBusy() && now - lastMetricsTime > 250) {
+      refreshDiagnostics();
     }
 
     requestAnimationFrame(frame);

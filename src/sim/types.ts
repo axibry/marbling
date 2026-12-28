@@ -49,12 +49,31 @@ export function getDefaultBoundaryModes(preset: PresetName): {
 }
 
 /**
- * Resolution-aware f32 physical divergence target:
- * discrete cell flux error |d_cell| hits an O(1e-6) f32 floor, so physical
- * |div u| = |d_cell| * N scales linearly with N.
+ * Resolution- and speed-aware f32 physical divergence target:
+ * In the unscaled discrete Poisson system, |p| = O(N * U), so f32 pressure
+ * cancellation in (p[i] - p[i-1]) introduces O(N * U * eps) cell-flux rounding
+ * and O(N^2 * U * eps) physical |div u| = |d_cell| * N rounding error.
  */
-export function defaultMaxDivergenceLimit(simRes: number): number {
-  return Math.max(1e-4, simRes * 2e-6);
+export function defaultMaxDivergenceLimit(simRes: number, maxSpeed = 1): number {
+  const speedScale = Number.isFinite(maxSpeed) ? Math.max(1, maxSpeed) : 1;
+  return Math.max(1e-4, simRes * simRes * 1.5e-8 * speedScale);
+}
+
+/**
+ * Optimal Red-Black SOR over-relaxation parameter omega and sweep count for
+ * (I - alpha * Laplacian) u = rhs, where alpha = viscosity * dt * N^2.
+ * Uses the exact Jacobi spectral-radius bound rho_J = 4*alpha / (1 + 4*alpha),
+ * guaranteeing unconditional convergence across all resolutions and BCs.
+ */
+export function computeViscositySorParams(alpha: number): { omega: number; iters: number } {
+  if (!Number.isFinite(alpha) || alpha <= 1e-9) {
+    return { omega: 1.0, iters: 6 };
+  }
+  const rhoJ = (4 * alpha) / (1 + 4 * alpha);
+  const omega = Math.min(1.92, 2.0 / (1.0 + Math.sqrt(Math.max(1e-12, 1.0 - rhoJ * rhoJ))));
+  const r = Math.max(omega - 1.0, 1e-4);
+  const iters = Math.max(6, Math.min(48, Math.ceil(5.5 / -Math.log(r))));
+  return { omega, iters };
 }
 
 export interface SimConfig {

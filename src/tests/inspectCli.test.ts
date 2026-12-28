@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { parseCli } from '../../scripts/inspect';
+import { computeViscositySorParams, defaultMaxDivergenceLimit } from '../sim/types';
 
-describe('inspect CLI argument validation', () => {
+describe('inspect CLI argument validation & solver helper scaling', () => {
   it('parses valid flags cleanly', () => {
     const cli = parseCli([
       '--preset',
@@ -46,5 +47,36 @@ describe('inspect CLI argument validation', () => {
     expect(() => parseCli(['--maxDiv', '0'])).toThrow(/Invalid --maxDiv/);
     expect(() => parseCli(['--unknownFlag'])).toThrow(/Unknown CLI flag/);
     expect(() => parseCli(['--preset'])).toThrow(/Missing value/);
+  });
+
+  it('scales defaultMaxDivergenceLimit quadratically with resolution and linearly with speed above 1', () => {
+    expect(defaultMaxDivergenceLimit(64, 0.5)).toBe(1e-4);
+    expect(defaultMaxDivergenceLimit(128, 1.0)).toBeCloseTo(128 * 128 * 1.5e-8, 9);
+    expect(defaultMaxDivergenceLimit(256, 1.0)).toBeCloseTo(256 * 256 * 1.5e-8, 9);
+    expect(defaultMaxDivergenceLimit(256, 2.5)).toBeCloseTo(256 * 256 * 1.5e-8 * 2.5, 9);
+    expect(defaultMaxDivergenceLimit(256, 1.0)).toBeGreaterThan(6e-4);
+  });
+
+  it('computes adaptive Red-Black SOR viscosity params delivering >95% effective viscosity across 64..512', () => {
+    const nu = 0.01;
+    const dt = 1 / 60;
+    for (const n of [64, 128, 256, 512]) {
+      const alpha = nu * dt * n * n;
+      const { omega, iters } = computeViscositySorParams(alpha);
+      expect(omega).toBeGreaterThanOrEqual(1.0);
+      expect(omega).toBeLessThan(2.0);
+      const c = Math.cos((2 * Math.PI) / n);
+      const exactFactor = 1 / (1 + 4 * alpha * (1 - c));
+      let uR = 1.0;
+      let uB = 1.0;
+      for (let it = 0; it < iters; it++) {
+        uR += omega * ((1.0 + 4 * alpha * c * uB) / (1 + 4 * alpha) - uR);
+        uB += omega * ((1.0 + 4 * alpha * c * uR) / (1 + 4 * alpha) - uB);
+      }
+      const actualFactor = 0.5 * (uR + uB);
+      const effNuRatio = Math.log(actualFactor) / Math.log(exactFactor);
+      expect(effNuRatio, `n=${n}`).toBeGreaterThan(0.95);
+      expect(effNuRatio, `n=${n}`).toBeLessThan(1.02);
+    }
   });
 });

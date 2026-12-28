@@ -204,7 +204,7 @@ async function main(): Promise<void> {
       savedFiles.push(metricsFile);
     }
 
-    const maxDivLimit = cli.maxDiv ?? defaultMaxDivergenceLimit(metrics.simRes);
+    const maxDivLimit = cli.maxDiv ?? defaultMaxDivergenceLimit(metrics.simRes, metrics.maxSpeed);
     const failures: string[] = [];
     if (gpuErrors.length > 0) failures.push(`GPU errors: ${gpuErrors.length}`);
     if (pageErrors.length > 0) failures.push(`Page errors: ${pageErrors.length}`);

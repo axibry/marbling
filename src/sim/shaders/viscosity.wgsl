@@ -6,7 +6,7 @@ struct ViscParams {
   alpha: f32,
   inflowSpeed: f32,
   wallSlip: u32,
-  pad: u32,
+  omega: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: ViscParams;
@@ -115,7 +115,8 @@ fn diffuse_u(@builtin(global_invocation_id) gid: vec3<u32>) {
     count += 2.0;
   }
 
-  vel[uid] = (rhs[uid] + a * sum) / (1.0 + a * count);
+  let gs = (rhs[uid] + a * sum) / (1.0 + a * count);
+  vel[uid] += params.omega * (gs - vel[uid]);
 }
 
 @compute @workgroup_size(8, 8)
@@ -203,5 +204,6 @@ fn diffuse_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     count += 1.0;
   }
 
-  vel[vid] = (rhs[vid] + a * sum) / (1.0 + a * count);
+  let gs = (rhs[vid] + a * sum) / (1.0 + a * count);
+  vel[vid] += params.omega * (gs - vel[vid]);
 }

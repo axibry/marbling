@@ -24,11 +24,12 @@ export class MultigridSolver {
   private readonly grid: MacGrid;
 
   private readonly mgKernels: Record<
+    | 'build_fine_faces'
+    | 'restrict_solid_and_faces'
     | 'rbgs_smooth'
     | 'compute_residual'
     | 'apply_A'
     | 'restrict_residual'
-    | 'restrict_solid'
     | 'prolong_add'
     | 'zero_mean_coarse',
     ComputeKernel
@@ -87,11 +88,12 @@ export class MultigridSolver {
   static async create(gpu: GpuContext, grid: MacGrid): Promise<MultigridSolver> {
     const [mgKernels, cgKernels] = await Promise.all([
       ComputeKernel.createMany(gpu, 'multigrid.wgsl', multigridWgsl, [
+        'build_fine_faces',
+        'restrict_solid_and_faces',
         'rbgs_smooth',
         'compute_residual',
         'apply_A',
         'restrict_residual',
-        'restrict_solid',
         'prolong_add',
         'zero_mean_coarse',
       ] as const),
@@ -111,6 +113,8 @@ export class MultigridSolver {
     this.bcX = bcX;
     this.bcY = bcY;
     this.writeLevelUniforms();
+    // Boundary modes govern domain-edge face apertures (periodic / walled / Dirichlet outflow)
+    this.solidDirty = true;
   }
 
   markSolidDirty(): void {
@@ -130,13 +134,20 @@ export class MultigridSolver {
 
   private encodeSolidPyramid(encoder: GPUCommandEncoder): void {
     if (!this.solidDirty) return;
-    const pass = encoder.beginComputePass({ label: 'mg:restrict-solid' });
+    const pass = encoder.beginComputePass({ label: 'mg:solid-and-faces' });
+    const lvl0 = this.grid.levels[0];
+    this.mgKernels.build_fine_faces.dispatch2D(
+      pass,
+      [this.levelUniforms[0].red, null, null, null, null, lvl0.solid, null, lvl0.face],
+      lvl0.n,
+      lvl0.n,
+    );
     for (let l = 0; l < this.grid.levels.length - 1; l++) {
       const fine = this.grid.levels[l];
       const coarse = this.grid.levels[l + 1];
-      this.mgKernels.restrict_solid.dispatch2D(
+      this.mgKernels.restrict_solid_and_faces.dispatch2D(
         pass,
-        [this.levelUniforms[l].red, null, null, null, coarse.solid, fine.solid],
+        [this.levelUniforms[l].red, null, null, null, coarse.solid, fine.solid, fine.face, coarse.face],
         coarse.n,
         coarse.n,
       );
@@ -170,13 +181,13 @@ export class MultigridSolver {
       for (let s = 0; s < preSmooth; s++) {
         this.mgKernels.rbgs_smooth.dispatch2D(
           pass,
-          [uPair.red, lvl.x, null, lvl.b, null, lvl.solid],
+          [uPair.red, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
           lvl.n,
           lvl.n,
         );
         this.mgKernels.rbgs_smooth.dispatch2D(
           pass,
-          [uPair.black, lvl.x, null, lvl.b, null, lvl.solid],
+          [uPair.black, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
           lvl.n,
           lvl.n,
         );
@@ -184,14 +195,14 @@ export class MultigridSolver {
 
       this.mgKernels.compute_residual.dispatch2D(
         pass,
-        [uPair.red, null, lvl.x, lvl.b, lvl.r, lvl.solid],
+        [uPair.red, null, lvl.x, lvl.b, lvl.r, lvl.solid, lvl.face],
         lvl.n,
         lvl.n,
       );
 
       this.mgKernels.restrict_residual.dispatch2D(
         pass,
-        [uPair.red, null, lvl.r, null, next.b, lvl.solid],
+        [uPair.red, null, lvl.r, null, next.b, lvl.solid, lvl.face, null, next.solid],
         next.n,
         next.n,
       );
@@ -217,13 +228,13 @@ export class MultigridSolver {
       for (let s = 0; s < half; s++) {
         this.mgKernels.rbgs_smooth.dispatch2D(
           pass,
-          [uPair.red, lvl.x, null, lvl.b, null, lvl.solid],
+          [uPair.red, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
           lvl.n,
           lvl.n,
         );
         this.mgKernels.rbgs_smooth.dispatch2D(
           pass,
-          [uPair.black, lvl.x, null, lvl.b, null, lvl.solid],
+          [uPair.black, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
           lvl.n,
           lvl.n,
         );
@@ -231,13 +242,13 @@ export class MultigridSolver {
       for (let s = 0; s < half; s++) {
         this.mgKernels.rbgs_smooth.dispatch2D(
           pass,
-          [uPair.black, lvl.x, null, lvl.b, null, lvl.solid],
+          [uPair.black, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
           lvl.n,
           lvl.n,
         );
         this.mgKernels.rbgs_smooth.dispatch2D(
           pass,
-          [uPair.red, lvl.x, null, lvl.b, null, lvl.solid],
+          [uPair.red, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
           lvl.n,
           lvl.n,
         );
@@ -262,7 +273,7 @@ export class MultigridSolver {
       const pass = encoder.beginComputePass({ label: `mg:up:L${l}` });
       this.mgKernels.prolong_add.dispatch2D(
         pass,
-        [uPair.red, lvl.x, null, child.x, null, lvl.solid],
+        [uPair.red, lvl.x, null, child.x, null, lvl.solid, lvl.face, null, child.solid],
         lvl.n,
         lvl.n,
       );
@@ -270,13 +281,13 @@ export class MultigridSolver {
       for (let s = 0; s < postSmooth; s++) {
         this.mgKernels.rbgs_smooth.dispatch2D(
           pass,
-          [uPair.black, lvl.x, null, lvl.b, null, lvl.solid],
+          [uPair.black, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
           lvl.n,
           lvl.n,
         );
         this.mgKernels.rbgs_smooth.dispatch2D(
           pass,
-          [uPair.red, lvl.x, null, lvl.b, null, lvl.solid],
+          [uPair.red, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
           lvl.n,
           lvl.n,
         );
@@ -324,6 +335,7 @@ export class MultigridSolver {
 
     const n = this.grid.n;
     const count = n * n;
+    const lvl0 = this.grid.levels[0];
 
     if (iters <= 0) {
       this.encodeVCycle(encoder, this.grid.rhs, this.grid.p, preSmooth, postSmooth, coarseIters);
@@ -347,7 +359,7 @@ export class MultigridSolver {
         const pass = encoder.beginComputePass({ label: `cg:applyA:${k}` });
         this.mgKernels.apply_A.dispatch2D(
           pass,
-          [this.levelUniforms[0].red, null, this.grid.cgP, null, this.grid.cgAp, this.grid.solid],
+          [this.levelUniforms[0].red, null, this.grid.cgP, null, this.grid.cgAp, lvl0.solid, lvl0.face],
           n,
           n,
         );

@@ -15,6 +15,7 @@ import {
   VALID_VIEW_MODES,
   VALID_WALL_SLIP_MODES,
   boundaryModeToInt,
+  computeViscositySorParams,
   getDefaultBoundaryModes,
   isValidBoundaryMode,
   isValidPreset,
@@ -60,86 +61,181 @@ const RECIPE_STATE_KEYS = [
 
 const KNOWN_CONFIG_KEYS = new Set<string>(Object.keys(DEFAULT_SIM_CONFIG));
 
+function assertFiniteNumber(val: unknown, name: string): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new Error(`Invalid ${name} "${String(val)}". Expected a finite number.`);
+  }
+  return val;
+}
+
 function validateConfigPatch(patch: Partial<SimConfig>): void {
-  if (!patch || typeof patch !== 'object') {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
     throw new Error('Config patch must be a plain object.');
   }
-  for (const key of Object.keys(patch)) {
+  const raw = patch as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
     if (!KNOWN_CONFIG_KEYS.has(key)) {
       throw new Error(`Unknown config key "${key}".`);
     }
+    if (raw[key] === undefined) {
+      throw new Error(`Invalid ${key} "undefined". Omit keys instead of passing undefined.`);
+    }
   }
-  if (patch.simRes !== undefined && !isValidSimRes(patch.simRes)) {
+  if ('simRes' in raw && !isValidSimRes(patch.simRes)) {
     throw new Error(
       `Invalid simRes "${String(patch.simRes)}". Expected one of: ${VALID_SIM_RES.join(', ')}`,
     );
   }
-  if (patch.preset !== undefined && !isValidPreset(patch.preset)) {
+  if ('preset' in raw && !isValidPreset(patch.preset)) {
     throw new Error(
       `Invalid preset "${String(patch.preset)}". Expected one of: ${VALID_PRESETS.join(', ')}`,
     );
   }
-  if (patch.bcX !== undefined && !isValidBoundaryMode(patch.bcX)) {
+  if ('bcX' in raw && !isValidBoundaryMode(patch.bcX)) {
     throw new Error(
       `Invalid bcX "${String(patch.bcX)}". Expected one of: ${VALID_BOUNDARY_MODES.join(', ')}`,
     );
   }
-  if (patch.bcY !== undefined && !isValidBoundaryMode(patch.bcY)) {
+  if ('bcY' in raw && !isValidBoundaryMode(patch.bcY)) {
     throw new Error(
       `Invalid bcY "${String(patch.bcY)}". Expected one of: ${VALID_BOUNDARY_MODES.join(', ')}`,
     );
   }
-  if (patch.wallSlip !== undefined && !isValidWallSlipMode(patch.wallSlip)) {
+  if ('wallSlip' in raw && !isValidWallSlipMode(patch.wallSlip)) {
     throw new Error(
       `Invalid wallSlip "${String(patch.wallSlip)}". Expected one of: ${VALID_WALL_SLIP_MODES.join(', ')}`,
     );
   }
-  if (patch.viewMode !== undefined && !isValidViewMode(patch.viewMode)) {
+  if ('viewMode' in raw && !isValidViewMode(patch.viewMode)) {
     throw new Error(
       `Invalid viewMode "${String(patch.viewMode)}". Expected one of: ${VALID_VIEW_MODES.join(', ')}`,
     );
   }
-  if (patch.dt !== undefined && (!Number.isFinite(patch.dt) || patch.dt <= 0)) {
+  if ('dt' in raw && (typeof patch.dt !== 'number' || !Number.isFinite(patch.dt) || patch.dt <= 0)) {
     throw new Error(`Invalid dt "${String(patch.dt)}". Expected a positive finite number.`);
   }
-  if (patch.damping !== undefined && (!Number.isFinite(patch.damping) || patch.damping < 0)) {
+  if ('damping' in raw && (typeof patch.damping !== 'number' || !Number.isFinite(patch.damping) || patch.damping < 0)) {
     throw new Error(`Invalid damping "${String(patch.damping)}". Expected a non-negative finite number.`);
   }
-  if (patch.viscosity !== undefined && (!Number.isFinite(patch.viscosity) || patch.viscosity < 0)) {
+  if (
+    'viscosity' in raw &&
+    (typeof patch.viscosity !== 'number' || !Number.isFinite(patch.viscosity) || patch.viscosity < 0)
+  ) {
     throw new Error(`Invalid viscosity "${String(patch.viscosity)}". Expected a non-negative finite number.`);
   }
-  if (patch.inflowSpeed !== undefined && !Number.isFinite(patch.inflowSpeed)) {
+  if ('inflowSpeed' in raw && (typeof patch.inflowSpeed !== 'number' || !Number.isFinite(patch.inflowSpeed))) {
     throw new Error(`Invalid inflowSpeed "${String(patch.inflowSpeed)}". Expected a finite number.`);
   }
-  if (patch.mgpcgIters !== undefined && (!Number.isInteger(patch.mgpcgIters) || patch.mgpcgIters < 0)) {
+  if ('mgpcgIters' in raw && (!Number.isInteger(patch.mgpcgIters) || (patch.mgpcgIters as number) < 0)) {
     throw new Error(`Invalid mgpcgIters "${String(patch.mgpcgIters)}". Expected a non-negative integer.`);
   }
-  if (patch.mgPreSmooth !== undefined && (!Number.isInteger(patch.mgPreSmooth) || patch.mgPreSmooth < 1)) {
+  if ('mgPreSmooth' in raw && (!Number.isInteger(patch.mgPreSmooth) || (patch.mgPreSmooth as number) < 1)) {
     throw new Error(`Invalid mgPreSmooth "${String(patch.mgPreSmooth)}". Expected an integer >= 1.`);
   }
-  if (patch.mgPostSmooth !== undefined && (!Number.isInteger(patch.mgPostSmooth) || patch.mgPostSmooth < 1)) {
+  if ('mgPostSmooth' in raw && (!Number.isInteger(patch.mgPostSmooth) || (patch.mgPostSmooth as number) < 1)) {
     throw new Error(`Invalid mgPostSmooth "${String(patch.mgPostSmooth)}". Expected an integer >= 1.`);
   }
-  if (patch.mgCoarseIters !== undefined && (!Number.isInteger(patch.mgCoarseIters) || patch.mgCoarseIters < 2)) {
+  if ('mgCoarseIters' in raw && (!Number.isInteger(patch.mgCoarseIters) || (patch.mgCoarseIters as number) < 2)) {
     throw new Error(`Invalid mgCoarseIters "${String(patch.mgCoarseIters)}". Expected an integer >= 2.`);
   }
-  if (patch.seed !== undefined && !Number.isFinite(patch.seed)) {
+  if ('seed' in raw && (typeof patch.seed !== 'number' || !Number.isFinite(patch.seed))) {
     throw new Error(`Invalid seed "${String(patch.seed)}". Expected a finite number.`);
   }
-  if (patch.brushRadius !== undefined && (!Number.isFinite(patch.brushRadius) || patch.brushRadius <= 0)) {
+  if (
+    'brushRadius' in raw &&
+    (typeof patch.brushRadius !== 'number' || !Number.isFinite(patch.brushRadius) || patch.brushRadius <= 0)
+  ) {
     throw new Error(`Invalid brushRadius "${String(patch.brushRadius)}". Expected a positive finite number.`);
   }
-  if (patch.stirStrength !== undefined && (!Number.isFinite(patch.stirStrength) || patch.stirStrength < 0)) {
+  if (
+    'stirStrength' in raw &&
+    (typeof patch.stirStrength !== 'number' || !Number.isFinite(patch.stirStrength) || patch.stirStrength < 0)
+  ) {
     throw new Error(`Invalid stirStrength "${String(patch.stirStrength)}". Expected a non-negative finite number.`);
   }
-  if (patch.viewGain !== undefined && (!Number.isFinite(patch.viewGain) || patch.viewGain <= 0)) {
+  if (
+    'viewGain' in raw &&
+    (typeof patch.viewGain !== 'number' || !Number.isFinite(patch.viewGain) || patch.viewGain <= 0)
+  ) {
     throw new Error(`Invalid viewGain "${String(patch.viewGain)}". Expected a positive finite number.`);
   }
-  if (patch.tiledPreview !== undefined && typeof patch.tiledPreview !== 'boolean') {
+  if ('tiledPreview' in raw && typeof patch.tiledPreview !== 'boolean') {
     throw new Error(`Invalid tiledPreview "${String(patch.tiledPreview)}". Expected a boolean.`);
   }
-  if (patch.dyeColor !== undefined && typeof patch.dyeColor !== 'string') {
+  if ('dyeColor' in raw && typeof patch.dyeColor !== 'string') {
     throw new Error(`Invalid dyeColor "${String(patch.dyeColor)}". Expected a hex color string.`);
+  }
+}
+
+function validateRecipeOp(op: RecipeOp): void {
+  if (!op || typeof op !== 'object') {
+    throw new Error('Recipe op must be an object.');
+  }
+  switch (op.type) {
+    case 'stir': {
+      assertFiniteNumber(op.x0, 'stir.x0');
+      assertFiniteNumber(op.y0, 'stir.y0');
+      assertFiniteNumber(op.x1, 'stir.x1');
+      assertFiniteNumber(op.y1, 'stir.y1');
+      const r = assertFiniteNumber(op.radius, 'stir.radius');
+      if (r <= 0) throw new Error(`Invalid stir.radius "${r}". Expected a positive number.`);
+      assertFiniteNumber(op.strength, 'stir.strength');
+      return;
+    }
+    case 'splat-dye': {
+      assertFiniteNumber(op.x, 'splat-dye.x');
+      assertFiniteNumber(op.y, 'splat-dye.y');
+      if (op.x1 !== undefined) assertFiniteNumber(op.x1, 'splat-dye.x1');
+      if (op.y1 !== undefined) assertFiniteNumber(op.y1, 'splat-dye.y1');
+      const r = assertFiniteNumber(op.radius, 'splat-dye.radius');
+      if (r <= 0) throw new Error(`Invalid splat-dye.radius "${r}". Expected a positive number.`);
+      if (
+        !Array.isArray(op.color) ||
+        op.color.length !== 3 ||
+        !op.color.every((c) => typeof c === 'number' && Number.isFinite(c))
+      ) {
+        throw new Error(`Invalid splat-dye.color "${String(op.color)}". Expected [r, g, b] finite numbers.`);
+      }
+      return;
+    }
+    case 'set-obstacle': {
+      assertFiniteNumber(op.x, 'set-obstacle.x');
+      assertFiniteNumber(op.y, 'set-obstacle.y');
+      if (op.x1 !== undefined) assertFiniteNumber(op.x1, 'set-obstacle.x1');
+      if (op.y1 !== undefined) assertFiniteNumber(op.y1, 'set-obstacle.y1');
+      const r = assertFiniteNumber(op.radius, 'set-obstacle.radius');
+      if (r <= 0) throw new Error(`Invalid set-obstacle.radius "${r}". Expected a positive number.`);
+      if (typeof op.solid !== 'boolean') {
+        throw new Error(`Invalid set-obstacle.solid "${String(op.solid)}". Expected a boolean.`);
+      }
+      return;
+    }
+    case 'clear-obstacles':
+      return;
+    case 'step': {
+      const c = assertFiniteNumber(op.count, 'step.count');
+      if (c < 0) throw new Error(`Invalid step count "${c}". Expected a non-negative finite number.`);
+      if (op.dt !== undefined) {
+        const dt = assertFiniteNumber(op.dt, 'step.dt');
+        if (dt <= 0) throw new Error(`Invalid step dt "${dt}". Expected a positive finite number.`);
+      }
+      return;
+    }
+    case 'config':
+      validateConfigPatch(op.patch);
+      return;
+    case 'preset':
+      if (!isValidPreset(op.name)) {
+        throw new Error(`Invalid preset "${String(op.name)}". Expected one of: ${VALID_PRESETS.join(', ')}`);
+      }
+      if (op.keepBoundaries !== undefined && typeof op.keepBoundaries !== 'boolean') {
+        throw new Error(`Invalid preset.keepBoundaries "${String(op.keepBoundaries)}". Expected a boolean.`);
+      }
+      return;
+    default: {
+      const badType = (op as { type?: unknown }).type;
+      throw new Error(`Unknown recipe op type: "${String(badType)}"`);
+    }
   }
 }
 
@@ -172,6 +268,7 @@ export class SimulationEngine {
 
   private readonly viscParamsRed: UniformBuffer;
   private readonly viscParamsBlack: UniformBuffer;
+  private viscIters = 6;
 
   private readonly interactBuf: UniformBuffer;
   private readonly interactData = new ArrayBuffer(64);
@@ -188,6 +285,9 @@ export class SimulationEngine {
 
   private exclusiveChain: Promise<void> = Promise.resolve();
   private busyCount = 0;
+  private pendingInteractiveOps: RecipeOp[] = [];
+  private interactiveFlushScheduled = false;
+  private interactiveRenderDirty = false;
 
   private constructor(
     gpu: GpuContext,
@@ -296,13 +396,13 @@ export class SimulationEngine {
 
   /**
    * True while an async simulation mutation (step, runRecipe, setConfig, loadPreset, reset, applyOp)
-   * is active or queued; used by the rAF loop to avoid interleaving interactive steps.
+   * or queued interactive stroke is active; used by the rAF loop to avoid interleaving steps.
    */
   isBusy(): boolean {
-    return this.busyCount > 0;
+    return this.busyCount > 0 || this.pendingInteractiveOps.length > 0;
   }
 
-  private async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+  private async runExclusive<T>(fn: () => Promise<T>, drainInteractive = true): Promise<T> {
     this.busyCount++;
     const prev = this.exclusiveChain;
     let release!: () => void;
@@ -311,11 +411,47 @@ export class SimulationEngine {
     });
     try {
       await prev;
+      if (drainInteractive && this.pendingInteractiveOps.length > 0) {
+        await this.drainInteractiveOpsUnlocked();
+      }
       return await fn();
     } finally {
       this.busyCount--;
       release();
     }
+  }
+
+  private async drainInteractiveOpsUnlocked(): Promise<boolean> {
+    if (this.pendingInteractiveOps.length === 0) return false;
+    while (this.pendingInteractiveOps.length > 0) {
+      const batch = this.pendingInteractiveOps.splice(0, this.pendingInteractiveOps.length);
+      await this.applyOpBatchUnlocked(batch, true);
+    }
+    this.interactiveRenderDirty = true;
+    return true;
+  }
+
+  /**
+   * Queues interactive pointer ops to be coalesced and flushed in strict FIFO order.
+   * Subsequent serialized engine calls automatically drain queued interactive ops first
+   * so reads, steps, or resets never cut in line ahead of a stroke.
+   */
+  enqueueInteractiveOps(ops: RecipeOp[]): void {
+    if (ops.length === 0) return;
+    this.pendingInteractiveOps.push(...ops);
+    if (this.interactiveFlushScheduled) return;
+    this.interactiveFlushScheduled = true;
+    queueMicrotask(() => {
+      void this.runExclusive(async () => {
+        this.interactiveFlushScheduled = false;
+        const hadOps = await this.drainInteractiveOpsUnlocked();
+        if (hadOps || this.interactiveRenderDirty) {
+          this.interactiveRenderDirty = false;
+          await this.gpu.device.queue.onSubmittedWorkDone();
+          this.render();
+        }
+      }, false);
+    });
   }
 
   onConfigChange(listener: (cfg: SimConfig) => void): () => void {
@@ -348,6 +484,12 @@ export class SimulationEngine {
 
   setFps(fps: number): void {
     this.fps = fps;
+  }
+
+  recordInteractiveStepDuration(ms: number): void {
+    if (Number.isFinite(ms) && ms >= 0) {
+      this.lastStepMs = this.lastStepMs > 0 ? this.lastStepMs * 0.8 + ms * 0.2 : ms;
+    }
   }
 
   setSeed(seed: number): void {
@@ -529,6 +671,8 @@ export class SimulationEngine {
     this.simParamsBuf.write(new Uint8Array(this.simParamsData));
 
     const alpha = Math.max(0, this.config.viscosity) * dt * this.grid.n * this.grid.n;
+    const sor = computeViscositySorParams(alpha);
+    this.viscIters = sor.iters;
     const writeVisc = (buf: UniformBuffer, parity: number) => {
       const ab = new ArrayBuffer(32);
       const u32 = new Uint32Array(ab);
@@ -540,7 +684,7 @@ export class SimulationEngine {
       f32[4] = alpha;
       f32[5] = this.config.inflowSpeed;
       u32[6] = this.config.wallSlip === 'no-slip' ? 1 : 0;
-      u32[7] = 0;
+      f32[7] = sor.omega;
       buf.write(new Uint8Array(ab));
     };
     writeVisc(this.viscParamsRed, 0);
@@ -804,14 +948,13 @@ export class SimulationEngine {
     this.grid.u.swap();
     this.grid.v.swap();
 
-    // 2. Implicit Red-Black Gauss-Seidel viscosity (when viscosity > 0)
+    // 2. Implicit Red-Black SOR viscosity (when viscosity > 0)
     if (this.config.viscosity > 1e-9) {
       // Save un-diffused velocity as RHS in the write slot
       this.grid.u.write.copyFrom(encoder, this.grid.u.read);
       this.grid.v.write.copyFrom(encoder, this.grid.v.read);
       const pass = encoder.beginComputePass({ label: 'sim:viscosity' });
-      const viscIters = 6;
-      for (let it = 0; it < viscIters; it++) {
+      for (let it = 0; it < this.viscIters; it++) {
         this.viscKernels.diffuse_u.dispatch2D(
           pass,
           [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
@@ -876,8 +1019,14 @@ export class SimulationEngine {
   }
 
   private async stepUnlocked(count: number, dt: number, record: boolean): Promise<SimMetrics> {
+    if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) {
+      throw new Error(`Invalid step count "${String(count)}". Expected a non-negative finite number.`);
+    }
+    if (typeof dt !== 'number' || !Number.isFinite(dt) || dt <= 0) {
+      throw new Error(`Invalid step dt "${String(dt)}". Expected a positive finite number.`);
+    }
     const t0 = performance.now();
-    const steps = Math.max(0, Math.floor(count));
+    const steps = Math.floor(count);
     await this.gpu.runChecked('engine:step', async () => {
       for (let i = 0; i < steps; i++) {
         const encoder = this.gpu.device.createCommandEncoder({ label: `step:${this.stepCount}` });
@@ -899,106 +1048,190 @@ export class SimulationEngine {
    * Synchronous non-blocking single frame submit for the interactive rAF loop.
    */
   submitInteractiveStep(): void {
-    const t0 = performance.now();
     const dt = this.config.dt;
     const encoder = this.gpu.device.createCommandEncoder({ label: `frame:${this.stepCount}` });
     this.encodeStep(encoder, dt);
     this.gpu.device.queue.submit([encoder.finish()]);
-    this.lastStepMs = performance.now() - t0;
     this.recordStep(1, dt);
+  }
+
+  private submitStirDispatch(op: Extract<RecipeOp, { type: 'stir' }>): void {
+    const n = this.grid.n;
+    const dx = op.x1 - op.x0;
+    const dy = op.y1 - op.y0;
+    const fx = dx / Math.max(this.config.dt, 1 / 240);
+    const fy = dy / Math.max(this.config.dt, 1 / 240);
+    // Clamp impulse speed so wild drags stay numerically smooth
+    const maxImp = 8.0;
+    const mag = Math.hypot(fx, fy);
+    const scale = mag > maxImp ? maxImp / mag : 1.0;
+
+    this.writeInteractParams({
+      x0: op.x0,
+      y0: op.y0,
+      x1: op.x1,
+      y1: op.y1,
+      radius: op.radius,
+      strength: op.strength * 0.25,
+      fx: fx * scale,
+      fy: fy * scale,
+    });
+
+    const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stir' });
+    const pass = encoder.beginComputePass({ label: 'op:stir' });
+    this.interactKernels.stir_u.dispatch2D(
+      pass,
+      [this.interactBuf, this.grid.u.read],
+      n + 1,
+      n,
+    );
+    this.interactKernels.stir_v.dispatch2D(
+      pass,
+      [this.interactBuf, null, this.grid.v.read],
+      n,
+      n + 1,
+    );
+    pass.end();
+    this.gpu.device.queue.submit([encoder.finish()]);
+  }
+
+  private submitSplatDyeDispatch(op: Extract<RecipeOp, { type: 'splat-dye' }>): void {
+    const n = this.grid.n;
+    this.writeInteractParams({
+      x0: op.x,
+      y0: op.y,
+      x1: op.x1 ?? op.x,
+      y1: op.y1 ?? op.y,
+      radius: op.radius,
+      color: op.color,
+    });
+    const encoder = this.gpu.device.createCommandEncoder({ label: 'op:splat-dye' });
+    const pass = encoder.beginComputePass({ label: 'op:splat-dye' });
+    this.interactKernels.splat_dye.dispatch2D(
+      pass,
+      [this.interactBuf, null, null, this.grid.dye.read, this.grid.solid],
+      n,
+      n,
+    );
+    pass.end();
+    this.gpu.device.queue.submit([encoder.finish()]);
+  }
+
+  private submitPaintObstacleDispatch(op: Extract<RecipeOp, { type: 'set-obstacle' }>): void {
+    const n = this.grid.n;
+    this.writeInteractParams({
+      x0: op.x,
+      y0: op.y,
+      x1: op.x1 ?? op.x,
+      y1: op.y1 ?? op.y,
+      radius: op.radius,
+      solidVal: op.solid ? 1.0 : 0.0,
+    });
+    const encoder = this.gpu.device.createCommandEncoder({ label: 'op:paint-obstacle' });
+    const pass = encoder.beginComputePass({ label: 'op:paint-obstacle' });
+    this.interactKernels.paint_obstacle.dispatch2D(
+      pass,
+      [this.interactBuf, null, null, null, this.grid.solid],
+      n,
+      n,
+    );
+    pass.end();
+    this.gpu.device.queue.submit([encoder.finish()]);
   }
 
   async applyOp(op: RecipeOp, record = true): Promise<void> {
     return this.runExclusive(() => this.applyOpUnlocked(op, record));
   }
 
+  /**
+   * Executes a batch of ops while coalescing consecutive same-mode interactive stamps
+   * (`stir`, `splat-dye`, `set-obstacle`) into a single inflow-mask refresh + MGPCG solve.
+   */
+  async applyOpBatch(ops: RecipeOp[], record = true): Promise<void> {
+    return this.runExclusive(async () => {
+      await this.applyOpBatchUnlocked(ops, record);
+      await this.gpu.device.queue.onSubmittedWorkDone();
+    });
+  }
+
+  private async applyOpBatchUnlocked(ops: RecipeOp[], record: boolean): Promise<void> {
+    if (!Array.isArray(ops)) {
+      throw new Error('Recipe ops must be an array.');
+    }
+    for (const op of ops) {
+      validateRecipeOp(op);
+    }
+
+    let i = 0;
+    while (i < ops.length) {
+      const op = ops[i];
+      if (op.type === 'stir') {
+        while (i < ops.length && ops[i].type === 'stir') {
+          const cur = ops[i] as Extract<RecipeOp, { type: 'stir' }>;
+          this.submitStirDispatch(cur);
+          if (record) this.recipeLog.push(structuredClone(cur));
+          i++;
+        }
+        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stir-project' });
+        this.encodeBoundaryAndProject(encoder);
+        this.gpu.device.queue.submit([encoder.finish()]);
+        continue;
+      }
+
+      if (op.type === 'splat-dye') {
+        while (i < ops.length && ops[i].type === 'splat-dye') {
+          const cur = ops[i] as Extract<RecipeOp, { type: 'splat-dye' }>;
+          this.submitSplatDyeDispatch(cur);
+          if (record) this.recipeLog.push(structuredClone(cur));
+          i++;
+        }
+        continue;
+      }
+
+      if (op.type === 'set-obstacle') {
+        const targetSolid = op.solid;
+        while (
+          i < ops.length &&
+          ops[i].type === 'set-obstacle' &&
+          (ops[i] as Extract<RecipeOp, { type: 'set-obstacle' }>).solid === targetSolid
+        ) {
+          const cur = ops[i] as Extract<RecipeOp, { type: 'set-obstacle' }>;
+          this.submitPaintObstacleDispatch(cur);
+          if (record) this.recipeLog.push(structuredClone(cur));
+          i++;
+        }
+        await this.refreshInflowMask(true);
+        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacle-project' });
+        this.solver.markSolidDirty();
+        this.encodeBoundaryAndProject(encoder);
+        this.gpu.device.queue.submit([encoder.finish()]);
+        continue;
+      }
+
+      await this.applyOpUnlocked(op, record);
+      i++;
+    }
+  }
+
   private async applyOpUnlocked(op: RecipeOp, record: boolean): Promise<void> {
-    const n = this.grid.n;
+    validateRecipeOp(op);
+
     switch (op.type) {
       case 'stir': {
-        const dx = op.x1 - op.x0;
-        const dy = op.y1 - op.y0;
-        const fx = dx / Math.max(this.config.dt, 1 / 240);
-        const fy = dy / Math.max(this.config.dt, 1 / 240);
-        // Clamp impulse speed so wild drags stay numerically smooth
-        const maxImp = 8.0;
-        const mag = Math.hypot(fx, fy);
-        const scale = mag > maxImp ? maxImp / mag : 1.0;
-
-        this.writeInteractParams({
-          x0: op.x0,
-          y0: op.y0,
-          x1: op.x1,
-          y1: op.y1,
-          radius: op.radius,
-          strength: op.strength * 0.25,
-          fx: fx * scale,
-          fy: fy * scale,
-        });
-
-        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stir' });
-        const pass = encoder.beginComputePass({ label: 'op:stir' });
-        this.interactKernels.stir_u.dispatch2D(
-          pass,
-          [this.interactBuf, this.grid.u.read],
-          n + 1,
-          n,
-        );
-        this.interactKernels.stir_v.dispatch2D(
-          pass,
-          [this.interactBuf, null, this.grid.v.read],
-          n,
-          n + 1,
-        );
-        pass.end();
+        this.submitStirDispatch(op);
+        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stir-project' });
         this.encodeBoundaryAndProject(encoder);
         this.gpu.device.queue.submit([encoder.finish()]);
         break;
       }
 
       case 'splat-dye': {
-        this.writeInteractParams({
-          x0: op.x,
-          y0: op.y,
-          x1: op.x1 ?? op.x,
-          y1: op.y1 ?? op.y,
-          radius: op.radius,
-          color: op.color,
-        });
-        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:splat-dye' });
-        const pass = encoder.beginComputePass({ label: 'op:splat-dye' });
-        this.interactKernels.splat_dye.dispatch2D(
-          pass,
-          [this.interactBuf, null, null, this.grid.dye.read, this.grid.solid],
-          n,
-          n,
-        );
-        pass.end();
-        this.gpu.device.queue.submit([encoder.finish()]);
+        this.submitSplatDyeDispatch(op);
         break;
       }
 
       case 'set-obstacle': {
-        this.writeInteractParams({
-          x0: op.x,
-          y0: op.y,
-          x1: op.x1 ?? op.x,
-          y1: op.y1 ?? op.y,
-          radius: op.radius,
-          solidVal: op.solid ? 1.0 : 0.0,
-        });
-        {
-          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:paint-obstacle' });
-          const pass = encoder.beginComputePass({ label: 'op:paint-obstacle' });
-          this.interactKernels.paint_obstacle.dispatch2D(
-            pass,
-            [this.interactBuf, null, null, null, this.grid.solid],
-            n,
-            n,
-          );
-          pass.end();
-          this.gpu.device.queue.submit([encoder.finish()]);
-        }
+        this.submitPaintObstacleDispatch(op);
         await this.refreshInflowMask(true);
         {
           const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacle-project' });
@@ -1026,30 +1259,19 @@ export class SimulationEngine {
       }
 
       case 'step': {
-        if (!Number.isFinite(op.count) || op.count < 0) {
-          throw new Error(`Invalid step count "${String(op.count)}". Expected a non-negative finite number.`);
-        }
         const dt = op.dt ?? this.config.dt;
-        if (!Number.isFinite(dt) || dt <= 0) {
-          throw new Error(`Invalid step dt "${String(dt)}". Expected a positive finite number.`);
-        }
         await this.stepUnlocked(Math.floor(op.count), dt, false);
         break;
       }
 
       case 'config': {
-        await this.setConfigUnlocked(op.patch, false);
-        break;
+        await this.setConfigUnlocked(op.patch, record);
+        return;
       }
 
       case 'preset': {
-        await this.loadPresetUnlocked(op.name, false, !op.keepBoundaries);
-        break;
-      }
-
-      default: {
-        const badType = (op as { type?: unknown }).type;
-        throw new Error(`Unknown recipe op type: "${String(badType)}"`);
+        await this.loadPresetUnlocked(op.name, record, !op.keepBoundaries);
+        return;
       }
     }
 
@@ -1064,11 +1286,24 @@ export class SimulationEngine {
 
   async runRecipe(ops: RecipeOp[]): Promise<SimMetrics> {
     return this.runExclusive(async () => {
-      for (const op of ops) {
-        await this.applyOpUnlocked(op, true);
-      }
+      await this.applyOpBatchUnlocked(ops, true);
       await this.gpu.device.queue.onSubmittedWorkDone();
       return this.getMetricsUnlocked();
+    });
+  }
+
+  /**
+   * Internal test helper to verify GPU IEEE-754 NaN/Inf detection without weakening public op validation.
+   */
+  async injectNaNForTest(field: 'u' | 'dye'): Promise<void> {
+    return this.runExclusive(async () => {
+      const nanVal = new Float32Array([Number.NaN]);
+      if (field === 'u') {
+        this.grid.u.read.write(nanVal, 0);
+      } else {
+        this.grid.dye.read.write(nanVal, 0);
+      }
+      await this.gpu.device.queue.onSubmittedWorkDone();
     });
   }
 

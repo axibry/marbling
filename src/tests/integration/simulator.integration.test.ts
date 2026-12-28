@@ -170,25 +170,11 @@ describe('WebGPU Digital Marbling integration suite', () => {
       // 1. IEEE-754 exponent check catches pure NaN (not just Inf!) in both velocity and dye
       const nanResult = await page.evaluate(async () => {
         await window.__marbling!.loadPreset('swirl');
-        await window.__marbling!.applyOp({
-          type: 'stir',
-          x0: 0.3,
-          y0: 0.5,
-          x1: 0.6,
-          y1: 0.5,
-          radius: 0.12,
-          strength: Number.NaN,
-        });
+        await window.__marbling!.__injectNaNForTest('u');
         const velNan = await window.__marbling!.getMetrics();
 
         await window.__marbling!.loadPreset('swirl');
-        await window.__marbling!.applyOp({
-          type: 'splat-dye',
-          x: 0.5,
-          y: 0.5,
-          radius: 0.08,
-          color: [Number.NaN, 0, 0],
-        });
+        await window.__marbling!.__injectNaNForTest('dye');
         const dyeNan = await window.__marbling!.getMetrics();
 
         await window.__marbling!.loadPreset('swirl');
@@ -392,7 +378,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(urlCfg.dt).toBeCloseTo(0.05, 6);
       expect(urlCfg.inflowSpeed).toBeCloseTo(-0.45, 6);
 
-      // Invalid simRes, unknown/typo config key, invalid step count, and unknown op all reject cleanly
+      // Invalid simRes, unknown/typo config key, undefined value, NaN dt, incomplete/NaN ops all reject cleanly
       const validationRes = await page.evaluate(async () => {
         const rejects = async (fn: () => Promise<unknown>) => {
           try {
@@ -406,27 +392,68 @@ describe('WebGPU Digital Marbling integration suite', () => {
         const badKeyThrew = await rejects(() =>
           window.__marbling!.setConfig({ bcx: 'walled' } as never),
         );
+        const undefinedDtThrew = await rejects(() =>
+          window.__marbling!.setConfig({ dt: undefined } as never),
+        );
         const badStepThrew = await rejects(() =>
           window.__marbling!.applyOp({ type: 'step', count: -2 }),
         );
+        const nanStepDtThrew = await rejects(() => window.__marbling!.step(2, Number.NaN));
+        const negStepCountThrew = await rejects(() => window.__marbling!.step(-1));
         const badOpThrew = await rejects(() =>
           window.__marbling!.applyOp({ type: 'bogus-op' } as never),
         );
+        const missingStrengthThrew = await rejects(() =>
+          window.__marbling!.applyOp({
+            type: 'stir',
+            x0: 0.2,
+            y0: 0.2,
+            x1: 0.5,
+            y1: 0.5,
+            radius: 0.08,
+          } as never),
+        );
+        const nanStrengthThrew = await rejects(() =>
+          window.__marbling!.applyOp({
+            type: 'stir',
+            x0: 0.2,
+            y0: 0.2,
+            x1: 0.5,
+            y1: 0.5,
+            radius: 0.08,
+            strength: Number.NaN,
+          }),
+        );
+        const mAfter = await window.__marbling!.step(1);
         const cfgAfter = window.__marbling!.getConfig() as unknown as Record<string, unknown>;
         return {
           badResThrew,
           badKeyThrew,
+          undefinedDtThrew,
           badStepThrew,
+          nanStepDtThrew,
+          negStepCountThrew,
           badOpThrew,
+          missingStrengthThrew,
+          nanStrengthThrew,
+          nanCountAfter: mAfter.nanCount,
           resAfter: cfgAfter.simRes,
+          dtAfter: cfgAfter.dt,
           hasTypoKey: 'bcx' in cfgAfter,
         };
       });
       expect(validationRes.badResThrew).toBe(true);
       expect(validationRes.badKeyThrew).toBe(true);
+      expect(validationRes.undefinedDtThrew).toBe(true);
       expect(validationRes.badStepThrew).toBe(true);
+      expect(validationRes.nanStepDtThrew).toBe(true);
+      expect(validationRes.negStepCountThrew).toBe(true);
       expect(validationRes.badOpThrew).toBe(true);
+      expect(validationRes.missingStrengthThrew).toBe(true);
+      expect(validationRes.nanStrengthThrew).toBe(true);
+      expect(validationRes.nanCountAfter).toBe(0);
       expect(validationRes.resAfter).toBe(64);
+      expect(validationRes.dtAfter).toBeCloseTo(0.05, 6);
       expect(validationRes.hasTypoKey).toBe(false);
 
       // Resizing grid preserves custom bcX/bcY; combined { preset, bcX } honors explicit bcX
@@ -448,6 +475,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(bcPreserve.afterCombo.bcY).toBe('walled');
 
       // exportRecipe() reproduces exact state even when replayed onto a completely scrambled session
+      // and repeated replay + re-export does NOT double recipe length
       const replayCheck = await page.evaluate(async () => {
         await window.__marbling!.setConfig({
           simRes: 64,
@@ -483,7 +511,18 @@ describe('WebGPU Digital Marbling integration suite', () => {
         });
         const replayedMetrics = await window.__marbling!.runRecipe(recipe);
         const replayedCfg = window.__marbling!.getConfig();
-        return { origMetrics, replayedMetrics, replayedCfg, recipe };
+        const replayedRecipe = window.__marbling!.exportRecipe();
+        const thirdMetrics = await window.__marbling!.runRecipe(replayedRecipe);
+        const thirdRecipe = window.__marbling!.exportRecipe();
+        return {
+          origMetrics,
+          replayedMetrics,
+          thirdMetrics,
+          replayedCfg,
+          recipeLen: recipe.length,
+          replayedRecipeLen: replayedRecipe.length,
+          thirdRecipeLen: thirdRecipe.length,
+        };
       });
       expect(replayCheck.replayedCfg.simRes).toBe(64);
       expect(replayCheck.replayedCfg.preset).toBe('swirl');
@@ -495,10 +534,13 @@ describe('WebGPU Digital Marbling integration suite', () => {
       // 6.8 floored to 6 + 6 = 12 steps
       expect(replayCheck.origMetrics.step).toBe(12);
       expect(replayCheck.replayedMetrics.step).toBe(12);
+      expect(replayCheck.thirdMetrics.step).toBe(12);
       expect(replayCheck.replayedMetrics.kineticEnergy).toBeCloseTo(
         replayCheck.origMetrics.kineticEnergy,
         5,
       );
+      expect(replayCheck.replayedRecipeLen).toBe(replayCheck.recipeLen);
+      expect(replayCheck.thirdRecipeLen).toBe(replayCheck.recipeLen);
 
       // Unpaused determinism & concurrency: let rAF actively step first, then runRecipe + resize + readbacks
       const unpausedCheck = await page.evaluate(async () => {
@@ -754,6 +796,72 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(touchCheck.midpoint).toBe(0);
       expect(touchCheck.secondary).toBe(0);
       expect(touchCheck.recovered).toBe(1);
+
+      // Flicking an obstacle wall and immediately pressing '1' (Stir) must not turn queued wall ops into stir
+      await page.evaluate(async () => {
+        await window.__marbling!.loadPreset('channel-obstacle');
+        await window.__marbling!.applyOp({ type: 'clear-obstacles' });
+      });
+      await page.click('[data-tool-id="obstacle"]');
+      await page.evaluate(() => {
+        const canvas = document.getElementById('marbling-canvas')!;
+        const r = canvas.getBoundingClientRect();
+        const fire = (type: string, u: number, v: number) => {
+          canvas.dispatchEvent(
+            new PointerEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              pointerId: 9,
+              pointerType: 'mouse',
+              button: 0,
+              clientX: r.left + u * r.width,
+              clientY: r.top + (1 - v) * r.height,
+            }),
+          );
+        };
+        fire('pointerdown', 0.6, 0.2);
+        for (let k = 1; k <= 6; k++) {
+          fire('pointermove', 0.6, 0.2 + 0.1 * k);
+        }
+        fire('pointerup', 0.6, 0.8);
+        // Switch tool to Stir synchronously while the GPU op batch is still in flight
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', bubbles: true }));
+      });
+      await page.waitForTimeout(150);
+      const toolSwitchCheck = await page.evaluate(async () => {
+        const topEnd = await window.__marbling!.readField('solid', { x: 38, y: 50, width: 1, height: 1 });
+        const recipe = window.__marbling!.exportRecipe();
+        const stirCount = recipe.filter((op) => op.type === 'stir').length;
+        const obsCount = recipe.filter((op) => op.type === 'set-obstacle').length;
+        return { stirCount, obsCount, topEnd: topEnd[0] };
+      });
+      expect(toolSwitchCheck.stirCount).toBe(0);
+      expect(toolSwitchCheck.obsCount).toBeGreaterThan(0);
+      expect(toolSwitchCheck.topEnd).toBe(1);
+
+      // Precision trackpad scroll: 20 tiny deltaY=-2 wheel events zoom smoothly (~1.06x), not to 8x
+      const zoomCheck = await page.evaluate(() => {
+        const viewport = document.getElementById('viewport')!;
+        const canvas = document.getElementById('marbling-canvas')!;
+        const beforeWidth = canvas.getBoundingClientRect().width;
+        const r = viewport.getBoundingClientRect();
+        for (let k = 0; k < 20; k++) {
+          viewport.dispatchEvent(
+            new WheelEvent('wheel', {
+              bubbles: true,
+              cancelable: true,
+              deltaY: -2,
+              deltaMode: 0,
+              clientX: r.left + r.width * 0.5,
+              clientY: r.top + r.height * 0.5,
+            }),
+          );
+        }
+        const afterWidth = canvas.getBoundingClientRect().width;
+        return { ratio: afterWidth / beforeWidth };
+      });
+      expect(zoomCheck.ratio).toBeGreaterThan(1.03);
+      expect(zoomCheck.ratio).toBeLessThan(1.25);
 
       const gpuErrors = await page.evaluate(() => window.__marbling!.getErrors());
       expect(gpuErrors).toEqual([]);
