@@ -94,18 +94,21 @@ fn stir_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
-// Bindings: 0 (params), 3 (dye), 4 (solid)
+// Bindings: 0 (params: n=inkRes, mode=simRes), 3 (dye), 4 (solid)
 @compute @workgroup_size(8, 8)
 fn splat_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let n = params.n;
+  let m = params.n;
   let i = gid.x;
   let j = gid.y;
-  if (i >= n || j >= n) { return; }
+  if (i >= m || j >= m) { return; }
 
-  let cid = idx_cell(i, j, n);
-  if (solid[cid] > 0.5) { return; }
+  let pos = vec2<f32>((f32(i) + 0.5) / f32(m), (f32(j) + 0.5) / f32(m));
+  let simN = max(params.mode, 1u);
+  let sx = min(u32(floor(pos.x * f32(simN))), simN - 1u);
+  let sy = min(u32(floor(pos.y * f32(simN))), simN - 1u);
+  if (solid[idx_cell(sx, sy, simN)] > 0.5) { return; }
 
-  let pos = vec2<f32>((f32(i) + 0.5) / f32(n), (f32(j) + 0.5) / f32(n));
+  let cid = idx_cell(i, j, m);
   let d2 = seg_dist_sq(
     pos,
     vec2<f32>(params.x0, params.y0),
@@ -114,11 +117,11 @@ fn splat_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
     params.bcY == 0u,
   );
   let d = sqrt(d2);
-  let edge = max(1.5 / f32(n), params.radius * 0.12);
+  let edge = max(1.5 / f32(m), params.radius * 0.12);
   let mask = 1.0 - smoothstep(params.radius - edge, params.radius + edge, d);
   if (mask > 1e-4) {
     let cur = dye[cid];
-    let targetCol = vec4<f32>(params.r, params.g, params.b, 1.0);
+    let targetCol = vec4<f32>(params.r, params.g, params.b, cur.a);
     dye[cid] = mix(cur, targetCol, mask);
   }
 }
@@ -250,11 +253,11 @@ fn vortex_vel(pos: vec2<f32>, center: vec2<f32>, gamma: f32, a2: f32, perX: bool
   return vel;
 }
 
-// Preset initializer on cell fields (dye + solid)
-// mode 0 = swirl, 1 = vortex-pair, 2 = shear-jet, 3 = channel-obstacle
-// Bindings: 0 (params), 3 (dye), 4 (solid)
+// Preset initializer on solid mask (at simRes)
+// mode 0 = swirl, 1 = vortex-pair, 2 = shear-jet, 3 = channel-obstacle, 4 = rayleigh-taylor
+// Bindings: 0 (params: n=simRes), 4 (solid)
 @compute @workgroup_size(8, 8)
-fn init_preset_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn init_preset_solid(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n = params.n;
   let i = gid.x;
   let j = gid.y;
@@ -264,7 +267,31 @@ fn init_preset_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
   let x = (f32(i) + 0.5) / f32(n);
   let y = (f32(j) + 0.5) / f32(n);
   var isSolid = 0.0;
+  if (params.mode == 3u) {
+    let dx = x - 0.28;
+    let dy = y - 0.50;
+    if (dx * dx + dy * dy <= 0.075 * 0.075) {
+      isSolid = 1.0;
+    }
+  }
+  solid[cid] = isSolid;
+}
+
+// Preset initializer on decoupled high-res dye (at inkRes)
+// Stores Boussinesq density in dye.a (0.5 = neutral, 1.0 = heavy upper layer, 0.0 = light lower layer)
+// Bindings: 0 (params: n=inkRes), 3 (dye)
+@compute @workgroup_size(8, 8)
+fn init_preset_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let m = params.n;
+  let i = gid.x;
+  let j = gid.y;
+  if (i >= m || j >= m) { return; }
+
+  let cid = idx_cell(i, j, m);
+  let x = (f32(i) + 0.5) / f32(m);
+  let y = (f32(j) + 0.5) / f32(m);
   var col = vec3<f32>(0.1, 0.1, 0.1);
+  var density = 0.5;
 
   if (params.mode == 0u) {
     // Swirl: vibrant horizontal marbling stripes with subtle wave
@@ -283,19 +310,24 @@ fn init_preset_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     else if (idx_b == 1u) { col = vec3<f32>(0.76, 0.45, 0.28); }
     else if (idx_b == 2u) { col = vec3<f32>(0.52, 0.36, 0.28); }
     else { col = vec3<f32>(0.93, 0.89, 0.80); }
-  } else {
-    // Channel-obstacle: banded stream + circular cylinder at (0.28, 0.5)
-    let dx = x - 0.28;
-    let dy = y - 0.50;
-    if (dx * dx + dy * dy <= 0.075 * 0.075) {
-      isSolid = 1.0;
-    }
+  } else if (params.mode == 3u) {
+    // Channel-obstacle: banded stream
     let band = step(0.5, fract(y * 8.0));
     col = mix(vec3<f32>(0.11, 0.30, 0.48), vec3<f32>(0.93, 0.67, 0.28), band);
+  } else {
+    // Rayleigh-Taylor benchmark: sharp heavy marine-cobalt layer over light saffron-amber layer
+    // with classic periodic cosine perturbation that develops a mushroom plume + secondary KH roll-up.
+    let pi2 = 6.28318530718;
+    let yMid = 0.5 + 0.035 * cos(pi2 * x);
+    let aa = 0.75 / f32(m);
+    let t = smoothstep(-aa, aa, y - yMid);
+    let cLight = vec3<f32>(0.95, 0.66, 0.22);
+    let cHeavy = vec3<f32>(0.09, 0.22, 0.46);
+    col = mix(cLight, cHeavy, t);
+    density = t;
   }
 
-  solid[cid] = isSolid;
-  dye[cid] = vec4<f32>(col, 1.0);
+  dye[cid] = vec4<f32>(col, density);
 }
 
 // Preset velocity initializer on u faces
@@ -329,10 +361,11 @@ fn init_preset_u(@builtin(global_invocation_id) gid: vec3<u32>) {
   } else if (params.mode == 2u) {
     // Alternating zonal shear jets
     val = 0.65 * sin(pi2 * 2.0 * y);
-  } else {
+  } else if (params.mode == 3u) {
     // Uniform channel flow (inflowSpeed passed in fx)
     val = params.fx;
   }
+  // mode 4 (rayleigh-taylor) starts at rest (val = 0.0)
 
   u[idx_u(i, j, n)] = val;
 }
@@ -365,12 +398,13 @@ fn init_preset_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   } else if (params.mode == 2u) {
     // Small sinusoidal perturbation to trigger Kelvin-Helmholtz roll-up
     val = 0.08 * sin(pi2 * 3.0 * x + params.strength) * sin(pi2 * y);
-  } else {
+  } else if (params.mode == 3u) {
     // Tiny asymmetry behind cylinder to seed von Karman shedding
     let dx = x - 0.38;
     let dy = y - 0.50;
     val = 0.04 * exp(-(dx * dx + dy * dy) / (0.06 * 0.06));
   }
+  // mode 4 (rayleigh-taylor) starts at rest (val = 0.0)
 
   v[idx_v(i, j, n)] = val;
 }

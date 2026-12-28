@@ -214,6 +214,7 @@ export class CanvasViewport {
     this.canvas.style.height = `${cssSize}px`;
     this.engine.gpu.resizeCanvas(Math.round(cssSize * dpr), Math.round(cssSize * dpr));
     this.applyTransform();
+    this.engine.markRenderDirty();
     this.engine.render();
   }
 

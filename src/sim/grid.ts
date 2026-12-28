@@ -16,7 +16,7 @@ export interface MultigridLevel {
  * Allocates all 2D MAC staggered grid storage buffers and the Geometric Multigrid pyramid.
  *
  * MAC layout for N x N cells:
- *   - Cell-centered fields (p, div, rhs, solid, vort, dye): N * N
+ *   - Cell-centered fields (p, div, rhs, solid, vort): N * N
  *   - Vertical-face u velocity: (N + 1) * N
  *   - Horizontal-face v velocity: N * (N + 1)
  */
@@ -24,7 +24,6 @@ export class MacGrid {
   readonly n: number;
   readonly u: PingPongBuffer;
   readonly v: PingPongBuffer;
-  readonly dye: PingPongBuffer;
 
   readonly p: StorageBuffer;
   readonly div: StorageBuffer;
@@ -53,7 +52,6 @@ export class MacGrid {
 
     this.u = new PingPongBuffer(gpu, `mac:u:${n}`, uCount, 4);
     this.v = new PingPongBuffer(gpu, `mac:v:${n}`, vCount, 4);
-    this.dye = new PingPongBuffer(gpu, `mac:dye:${n}`, cellCount, 16);
 
     this.p = new StorageBuffer(gpu, `mac:p:${n}`, cellCount, 4);
     this.div = new StorageBuffer(gpu, `mac:div:${n}`, cellCount, 4);
@@ -95,7 +93,6 @@ export class MacGrid {
   clearAll(encoder?: GPUCommandEncoder): void {
     this.u.clearBoth(encoder);
     this.v.clearBoth(encoder);
-    this.dye.clearBoth(encoder);
     this.p.clear(encoder);
     this.div.clear(encoder);
     this.rhs.clear(encoder);
@@ -117,7 +114,6 @@ export class MacGrid {
   destroy(): void {
     this.u.destroy();
     this.v.destroy();
-    this.dye.destroy();
     this.p.destroy();
     this.div.destroy();
     this.rhs.destroy();

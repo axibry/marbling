@@ -4,8 +4,8 @@ struct MgParams {
   bcY: u32,
   parity: u32,
   coarseN: u32,
-  pad0: u32,
-  pad1: u32,
+  coarseHalfIters: u32,
+  hasNullspace: u32,
   pad2: u32,
 };
 
@@ -435,28 +435,146 @@ fn prolong_add(@builtin(global_invocation_id) gid: vec3<u32>) {
   x_rw[cid] += val;
 }
 
-// Symmetric nullspace projection (x -= mean(x) over fluid cells) on the coarsest 4x4 level.
-// Eliminates constant-mode pressure gauge drift in periodic/walled (all-Neumann) solves.
-// Bindings used: 0 (params), 1 (x_rw), 5 (solid)
-@compute @workgroup_size(1)
-fn zero_mean_coarse() {
-  let n = params.n;
-  let totalCells = n * n;
-  var sum = 0.0;
-  var count = 0.0;
-  for (var k = 0u; k < totalCells; k++) {
-    if (solid[k] < 0.5) {
-      sum += x_rw[k];
-      count += 1.0;
+var<workgroup> wg_x: array<f32, 16>;
+var<workgroup> wg_b: array<f32, 16>;
+var<workgroup> wg_solid: array<f32, 16>;
+var<workgroup> wg_face: array<vec2<f32>, 16>;
+
+fn coarse_step_cell(i: u32, j: u32, cid: u32, bcX: u32, bcY: u32) -> f32 {
+  if (wg_solid[cid] > 0.5) {
+    return 0.0;
+  }
+  let ownFace = wg_face[cid];
+  var neighborSum = 0.0;
+  var diag = 0.0;
+
+  if (i > 0u) {
+    let lid = j * 4u + (i - 1u);
+    let w = wg_face[lid].x;
+    if (w > 0.0) { diag += w; neighborSum += w * wg_x[lid]; }
+  } else if (bcX == 0u) {
+    let lid = j * 4u + 3u;
+    let w = wg_face[lid].x;
+    if (w > 0.0) { diag += w; neighborSum += w * wg_x[lid]; }
+  }
+
+  if (ownFace.x > 0.0) {
+    diag += ownFace.x;
+    if (i + 1u < 4u) {
+      neighborSum += ownFace.x * wg_x[j * 4u + (i + 1u)];
+    } else if (bcX == 0u) {
+      neighborSum += ownFace.x * wg_x[j * 4u];
     }
   }
-  if (count <= 0.0) { return; }
-  let mean = sum / count;
-  for (var k = 0u; k < totalCells; k++) {
-    if (solid[k] < 0.5) {
-      x_rw[k] -= mean;
-    } else {
-      x_rw[k] = 0.0;
+
+  if (j > 0u) {
+    let did = (j - 1u) * 4u + i;
+    let w = wg_face[did].y;
+    if (w > 0.0) { diag += w; neighborSum += w * wg_x[did]; }
+  } else if (bcY == 0u) {
+    let did = 3u * 4u + i;
+    let w = wg_face[did].y;
+    if (w > 0.0) { diag += w; neighborSum += w * wg_x[did]; }
+  }
+
+  if (ownFace.y > 0.0) {
+    diag += ownFace.y;
+    if (j + 1u < 4u) {
+      neighborSum += ownFace.y * wg_x[(j + 1u) * 4u + i];
+    } else if (bcY == 0u) {
+      neighborSum += ownFace.y * wg_x[i];
     }
   }
+
+  if (diag > 0.0) {
+    return (wg_b[cid] + neighborSum) / diag;
+  }
+  return 0.0;
+}
+
+// Fused symmetric 4x4 coarse solve: optional zero-mean on b, half Red->Black + half Black->Red
+// RBGS sweeps in workgroup shared memory, and optional zero-mean on x — all in 1 dispatch!
+// Bindings used: 0 (params), 1 (x_rw), 3 (b_ro), 5 (solid), 6 (face_ro)
+@compute @workgroup_size(4, 4)
+fn coarse_solve(@builtin(local_invocation_id) lid: vec3<u32>) {
+  let i = lid.x;
+  let j = lid.y;
+  let cid = j * 4u + i;
+  let parity = (i + j) & 1u;
+  let bcX = params.bcX;
+  let bcY = params.bcY;
+  let halfIters = params.coarseHalfIters;
+  let hasNullspace = params.hasNullspace != 0u;
+
+  wg_x[cid] = 0.0;
+  wg_b[cid] = b_ro[cid];
+  wg_solid[cid] = solid[cid];
+  wg_face[cid] = face_ro[cid];
+  workgroupBarrier();
+
+  if (hasNullspace) {
+    if (cid == 0u) {
+      var sum = 0.0;
+      var count = 0.0;
+      for (var k = 0u; k < 16u; k++) {
+        if (wg_solid[k] < 0.5) {
+          sum += wg_b[k];
+          count += 1.0;
+        }
+      }
+      if (count > 0.0) {
+        let mean = sum / count;
+        for (var k = 0u; k < 16u; k++) {
+          wg_b[k] = select(0.0, wg_b[k] - mean, wg_solid[k] < 0.5);
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+
+  // Forward sweeps: Red (0) then Black (1)
+  for (var s = 0u; s < halfIters; s++) {
+    if (parity == 0u) {
+      wg_x[cid] = coarse_step_cell(i, j, cid, bcX, bcY);
+    }
+    workgroupBarrier();
+    if (parity == 1u) {
+      wg_x[cid] = coarse_step_cell(i, j, cid, bcX, bcY);
+    }
+    workgroupBarrier();
+  }
+
+  // Reverse sweeps: Black (1) then Red (0) for exact V-cycle symmetry
+  for (var s = 0u; s < halfIters; s++) {
+    if (parity == 1u) {
+      wg_x[cid] = coarse_step_cell(i, j, cid, bcX, bcY);
+    }
+    workgroupBarrier();
+    if (parity == 0u) {
+      wg_x[cid] = coarse_step_cell(i, j, cid, bcX, bcY);
+    }
+    workgroupBarrier();
+  }
+
+  if (hasNullspace) {
+    if (cid == 0u) {
+      var sum = 0.0;
+      var count = 0.0;
+      for (var k = 0u; k < 16u; k++) {
+        if (wg_solid[k] < 0.5) {
+          sum += wg_x[k];
+          count += 1.0;
+        }
+      }
+      if (count > 0.0) {
+        let mean = sum / count;
+        for (var k = 0u; k < 16u; k++) {
+          wg_x[k] = select(0.0, wg_x[k] - mean, wg_solid[k] < 0.5);
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+
+  x_rw[cid] = wg_x[cid];
 }

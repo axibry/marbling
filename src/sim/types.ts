@@ -1,22 +1,45 @@
 export const VALID_BOUNDARY_MODES = ['periodic', 'walled', 'inflow'] as const;
 export type BoundaryMode = (typeof VALID_BOUNDARY_MODES)[number];
 
-export const VALID_VIEW_MODES = ['dye', 'velocity', 'vorticity', 'pressure', 'divergence'] as const;
+export const VALID_VIEW_MODES = [
+  'dye',
+  'velocity',
+  'vorticity',
+  'pressure',
+  'divergence',
+  'displacement',
+] as const;
 export type ViewMode = (typeof VALID_VIEW_MODES)[number];
 
 export type ToolMode = 'stir' | 'dye' | 'obstacle';
 
-export const VALID_PRESETS = ['swirl', 'vortex-pair', 'shear-jet', 'channel-obstacle'] as const;
+export const VALID_PRESETS = [
+  'swirl',
+  'vortex-pair',
+  'shear-jet',
+  'channel-obstacle',
+  'rayleigh-taylor',
+] as const;
 export type PresetName = (typeof VALID_PRESETS)[number];
 
 export const VALID_WALL_SLIP_MODES = ['free-slip', 'no-slip'] as const;
 export type WallSlipMode = (typeof VALID_WALL_SLIP_MODES)[number];
 
+export const VALID_ADVECTION_MODES = ['semi-lagrangian', 'lfm'] as const;
+export type AdvectionMode = (typeof VALID_ADVECTION_MODES)[number];
+
 export const VALID_SIM_RES = [64, 128, 256, 512, 1024] as const;
 export type SimRes = (typeof VALID_SIM_RES)[number];
 
+export const VALID_INK_RES = [64, 128, 256, 512, 1024, 2048] as const;
+export type InkRes = (typeof VALID_INK_RES)[number];
+
 export function isValidSimRes(value: unknown): value is SimRes {
   return typeof value === 'number' && (VALID_SIM_RES as readonly number[]).includes(value);
+}
+
+export function isValidInkRes(value: unknown): value is InkRes {
+  return typeof value === 'number' && (VALID_INK_RES as readonly number[]).includes(value);
 }
 
 export function isValidBoundaryMode(value: unknown): value is BoundaryMode {
@@ -35,6 +58,10 @@ export function isValidWallSlipMode(value: unknown): value is WallSlipMode {
   return typeof value === 'string' && (VALID_WALL_SLIP_MODES as readonly string[]).includes(value);
 }
 
+export function isValidAdvectionMode(value: unknown): value is AdvectionMode {
+  return typeof value === 'string' && (VALID_ADVECTION_MODES as readonly string[]).includes(value);
+}
+
 export function getDefaultBoundaryModes(preset: PresetName): {
   bcX: BoundaryMode;
   bcY: BoundaryMode;
@@ -42,10 +69,14 @@ export function getDefaultBoundaryModes(preset: PresetName): {
   if (preset === 'channel-obstacle') {
     return { bcX: 'inflow', bcY: 'walled' };
   }
-  if (preset === 'shear-jet') {
+  if (preset === 'shear-jet' || preset === 'rayleigh-taylor') {
     return { bcX: 'periodic', bcY: 'walled' };
   }
   return { bcX: 'periodic', bcY: 'periodic' };
+}
+
+export function getDefaultPresetBuoyancy(preset: PresetName): number {
+  return preset === 'rayleigh-taylor' ? 1.8 : 0.0;
 }
 
 /**
@@ -78,6 +109,12 @@ export function computeViscositySorParams(alpha: number): { omega: number; iters
 
 export interface SimConfig {
   simRes: SimRes;
+  inkRes: InkRes;
+  advectionMode: AdvectionMode;
+  lfmWindow: number;
+  reinitThreshold: number;
+  localReinit: boolean;
+  buoyancy: number;
   dt: number;
   damping: number;
   viscosity: number;
@@ -101,6 +138,12 @@ export interface SimConfig {
 
 export const DEFAULT_SIM_CONFIG: SimConfig = {
   simRes: 256,
+  inkRes: 1024,
+  advectionMode: 'lfm',
+  lfmWindow: 8,
+  reinitThreshold: 0.5,
+  localReinit: true,
+  buoyancy: 0.0,
   dt: 1 / 60,
   damping: 0.02,
   viscosity: 0.0,
@@ -170,12 +213,14 @@ export type RecipeOp =
       type: 'preset';
       name: PresetName;
       keepBoundaries?: boolean;
+      keepBuoyancy?: boolean;
     };
 
 export interface SimMetrics {
   step: number;
   simTime: number;
   simRes: number;
+  inkRes: number;
   maxDivergence: number;
   /** Resolution-independent cell flux residual: maxDivergence / simRes. */
   maxCellDivergence: number;
@@ -183,13 +228,19 @@ export interface SimMetrics {
   maxSpeed: number;
   kineticEnergy: number;
   enstrophy: number;
+  /** Max round-trip bidirectional ink map distortion ||psi(phi(x)) - x|| in sim-grid cells. */
+  maxMapDistortion: number;
+  /** Cumulative number of ink reinitialization events since preset load. */
+  inkReinitCount: number;
+  /** Number of 16x16 ink tiles reinitialized on the most recent reinitialization step. */
+  lastReinitTiles: number;
   nanCount: number;
   fluidCells: number;
   lastStepMs: number;
   fps: number;
 }
 
-export type InspectableField = 'u' | 'v' | 'p' | 'div' | 'vort' | 'solid' | 'dye';
+export type InspectableField = 'u' | 'v' | 'p' | 'div' | 'vort' | 'solid' | 'dye' | 'psi' | 'phi';
 
 export interface FieldRect {
   x: number;
@@ -221,6 +272,8 @@ export function viewModeToInt(mode: ViewMode): number {
       return 3;
     case 'divergence':
       return 4;
+    case 'displacement':
+      return 5;
   }
 }
 

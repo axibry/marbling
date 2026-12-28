@@ -31,7 +31,7 @@ export class MultigridSolver {
     | 'apply_A'
     | 'restrict_residual'
     | 'prolong_add'
-    | 'zero_mean_coarse',
+    | 'coarse_solve',
     ComputeKernel
   >;
   private readonly cgKernels: Record<
@@ -40,6 +40,7 @@ export class MultigridSolver {
   >;
 
   private readonly levelUniforms: LevelUniformPair[];
+  private readonly coarseUniform: UniformBuffer;
   private readonly cgVecUniform: UniformBuffer;
   private readonly cgFinalizeUniforms: [UniformBuffer, UniformBuffer, UniformBuffer];
   private readonly cgPartial: StorageBuffer;
@@ -47,6 +48,7 @@ export class MultigridSolver {
 
   private bcX: BoundaryMode = 'periodic';
   private bcY: BoundaryMode = 'periodic';
+  private coarseHalfItersWritten = -1;
   private solidDirty = true;
 
   private constructor(
@@ -64,6 +66,7 @@ export class MultigridSolver {
       red: new UniformBuffer(gpu, `mg:u:L${lvl.level}:red`, 32),
       black: new UniformBuffer(gpu, `mg:u:L${lvl.level}:black`, 32),
     }));
+    this.coarseUniform = new UniformBuffer(gpu, 'mg:u:coarse', 32);
 
     const cellCount = grid.n * grid.n;
     const dotGroups = Math.ceil(cellCount / CG_WG_SIZE);
@@ -95,7 +98,7 @@ export class MultigridSolver {
         'apply_A',
         'restrict_residual',
         'prolong_add',
-        'zero_mean_coarse',
+        'coarse_solve',
       ] as const),
       ComputeKernel.createMany(gpu, 'cg_ops.wgsl', cgOpsWgsl, [
         'cg_dot_reduce',
@@ -112,6 +115,7 @@ export class MultigridSolver {
     if (this.bcX === bcX && this.bcY === bcY) return;
     this.bcX = bcX;
     this.bcY = bcY;
+    this.coarseHalfItersWritten = -1;
     this.writeLevelUniforms();
     // Boundary modes govern domain-edge face apertures (periodic / walled / Dirichlet outflow)
     this.solidDirty = true;
@@ -130,6 +134,16 @@ export class MultigridSolver {
       this.levelUniforms[l].red.write(new Uint32Array([n, bx, by, 0, coarseN, 0, 0, 0]));
       this.levelUniforms[l].black.write(new Uint32Array([n, bx, by, 1, coarseN, 0, 0, 0]));
     }
+  }
+
+  private ensureCoarseUniform(halfIters: number): void {
+    if (this.coarseHalfItersWritten === halfIters) return;
+    const last = this.grid.levels[this.grid.levels.length - 1];
+    const bx = boundaryModeToInt(this.bcX);
+    const by = boundaryModeToInt(this.bcY);
+    const hasNullspace = this.bcX !== 'inflow' && this.bcY !== 'inflow' ? 1 : 0;
+    this.coarseUniform.write(new Uint32Array([last.n, bx, by, 0, 2, halfIters, hasNullspace, 0]));
+    this.coarseHalfItersWritten = halfIters;
   }
 
   private encodeSolidPyramid(encoder: GPUCommandEncoder): void {
@@ -162,14 +176,17 @@ export class MultigridSolver {
     zDst: StorageBuffer,
     preSmooth: number,
     postSmooth: number,
-    coarseIters: number,
   ): void {
     const levels = this.grid.levels;
     const last = levels.length - 1;
-    const hasNullspace = this.bcX !== 'inflow' && this.bcY !== 'inflow';
 
     levels[0].b.copyFrom(encoder, rhsSrc);
-    levels[0].x.clear(encoder);
+    for (let l = 0; l < last; l++) {
+      levels[l].x.clear(encoder);
+    }
+
+    // Entire V-cycle (downstroke + fused 4x4 coarse_solve + upstroke) in one compute pass
+    const pass = encoder.beginComputePass({ label: 'mg:vcycle' });
 
     // Downstroke
     for (let l = 0; l < last; l++) {
@@ -177,7 +194,6 @@ export class MultigridSolver {
       const next = levels[l + 1];
       const uPair = this.levelUniforms[l];
 
-      const pass = encoder.beginComputePass({ label: `mg:down:L${l}` });
       for (let s = 0; s < preSmooth; s++) {
         this.mgKernels.rbgs_smooth.dispatch2D(
           pass,
@@ -206,62 +222,17 @@ export class MultigridSolver {
         next.n,
         next.n,
       );
-      pass.end();
-
-      next.x.clear(encoder);
     }
 
-    // Coarsest solve (symmetric Red->Black then Black->Red, with symmetric zero-mean projection)
+    // Fused symmetric 4x4 coarsest solve in 1 shared-memory workgroup dispatch
     {
       const lvl = levels[last];
-      const uPair = this.levelUniforms[last];
-      const half = Math.max(2, Math.ceil(coarseIters / 2));
-      const pass = encoder.beginComputePass({ label: `mg:coarse:L${last}` });
-      if (hasNullspace) {
-        this.mgKernels.zero_mean_coarse.dispatch1D(
-          pass,
-          [uPair.red, lvl.b, null, null, null, lvl.solid],
-          1,
-          1,
-        );
-      }
-      for (let s = 0; s < half; s++) {
-        this.mgKernels.rbgs_smooth.dispatch2D(
-          pass,
-          [uPair.red, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
-          lvl.n,
-          lvl.n,
-        );
-        this.mgKernels.rbgs_smooth.dispatch2D(
-          pass,
-          [uPair.black, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
-          lvl.n,
-          lvl.n,
-        );
-      }
-      for (let s = 0; s < half; s++) {
-        this.mgKernels.rbgs_smooth.dispatch2D(
-          pass,
-          [uPair.black, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
-          lvl.n,
-          lvl.n,
-        );
-        this.mgKernels.rbgs_smooth.dispatch2D(
-          pass,
-          [uPair.red, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
-          lvl.n,
-          lvl.n,
-        );
-      }
-      if (hasNullspace) {
-        this.mgKernels.zero_mean_coarse.dispatch1D(
-          pass,
-          [uPair.red, lvl.x, null, null, null, lvl.solid],
-          1,
-          1,
-        );
-      }
-      pass.end();
+      this.mgKernels.coarse_solve.dispatch1D(
+        pass,
+        [this.coarseUniform, lvl.x, null, lvl.b, null, lvl.solid, lvl.face],
+        1,
+        1,
+      );
     }
 
     // Upstroke (exact reverse RBGS parity for symmetry)
@@ -270,7 +241,6 @@ export class MultigridSolver {
       const child = levels[l + 1];
       const uPair = this.levelUniforms[l];
 
-      const pass = encoder.beginComputePass({ label: `mg:up:L${l}` });
       this.mgKernels.prolong_add.dispatch2D(
         pass,
         [uPair.red, lvl.x, null, child.x, null, lvl.solid, lvl.face, null, child.solid],
@@ -292,20 +262,19 @@ export class MultigridSolver {
           lvl.n,
         );
       }
-      pass.end();
     }
 
+    pass.end();
     zDst.copyFrom(encoder, levels[0].x);
   }
 
-  private encodeDot(
-    encoder: GPUCommandEncoder,
+  private encodeDotIntoPass(
+    pass: GPUComputePassEncoder,
     vecA: StorageBuffer,
     vecB: StorageBuffer,
     mode: 0 | 1 | 2,
   ): void {
     const count = this.grid.n * this.grid.n;
-    const pass = encoder.beginComputePass({ label: `cg:dot:m${mode}` });
     this.cgKernels.cg_dot_reduce.dispatch1D(
       pass,
       [this.cgVecUniform, vecA, vecB, this.cgPartial],
@@ -318,7 +287,6 @@ export class MultigridSolver {
       CG_WG_SIZE,
       CG_WG_SIZE,
     );
-    pass.end();
   }
 
   /**
@@ -331,6 +299,7 @@ export class MultigridSolver {
     postSmooth: number,
     coarseIters: number,
   ): void {
+    this.ensureCoarseUniform(Math.max(2, Math.ceil(coarseIters / 2)));
     this.encodeSolidPyramid(encoder);
 
     const n = this.grid.n;
@@ -338,7 +307,7 @@ export class MultigridSolver {
     const lvl0 = this.grid.levels[0];
 
     if (iters <= 0) {
-      this.encodeVCycle(encoder, this.grid.rhs, this.grid.p, preSmooth, postSmooth, coarseIters);
+      this.encodeVCycle(encoder, this.grid.rhs, this.grid.p, preSmooth, postSmooth);
       return;
     }
 
@@ -347,31 +316,27 @@ export class MultigridSolver {
     this.grid.cgR.copyFrom(encoder, this.grid.rhs);
 
     // z = M^-1 r, p_cg = z
-    this.encodeVCycle(encoder, this.grid.cgR, this.grid.cgZ, preSmooth, postSmooth, coarseIters);
+    this.encodeVCycle(encoder, this.grid.cgR, this.grid.cgZ, preSmooth, postSmooth);
     this.grid.cgP.copyFrom(encoder, this.grid.cgZ);
 
     // rho = dot(r, z)
-    this.encodeDot(encoder, this.grid.cgR, this.grid.cgZ, 0);
+    {
+      const pass = encoder.beginComputePass({ label: 'cg:init-dot' });
+      this.encodeDotIntoPass(pass, this.grid.cgR, this.grid.cgZ, 0);
+      pass.end();
+    }
 
     for (let k = 0; k < iters; k++) {
-      // Ap = A * p_cg
+      // Ap = A * p_cg; sigma = dot(p_cg, Ap); alpha = rho / sigma; x += alpha*p_cg; r -= alpha*Ap
       {
-        const pass = encoder.beginComputePass({ label: `cg:applyA:${k}` });
+        const pass = encoder.beginComputePass({ label: `cg:step:${k}` });
         this.mgKernels.apply_A.dispatch2D(
           pass,
           [this.levelUniforms[0].red, null, this.grid.cgP, null, this.grid.cgAp, lvl0.solid, lvl0.face],
           n,
           n,
         );
-        pass.end();
-      }
-
-      // sigma = dot(p_cg, Ap), alpha = rho / sigma
-      this.encodeDot(encoder, this.grid.cgP, this.grid.cgAp, 1);
-
-      // x += alpha * p_cg, r -= alpha * Ap
-      {
-        const pass = encoder.beginComputePass({ label: `cg:axpy:${k}` });
+        this.encodeDotIntoPass(pass, this.grid.cgP, this.grid.cgAp, 1);
         this.cgKernels.cg_axpy_x.dispatch1D(
           pass,
           [this.cgVecUniform, this.grid.cgP, this.cgScalars, this.grid.p],
@@ -389,11 +354,10 @@ export class MultigridSolver {
 
       if (k + 1 < iters) {
         // z = M^-1 r
-        this.encodeVCycle(encoder, this.grid.cgR, this.grid.cgZ, preSmooth, postSmooth, coarseIters);
-        // rhoNew = dot(r, z), beta = rhoNew / rho
-        this.encodeDot(encoder, this.grid.cgR, this.grid.cgZ, 2);
-        // p_cg = z + beta * p_cg
-        const pass = encoder.beginComputePass({ label: `cg:updateP:${k}` });
+        this.encodeVCycle(encoder, this.grid.cgR, this.grid.cgZ, preSmooth, postSmooth);
+        // rhoNew = dot(r, z), beta = rhoNew / rho, p_cg = z + beta * p_cg
+        const pass = encoder.beginComputePass({ label: `cg:update:${k}` });
+        this.encodeDotIntoPass(pass, this.grid.cgR, this.grid.cgZ, 2);
         this.cgKernels.cg_update_p.dispatch1D(
           pass,
           [this.cgVecUniform, this.grid.cgZ, this.cgScalars, this.grid.cgP],
@@ -410,6 +374,7 @@ export class MultigridSolver {
       pair.red.destroy();
       pair.black.destroy();
     }
+    this.coarseUniform.destroy();
     this.cgVecUniform.destroy();
     for (const u of this.cgFinalizeUniforms) {
       u.destroy();

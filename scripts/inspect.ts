@@ -2,16 +2,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  VALID_ADVECTION_MODES,
   VALID_BOUNDARY_MODES,
+  VALID_INK_RES,
   VALID_PRESETS,
   VALID_SIM_RES,
   VALID_VIEW_MODES,
   defaultMaxDivergenceLimit,
+  isValidAdvectionMode,
   isValidBoundaryMode,
+  isValidInkRes,
   isValidPreset,
   isValidSimRes,
   isValidViewMode,
+  type AdvectionMode,
   type BoundaryMode,
+  type InkRes,
   type PresetName,
   type RecipeOp,
   type SimRes,
@@ -22,6 +28,12 @@ import { launchHeadlessWebGpu } from './webgpuBrowser';
 interface CliArgs {
   preset: PresetName;
   simRes: SimRes;
+  inkRes?: InkRes;
+  advection?: AdvectionMode;
+  lfmWindow?: number;
+  reinitThreshold?: number;
+  localReinit?: boolean;
+  buoyancy?: number;
   bcX?: BoundaryMode;
   bcY?: BoundaryMode;
   steps: number;
@@ -70,6 +82,54 @@ export function parseCli(argv: string[]): CliArgs {
           throw new Error(`Invalid --simRes "${val}". Expected one of: ${VALID_SIM_RES.join(', ')}`);
         }
         args.simRes = val;
+        break;
+      }
+      case '--inkRes': {
+        const val = Number(requireValue(flag, ++i));
+        if (!isValidInkRes(val)) {
+          throw new Error(`Invalid --inkRes "${val}". Expected one of: ${VALID_INK_RES.join(', ')}`);
+        }
+        args.inkRes = val;
+        break;
+      }
+      case '--advection': {
+        const val = requireValue(flag, ++i);
+        if (!isValidAdvectionMode(val)) {
+          throw new Error(`Invalid --advection "${val}". Expected one of: ${VALID_ADVECTION_MODES.join(', ')}`);
+        }
+        args.advection = val;
+        break;
+      }
+      case '--lfmWindow': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isInteger(val) || val < 1 || val > 16) {
+          throw new Error(`Invalid --lfmWindow "${val}". Expected an integer in [1, 16].`);
+        }
+        args.lfmWindow = val;
+        break;
+      }
+      case '--reinitThreshold': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isFinite(val) || val <= 0) {
+          throw new Error(`Invalid --reinitThreshold "${val}". Expected a positive finite number.`);
+        }
+        args.reinitThreshold = val;
+        break;
+      }
+      case '--localReinit': {
+        const val = requireValue(flag, ++i);
+        if (val !== '0' && val !== '1' && val !== 'true' && val !== 'false') {
+          throw new Error(`Invalid --localReinit "${val}". Expected 0, 1, true, or false.`);
+        }
+        args.localReinit = val === '1' || val === 'true';
+        break;
+      }
+      case '--buoyancy': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isFinite(val)) {
+          throw new Error(`Invalid --buoyancy "${val}". Expected a finite number.`);
+        }
+        args.buoyancy = val;
         break;
       }
       case '--bcX': {
@@ -160,6 +220,12 @@ async function main(): Promise<void> {
       simRes: String(cli.simRes),
       seed: String(cli.seed),
       paused: '1',
+      ...(cli.inkRes ? { inkRes: String(cli.inkRes) } : {}),
+      ...(cli.advection ? { advection: cli.advection } : {}),
+      ...(cli.lfmWindow !== undefined ? { lfmWindow: String(cli.lfmWindow) } : {}),
+      ...(cli.reinitThreshold !== undefined ? { reinitThreshold: String(cli.reinitThreshold) } : {}),
+      ...(cli.localReinit !== undefined ? { localReinit: cli.localReinit ? '1' : '0' } : {}),
+      ...(cli.buoyancy !== undefined ? { buoyancy: String(cli.buoyancy) } : {}),
       ...(cli.bcX ? { bcX: cli.bcX } : {}),
       ...(cli.bcY ? { bcY: cli.bcY } : {}),
       ...(cli.tiled ? { tiled: '1' } : {}),

@@ -100,7 +100,8 @@ async function bootstrap(): Promise<void> {
     if (!hudStatus) return;
     const cfg = engine.getConfig();
     const adapterTag = gpu.adapterInfo.isFallbackAdapter ? 'SW' : 'GPU';
-    hudStatus.textContent = `${cfg.simRes}² · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
+    const advTag = cfg.advectionMode === 'lfm' ? 'LFM' : 'SL';
+    hudStatus.textContent = `${cfg.simRes}²/${cfg.inkRes}² · ${advTag} · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
   };
 
   engine.onConfigChange(() => {
@@ -169,11 +170,16 @@ async function bootstrap(): Promise<void> {
       }
     }
 
-    if (!engine.isBusy()) {
+    if (!engine.isBusy() && engine.needsRender()) {
       engine.render();
     }
 
-    if (!metricsPending && !engine.isBusy() && now - lastMetricsTime > 250) {
+    if (
+      !metricsPending &&
+      !engine.isBusy() &&
+      now - lastMetricsTime > 250 &&
+      (!engine.isPaused() || engine.needsDiagnostics())
+    ) {
       refreshDiagnostics();
     }
 

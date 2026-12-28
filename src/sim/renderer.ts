@@ -1,6 +1,7 @@
 import type { GpuContext } from '../gpu/context';
 import { UniformBuffer } from '../gpu/bufferPool';
 import type { MacGrid } from './grid';
+import type { FlowMapSystem } from './flowMap';
 import type { BoundaryMode, ViewMode } from './types';
 import { boundaryModeToInt, viewModeToInt } from './types';
 import renderWgsl from './shaders/render.wgsl?raw';
@@ -58,8 +59,8 @@ export class FluidRenderer {
     this.bindGroupCache.clear();
   }
 
-  private getBindGroup(grid: MacGrid, pipeline: GPURenderPipeline): GPUBindGroup {
-    const key = `${pipeline === this.canvasPipeline ? 'c' : 'o'}:${grid.dye.read.id}:${grid.u.read.id}:${grid.v.read.id}:${grid.p.id}:${grid.div.id}:${grid.vort.id}:${grid.solid.id}`;
+  private getBindGroup(grid: MacGrid, flowMap: FlowMapSystem, pipeline: GPURenderPipeline): GPUBindGroup {
+    const key = `${pipeline === this.canvasPipeline ? 'c' : 'o'}:${flowMap.dye.read.id}:${grid.u.read.id}:${grid.v.read.id}:${grid.p.id}:${grid.div.id}:${grid.vort.id}:${grid.solid.id}:${flowMap.psi.read.id}`;
     const cached = this.bindGroupCache.get(key);
     if (cached) return cached;
 
@@ -68,13 +69,14 @@ export class FluidRenderer {
       layout: pipeline === this.canvasPipeline ? this.bindGroupLayout : pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.paramsBuf.buffer } },
-        { binding: 1, resource: { buffer: grid.dye.read.buffer } },
+        { binding: 1, resource: { buffer: flowMap.dye.read.buffer } },
         { binding: 2, resource: { buffer: grid.u.read.buffer } },
         { binding: 3, resource: { buffer: grid.v.read.buffer } },
         { binding: 4, resource: { buffer: grid.p.buffer } },
         { binding: 5, resource: { buffer: grid.div.buffer } },
         { binding: 6, resource: { buffer: grid.vort.buffer } },
         { binding: 7, resource: { buffer: grid.solid.buffer } },
+        { binding: 8, resource: { buffer: flowMap.psi.read.buffer } },
       ],
     });
     this.bindGroupCache.set(key, bg);
@@ -83,6 +85,7 @@ export class FluidRenderer {
 
   private writeParams(
     grid: MacGrid,
+    flowMap: FlowMapSystem,
     viewMode: ViewMode,
     tiled: boolean,
     bcX: BoundaryMode,
@@ -95,8 +98,8 @@ export class FluidRenderer {
     this.paramsU32[3] = boundaryModeToInt(bcX);
     this.paramsU32[4] = boundaryModeToInt(bcY);
     this.paramsF32[5] = gain;
-    this.paramsF32[6] = 0;
-    this.paramsF32[7] = 0;
+    this.paramsU32[6] = flowMap.inkRes;
+    this.paramsU32[7] = 0;
     this.paramsBuf.write(new Uint8Array(this.paramsData));
   }
 
@@ -104,20 +107,21 @@ export class FluidRenderer {
 
   renderToCanvas(
     grid: MacGrid,
+    flowMap: FlowMapSystem,
     viewMode: ViewMode,
     tiled: boolean,
     bcX: BoundaryMode,
     bcY: BoundaryMode,
     gain: number,
-  ): void {
+  ): boolean {
     if (this.gpu.presentMode === 'offscreen' || !this.gpu.context) {
       // On software fallback adapters (e.g., headless SwiftShader), render via offscreen RGBA8 texture
       // and blit to the 2D canvas context without stalling or stacking concurrent readbacks.
-      if (this.offscreenBlitInFlight || !this.gpu.context2d) return;
+      if (this.offscreenBlitInFlight || !this.gpu.context2d) return false;
       const w = Math.max(64, Math.min(this.gpu.canvas.width || 512, 1024));
       const h = Math.max(64, Math.min(this.gpu.canvas.height || 512, 1024));
       this.offscreenBlitInFlight = true;
-      void this.renderOffscreenPixels(grid, viewMode, tiled, bcX, bcY, gain, w, h)
+      void this.renderOffscreenPixels(grid, flowMap, viewMode, tiled, bcX, bcY, gain, w, h)
         .then((rgba) => {
           const ctx2d = this.gpu.context2d;
           if (!ctx2d) return;
@@ -131,10 +135,10 @@ export class FluidRenderer {
         .finally(() => {
           this.offscreenBlitInFlight = false;
         });
-      return;
+      return true;
     }
 
-    this.writeParams(grid, viewMode, tiled, bcX, bcY, gain);
+    this.writeParams(grid, flowMap, viewMode, tiled, bcX, bcY, gain);
     const textureView = this.gpu.context.getCurrentTexture().createView();
     const encoder = this.gpu.device.createCommandEncoder({ label: 'render:canvas' });
     const pass = encoder.beginRenderPass({
@@ -148,14 +152,16 @@ export class FluidRenderer {
       ],
     });
     pass.setPipeline(this.canvasPipeline);
-    pass.setBindGroup(0, this.getBindGroup(grid, this.canvasPipeline));
+    pass.setBindGroup(0, this.getBindGroup(grid, flowMap, this.canvasPipeline));
     pass.draw(3);
     pass.end();
     this.gpu.device.queue.submit([encoder.finish()]);
+    return true;
   }
 
   private async renderOffscreenPixels(
     grid: MacGrid,
+    flowMap: FlowMapSystem,
     viewMode: ViewMode,
     tiled: boolean,
     bcX: BoundaryMode,
@@ -164,7 +170,7 @@ export class FluidRenderer {
     width: number,
     height: number,
   ): Promise<Uint8ClampedArray<ArrayBuffer>> {
-    this.writeParams(grid, viewMode, tiled, bcX, bcY, gain);
+    this.writeParams(grid, flowMap, viewMode, tiled, bcX, bcY, gain);
 
     const tex = this.gpu.device.createTexture({
       label: 'offscreen:rgba8',
@@ -192,7 +198,7 @@ export class FluidRenderer {
       ],
     });
     pass.setPipeline(this.capturePipeline);
-    pass.setBindGroup(0, this.getBindGroup(grid, this.capturePipeline));
+    pass.setBindGroup(0, this.getBindGroup(grid, flowMap, this.capturePipeline));
     pass.draw(3);
     pass.end();
 
@@ -222,6 +228,7 @@ export class FluidRenderer {
    */
   async capturePNG(
     grid: MacGrid,
+    flowMap: FlowMapSystem,
     viewMode: ViewMode,
     tiled: boolean,
     bcX: BoundaryMode,
@@ -233,6 +240,7 @@ export class FluidRenderer {
     const height = width;
     const rgba = await this.renderOffscreenPixels(
       grid,
+      flowMap,
       viewMode,
       tiled,
       bcX,

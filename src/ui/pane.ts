@@ -25,6 +25,8 @@ export function createControlPane(
     stepMs: 0,
     maxDiv: '0.00e+0',
     ke: '0.0000',
+    mapErr: '0.000',
+    reinits: 0,
     nans: 0,
   };
 
@@ -47,6 +49,7 @@ export function createControlPane(
         'Vortex Pair': 'vortex-pair',
         'Shear Jet': 'shear-jet',
         'Channel Obstacle': 'channel-obstacle',
+        'Rayleigh-Taylor': 'rayleigh-taylor',
       },
     })
     .on('change', (ev) => {
@@ -69,6 +72,20 @@ export function createControlPane(
       },
     })
     .on('change', (ev) => applyPatch({ simRes: ev.value }));
+
+  domainFolder
+    .addBinding(state, 'inkRes', {
+      label: 'Ink Res',
+      options: {
+        '64×64': 64,
+        '128×128': 128,
+        '256×256': 256,
+        '512×512': 512,
+        '1024×1024': 1024,
+        '2048×2048': 2048,
+      },
+    })
+    .on('change', (ev) => applyPatch({ inkRes: ev.value }));
 
   domainFolder
     .addBinding(state, 'bcX', {
@@ -95,8 +112,34 @@ export function createControlPane(
     .addBinding(state, 'inflowSpeed', { label: 'Inflow U', min: 0, max: 2.0, step: 0.05 })
     .on('change', (ev) => applyPatch({ inflowSpeed: ev.value }));
 
-  // --- Fluid Physics ---
+  // --- Fluid Physics & Flow Maps ---
   const physFolder = pane.addFolder({ title: 'Fluid Solver', expanded: true });
+  physFolder
+    .addBinding(state, 'advectionMode', {
+      label: 'Advection',
+      options: {
+        'Covector LFM': 'lfm',
+        'Semi-Lagrangian': 'semi-lagrangian',
+      },
+    })
+    .on('change', (ev) => applyPatch({ advectionMode: ev.value }));
+
+  physFolder
+    .addBinding(state, 'lfmWindow', { label: 'LFM Window', min: 1, max: 16, step: 1 })
+    .on('change', (ev) => applyPatch({ lfmWindow: ev.value }));
+
+  physFolder
+    .addBinding(state, 'reinitThreshold', { label: 'Reinit Err', min: 0.1, max: 2.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ reinitThreshold: ev.value }));
+
+  physFolder
+    .addBinding(state, 'localReinit', { label: 'Local Reinit' })
+    .on('change', (ev) => applyPatch({ localReinit: ev.value }));
+
+  physFolder
+    .addBinding(state, 'buoyancy', { label: 'Buoyancy', min: 0, max: 5.0, step: 0.1 })
+    .on('change', (ev) => applyPatch({ buoyancy: ev.value }));
+
   physFolder
     .addBinding(state, 'dt', { label: 'dt', min: 0.002, max: 0.033, step: 0.001 })
     .on('change', (ev) => applyPatch({ dt: ev.value }));
@@ -138,6 +181,7 @@ export function createControlPane(
       label: 'View',
       options: {
         Dye: 'dye',
+        'Show Disp': 'displacement',
         Velocity: 'velocity',
         Vorticity: 'vorticity',
         Pressure: 'pressure',
@@ -155,7 +199,7 @@ export function createControlPane(
     .on('change', (ev) => applyPatch({ tiledPreview: ev.value }));
 
   viewFolder.addButton({ title: 'Save PNG' }).on('click', () => {
-    void engine.capturePNG({ size: Math.max(1024, engine.getConfig().simRes) }).then((url) => {
+    void engine.capturePNG({ size: Math.max(1024, engine.getConfig().inkRes) }).then((url) => {
       const a = document.createElement('a');
       a.href = url;
       a.download = `marbling-${engine.getConfig().preset}-${Date.now()}.png`;
@@ -170,6 +214,8 @@ export function createControlPane(
   diagFolder.addBinding(diag, 'stepMs', { label: 'Step ms', readonly: true, format: (v) => v.toFixed(2) });
   diagFolder.addBinding(diag, 'maxDiv', { label: 'Max |∇·u|', readonly: true });
   diagFolder.addBinding(diag, 'ke', { label: 'Kinetic E', readonly: true });
+  diagFolder.addBinding(diag, 'mapErr', { label: 'Map Err', readonly: true });
+  diagFolder.addBinding(diag, 'reinits', { label: 'Reinits', readonly: true, format: (v) => v.toFixed(0) });
   diagFolder.addBinding(diag, 'nans', { label: 'NaN/Inf', readonly: true, format: (v) => v.toFixed(0) });
 
   const syncFromEngine = () => {
@@ -185,6 +231,8 @@ export function createControlPane(
     diag.stepMs = m.lastStepMs;
     diag.maxDiv = m.maxDivergence.toExponential(2);
     diag.ke = m.kineticEnergy.toFixed(4);
+    diag.mapErr = m.maxMapDistortion.toFixed(3);
+    diag.reinits = m.inkReinitCount;
     diag.nans = m.nanCount;
     syncing = true;
     diagFolder.refresh();
