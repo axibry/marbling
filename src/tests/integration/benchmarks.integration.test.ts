@@ -532,12 +532,12 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
       await sharedPage.waitForTimeout(40);
       const stepStart = await sharedPage.evaluate(async () => (await window.__marbling!.getMetrics()).step);
 
-      for (let k = 1; k <= 24; k++) {
-        const angle = (k / 24) * Math.PI * 2;
+      for (let k = 1; k <= 40; k++) {
+        const angle = (k / 40) * Math.PI * 2;
         const u = 0.5 + 0.22 * Math.cos(angle);
         const v = 0.5 + 0.22 * Math.sin(angle);
         await sharedPage.mouse.move(...pt(u, v));
-        await sharedPage.waitForTimeout(30);
+        await sharedPage.waitForTimeout(40);
       }
 
       const during = await sharedPage.evaluate(async () => {
