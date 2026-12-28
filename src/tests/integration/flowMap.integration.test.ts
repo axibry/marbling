@@ -240,8 +240,18 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
           { type: 'step', count: 1 }, // quiesce velocity
           { type: 'config', patch: { damping: 0.02 } },
           // Crisp stripe across the calm top-right quadrant + localized eddy in bottom-left quadrant
-          { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, color: [0.1, 0.2, 0.3] },
-          { type: 'splat-dye', x: 0.78, y: 0.78, radius: 0.08, color: [0.95, 0.2, 0.2] },
+          {
+            type: 'set-palette',
+            pigments: Array.from({ length: 8 }, (_, i) => ({
+              color: i === 7 ? '#f23333' : '#1a334d',
+              opacity: 1.0,
+              density: 0,
+              viscosity: 1,
+              surfactant: 1,
+            })),
+          },
+          { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, pigment: 6 },
+          { type: 'splat-dye', x: 0.78, y: 0.78, radius: 0.08, pigment: 7 },
           // Two opposite stirs in bottom-left quadrant create a tight high-shear eddy there while top-right stays calm
           { type: 'stir', x0: 0.14, y0: 0.18, x1: 0.34, y1: 0.24, radius: 0.055, strength: 3.5 },
           { type: 'stir', x0: 0.34, y0: 0.30, x1: 0.14, y1: 0.24, radius: 0.055, strength: 3.5 },
@@ -489,8 +499,21 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
               damping: 0,
             },
           },
-          // Uniform dark dye so injected amber/blue inflow bands are unmistakable
-          { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, color: [0.05, 0.05, 0.05] },
+          // Uniform dark dye in spare slot 7 so injected blue/amber inflow bands (slots 0 & 1) are unmistakable
+          {
+            type: 'set-palette',
+            pigments: [
+              { color: '#174b78', opacity: 0.78, density: 0, viscosity: 1, surfactant: 1 },
+              { color: '#eb9c3d', opacity: 0.78, density: 0, viscosity: 1, surfactant: 1 },
+              { color: '#2e9e99', opacity: 0.65, density: 0, viscosity: 1, surfactant: 1 },
+              { color: '#e05b52', opacity: 0.68, density: 0, viscosity: 1, surfactant: 1 },
+              { color: '#75479e', opacity: 0.68, density: 0, viscosity: 1, surfactant: 1 },
+              { color: '#f0d99e', opacity: 0.65, density: 0, viscosity: 1, surfactant: 1 },
+              { color: '#3b7a57', opacity: 0.65, density: 0, viscosity: 1, surfactant: 1 },
+              { color: '#0d0d0d', opacity: 1.0, density: 0, viscosity: 1, surfactant: 1 },
+            ],
+          },
+          { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, pigment: 7 },
         ]);
         const m = await window.__marbling!.step(40);
         const dye = await window.__marbling!.readField('dye');
@@ -663,7 +686,7 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
         x: 0.3,
         y: 0.3,
         radius: 0.08,
-        color: [0.9, 0.2, 0.1],
+        pigment: 3,
       });
       const mAfterSplat = await window.__marbling!.getMetrics();
 
@@ -1176,7 +1199,20 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
         { type: 'preset', name: 'swirl', keepBoundaries: true },
         { type: 'step', count: 1 },
         { type: 'config', patch: { bcX: 'inflow', bcY: 'periodic', inflowSpeed: 0.45, damping: 0 } },
-        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, color: [0.05, 0.05, 0.05] },
+        {
+          type: 'set-palette',
+          pigments: [
+            { color: '#174b78', opacity: 0.78, density: 0, viscosity: 1, surfactant: 1 },
+            { color: '#eb9c3d', opacity: 0.78, density: 0, viscosity: 1, surfactant: 1 },
+            { color: '#2e9e99', opacity: 0.65, density: 0, viscosity: 1, surfactant: 1 },
+            { color: '#e05b52', opacity: 0.68, density: 0, viscosity: 1, surfactant: 1 },
+            { color: '#75479e', opacity: 0.68, density: 0, viscosity: 1, surfactant: 1 },
+            { color: '#f0d99e', opacity: 0.65, density: 0, viscosity: 1, surfactant: 1 },
+            { color: '#3b7a57', opacity: 0.65, density: 0, viscosity: 1, surfactant: 1 },
+            { color: '#0d0d0d', opacity: 1.0, density: 0, viscosity: 1, surfactant: 1 },
+          ],
+        },
+        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, pigment: 7 },
         { type: 'stir', x0: 0.08, y0: 0.35, x1: 0.22, y1: 0.45, radius: 0.06, strength: 2.5 },
         { type: 'stir', x0: 0.22, y0: 0.50, x1: 0.08, y1: 0.40, radius: 0.06, strength: 2.5 },
       ]);

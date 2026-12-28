@@ -1,6 +1,6 @@
 import type { SimulationEngine } from '../sim/engine';
 import { computeEffectiveDropParams } from '../sim/dropMath';
-import { hexToRgbNormalized, type BoundaryMode, type RecipeOp, type ToolMode } from '../sim/types';
+import { type BoundaryMode, type RecipeOp, type ToolMode } from '../sim/types';
 
 export interface TraySegment {
   x0: number;
@@ -134,6 +134,7 @@ export class CanvasViewport {
 
   private tool: ToolMode = 'stir';
   private strokeTool: ToolMode = 'stir';
+  private strokePigment = 0;
   private zoom = 1.0;
   private panX = 0;
   private panY = 0;
@@ -262,19 +263,20 @@ export class CanvasViewport {
       trayRadius = this.tool === 'suminagashi' ? eff.radius * 1.45 : eff.radius;
       this.cursorRing.style.borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.85)';
       this.cursorRing.style.borderStyle = this.tool === 'suminagashi' ? 'dashed' : 'solid';
-      delete this.cursorRing.dataset.snapped;
     } else if (this.tool === 'dye') {
-      const preview = this.engine.previewDyeColor(cfg.dyeColor);
+      const slot =
+        this.isDrawing && this.strokeTool === 'dye'
+          ? this.strokePigment
+          : this.engine.peekNextDropPigment();
+      const pig = cfg.pigments[slot];
       trayRadius = cfg.brushRadius;
-      this.cursorRing.style.borderColor = preview.color;
-      this.cursorRing.style.borderStyle = preview.snapped ? 'dashed' : 'solid';
-      this.cursorRing.dataset.snapped = preview.snapped ? 'true' : 'false';
+      this.cursorRing.style.borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.72)';
+      this.cursorRing.style.borderStyle = 'solid';
     } else {
       const radiusScale = this.tool === 'obstacle' ? 0.75 : 1.0;
       trayRadius = cfg.brushRadius * radiusScale;
       this.cursorRing.style.borderColor = 'rgba(255, 255, 255, 0.72)';
       this.cursorRing.style.borderStyle = 'solid';
-      delete this.cursorRing.dataset.snapped;
     }
 
     const radiusPx = (trayRadius / tileScale) * rect.width;
@@ -357,6 +359,9 @@ export class CanvasViewport {
       this.isDrawing = true;
       this.strokeTool = this.tool;
       this.eraseMode = e.button === 2 || e.altKey;
+      if (this.strokeTool === 'dye') {
+        this.strokePigment = this.engine.consumeNextDropPigment();
+      }
       const [u, v] = this.clientToCanvasUV(e.clientX, e.clientY);
       this.lastCanvasU = u;
       this.lastCanvasV = v;
@@ -420,6 +425,7 @@ export class CanvasViewport {
       if (!this.spaceHeld) {
         this.viewportEl.classList.remove('panning');
       }
+      this.syncCursorRing();
     };
 
     this.canvas.addEventListener('pointerup', endPointer);
@@ -445,7 +451,7 @@ export class CanvasViewport {
           x,
           y,
           radius: cfg.brushRadius,
-          color: hexToRgbNormalized(cfg.dyeColor),
+          pigment: this.strokePigment,
         },
       ];
     }
@@ -519,7 +525,7 @@ export class CanvasViewport {
           x1: seg.x1,
           y1: seg.y1,
           radius: cfg.brushRadius,
-          color: hexToRgbNormalized(cfg.dyeColor),
+          pigment: this.strokePigment,
         });
       } else if (tool === 'obstacle') {
         ops.push({

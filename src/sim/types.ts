@@ -47,8 +47,6 @@ export const MAX_PIGMENTS = 8;
 export interface PigmentSpec {
   /** Hex RGB masstone color, e.g. '#174061'. */
   color: string;
-  /** Optional exact float sRGB [0..1]^3 override (avoids 8-bit hex quantization for API splats). */
-  rgb?: [number, number, number];
   /** Scattering / hiding power in [0, 1] (0 = transparent Beer-Lambert suminagashi, 1 = opaque paint). */
   opacity: number;
   /** Buoyancy density anomaly in [-1, 1] (0 = neutral, +1 = heavy sinking, -1 = light rising). */
@@ -155,9 +153,7 @@ export const DEFAULT_PIGMENTS: readonly PigmentSpec[] = [
 ];
 
 export function clonePigments(pigments: readonly PigmentSpec[]): PigmentSpec[] {
-  return pigments.map((p) =>
-    p.rgb ? { ...p, rgb: [p.rgb[0], p.rgb[1], p.rgb[2]] as [number, number, number] } : { ...p },
-  );
+  return pigments.map((p) => ({ ...p }));
 }
 
 export interface SimConfig {
@@ -185,7 +181,6 @@ export interface SimConfig {
   tiledPreview: boolean;
   brushRadius: number;
   stirStrength: number;
-  dyeColor: string;
   paperColor: string;
   numColors: number;
   activePigment: number;
@@ -226,7 +221,6 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   tiledPreview: false,
   brushRadius: 0.06,
   stirStrength: 1.6,
-  dyeColor: '#e85d75',
   paperColor: '#f4efe6',
   numColors: 5,
   activePigment: -1,
@@ -261,7 +255,10 @@ export type RecipeOp =
       x1?: number;
       y1?: number;
       radius: number;
-      color: [number, number, number];
+      /** Pigment channel in [0..7] to paint (uses activePigment / auto-cycle when omitted). */
+      pigment?: number;
+      /** Optional ink thickness to paint (defaults to 1.0). */
+      thickness?: number;
     }
   | {
       type: 'drop';

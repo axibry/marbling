@@ -135,7 +135,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
           { type: 'preset', name: 'swirl' },
           { type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.1, solid: true },
           { type: 'stir', x0: 0.2, y0: 0.3, x1: 0.35, y1: 0.7, radius: 0.08, strength: 2.0 },
-          { type: 'splat-dye', x: 0.75, y: 0.5, radius: 0.08, color: [1, 0, 0] },
+          { type: 'splat-dye', x: 0.75, y: 0.5, radius: 0.08, pigment: 3 },
           { type: 'step', count: 10 },
         ]);
         const centerSolid = await window.__marbling!.readField('solid', {
@@ -288,7 +288,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
               x: 0.45,
               y: 0.5,
               radius: 0.07,
-              color: [1, 0, 1],
+              pigment: 4,
             });
           }
           await window.__marbling!.applyOp({
@@ -808,6 +808,9 @@ describe('WebGPU Digital Marbling integration suite', () => {
       // Continuous segment splat-dye paints midpoint along a long stroke
       await page.evaluate(async () => {
         await window.__marbling!.loadPreset('swirl');
+        const pigments = window.__marbling!.getConfig().pigments;
+        pigments[7] = { color: '#00ff00', opacity: 1.0, density: 0, viscosity: 1, surfactant: 1 };
+        await window.__marbling!.applyOp({ type: 'set-palette', pigments });
         await window.__marbling!.applyOp({
           type: 'splat-dye',
           x: 0.2,
@@ -815,7 +818,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
           x1: 0.8,
           y1: 0.5,
           radius: 0.05,
-          color: [0, 1, 0],
+          pigment: 7,
         });
       });
       const dyeMid = await page.evaluate(() =>

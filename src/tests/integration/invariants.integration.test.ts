@@ -206,7 +206,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
           x: tc.bcX === 'periodic' ? 0.1 + rand() * 0.8 : 0.25 + rand() * 0.5,
           y: tc.bcY === 'periodic' ? 0.1 + rand() * 0.8 : 0.25 + rand() * 0.5,
           radius: 0.08,
-          color: [0.85, 0.25, 0.45],
+          pigment: 3,
         },
       ];
       const sOp = baseOps[1] as Extract<RecipeOp, { type: 'stir' }>;
@@ -269,7 +269,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
                 x: 0.5,
                 y: 0.5,
                 radius: 2.0,
-                color: [0.15, 0.25, 0.35],
+                pigment: 0,
               },
               {
                 type: 'config',
@@ -359,7 +359,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
             x: 0.5,
             y: 0.5,
             radius: 2.0,
-            color: [0.2, 0.25, 0.3],
+            pigment: 0,
           },
           {
             type: 'config',
@@ -397,12 +397,12 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
     const baseOps: RecipeOp[] = [
       { type: 'set-obstacle', x: 0.34, y: 0.42, radius: 0.075, solid: true },
       { type: 'stir', x0: 0.22, y0: 0.68, x1: 0.44, y1: 0.58, radius: 0.08, strength: 1.6 },
-      { type: 'splat-dye', x: 0.62, y: 0.31, x1: 0.74, y1: 0.48, radius: 0.06, color: [0.9, 0.4, 0.2] },
+      { type: 'splat-dye', x: 0.62, y: 0.31, x1: 0.74, y1: 0.48, radius: 0.06, pigment: 3 },
     ];
     const transposedOps: RecipeOp[] = [
       { type: 'set-obstacle', x: 0.42, y: 0.34, radius: 0.075, solid: true },
       { type: 'stir', x0: 0.68, y0: 0.22, x1: 0.58, y1: 0.44, radius: 0.08, strength: 1.6 },
-      { type: 'splat-dye', x: 0.31, y: 0.62, x1: 0.48, y1: 0.74, radius: 0.06, color: [0.9, 0.4, 0.2] },
+      { type: 'splat-dye', x: 0.31, y: 0.62, x1: 0.48, y1: 0.74, radius: 0.06, pigment: 3 },
     ];
 
     for (const tc of transposeCases) {
@@ -640,15 +640,19 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
 
     // 4. Discrete maximum principle for dye advection (no overshoots/undershoots outside initial color range)
     const dyeBounds = await page.evaluate(async () => {
+      const pigments = window.__marbling!.getConfig().pigments.map((p) => ({ ...p }));
+      pigments[6] = { ...pigments[6], color: '#334d66', opacity: 1.0, density: 0, surfactant: 1 };
+      pigments[7] = { ...pigments[7], color: '#ccb399', opacity: 1.0, density: 0, surfactant: 1 };
       await window.__marbling!.runRecipe([
         {
           type: 'config',
           patch: { simRes: 64, dt: 1 / 60, bcX: 'walled', bcY: 'walled', viscosity: 0.0005, damping: 0.02 },
         },
         { type: 'preset', name: 'swirl', keepBoundaries: true },
-        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, color: [0.2, 0.3, 0.4] },
+        { type: 'set-palette', pigments },
+        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, pigment: 6, thickness: 4.0 },
         { type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.1, solid: true },
-        { type: 'splat-dye', x: 0.25, y: 0.5, radius: 0.12, color: [0.8, 0.7, 0.6] },
+        { type: 'splat-dye', x: 0.25, y: 0.5, radius: 0.12, pigment: 7, thickness: 4.0 },
         { type: 'stir', x0: 0.15, y0: 0.4, x1: 0.85, y1: 0.6, radius: 0.1, strength: 2.2 },
         { type: 'step', count: 12 },
       ]);
@@ -671,12 +675,12 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
       }
       return { minR, maxR, minG, maxG, minB, maxB };
     });
-    expect(dyeBounds.minR).toBeGreaterThanOrEqual(0.2 - 1e-4);
-    expect(dyeBounds.maxR).toBeLessThanOrEqual(0.8 + 1e-4);
-    expect(dyeBounds.minG).toBeGreaterThanOrEqual(0.3 - 1e-4);
-    expect(dyeBounds.maxG).toBeLessThanOrEqual(0.7 + 1e-4);
-    expect(dyeBounds.minB).toBeGreaterThanOrEqual(0.4 - 1e-4);
-    expect(dyeBounds.maxB).toBeLessThanOrEqual(0.6 + 1e-4);
+    expect(dyeBounds.minR).toBeGreaterThanOrEqual(51 / 255 - 1e-4);
+    expect(dyeBounds.maxR).toBeLessThanOrEqual(204 / 255 + 1e-4);
+    expect(dyeBounds.minG).toBeGreaterThanOrEqual(77 / 255 - 1e-4);
+    expect(dyeBounds.maxG).toBeLessThanOrEqual(179 / 255 + 1e-4);
+    expect(dyeBounds.minB).toBeGreaterThanOrEqual(102 / 255 - 1e-4);
+    expect(dyeBounds.maxB).toBeLessThanOrEqual(153 / 255 + 1e-4);
 
     expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
     expect(consoleErrors).toEqual([]);
@@ -741,7 +745,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
         x: rand(),
         y: rand(),
         radius: 0.04 + rand() * 0.08,
-        color: [rand(), rand(), rand()],
+        pigment: Math.floor(rand() * 8),
       });
 
       const res = await page.evaluate(

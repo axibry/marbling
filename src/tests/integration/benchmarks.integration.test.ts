@@ -276,6 +276,14 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
         return sumW > 0 ? sumX / sumW : -1;
       };
 
+      const makeSolidPalette = (colors: string[]) =>
+        Array.from({ length: 8 }, (_, i) => ({
+          color: colors[i] ?? '#000000',
+          opacity: 1.0,
+          density: 0,
+          viscosity: 1,
+          surfactant: 1,
+        }));
       const uniformM = await window.__marbling!.runRecipe([
         {
           type: 'config',
@@ -290,10 +298,14 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
           },
         },
         { type: 'preset', name: 'swirl', keepBoundaries: true },
+        {
+          type: 'set-palette',
+          pigments: makeSolidPalette(['#174b78', '#eb9c3d', '#000000', '#00ff00', '#000000', '#000000', '#000000', '#00ff00']),
+        },
         { type: 'step', count: 2 },
         { type: 'config', patch: { damping: 0 } },
-        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 1.5, color: [0, 0, 0] },
-        { type: 'splat-dye', x: 0.25, y: 0.5, radius: 0.05, color: [0, 1, 0] },
+        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 1.5, pigment: 6 },
+        { type: 'splat-dye', x: 0.25, y: 0.5, radius: 0.05, pigment: 7 },
       ]);
       const x0 = await computeGreenCentroidX();
       await window.__marbling!.step(20); // t = 1/3 s => exact dx = 0.6 * (1/3) = 0.20
@@ -344,13 +356,22 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
 
   it('decodes capturePNG pixels matching exact dye colors and tray orientation', async () => {
     const pixels = await sharedPage.evaluate(async () => {
+      const palColors = ['#000000', '#ff0000', '#00ff00', '#0000ff', '#000000', '#000000', '#000000', '#000000'];
+      const pigments = palColors.map((color) => ({
+        color,
+        opacity: 1.0,
+        density: 0,
+        viscosity: 1,
+        surfactant: 1,
+      }));
       await window.__marbling!.runRecipe([
         { type: 'config', patch: { simRes: 64, bcX: 'walled', bcY: 'walled', tiledPreview: false } },
         { type: 'preset', name: 'swirl', keepBoundaries: true },
-        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 1.5, color: [0, 0, 0] },
-        { type: 'splat-dye', x: 0.25, y: 0.75, radius: 0.1, color: [1, 0, 0] }, // top-left -> PNG (32, 32)
-        { type: 'splat-dye', x: 0.75, y: 0.25, radius: 0.1, color: [0, 1, 0] }, // bottom-right -> PNG (96, 96)
-        { type: 'splat-dye', x: 0.25, y: 0.25, radius: 0.1, color: [0, 0, 1] }, // bottom-left -> PNG (32, 96)
+        { type: 'set-palette', pigments },
+        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 1.5, pigment: 0 },
+        { type: 'splat-dye', x: 0.25, y: 0.75, radius: 0.1, pigment: 1 }, // top-left -> PNG (32, 32)
+        { type: 'splat-dye', x: 0.75, y: 0.25, radius: 0.1, pigment: 2 }, // bottom-right -> PNG (96, 96)
+        { type: 'splat-dye', x: 0.25, y: 0.25, radius: 0.1, pigment: 3 }, // bottom-left -> PNG (32, 96)
       ]);
 
       const pngUrl = await window.__marbling!.capturePNG({ viewMode: 'dye', tiled: false, size: 128 });
@@ -411,7 +432,7 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
         seed: 123,
         brushRadius: 0.06,
         stirStrength: 2.0,
-        dyeColor: '#e84a5f',
+        activePigment: 3,
       });
       await window.__marbling!.loadPreset('swirl');
     });

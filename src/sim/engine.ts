@@ -13,7 +13,6 @@ import {
   generateMarblingPalette,
   hexToLinearRgb,
   pigmentToKubelkaMunk,
-  rgbToHex,
 } from './kubelkaMunk';
 import {
   computeEffectiveDropParams,
@@ -47,7 +46,6 @@ import {
   computeViscositySorParams,
   getDefaultBoundaryModes,
   getDefaultPresetBuoyancy,
-  hexToRgbNormalized,
   isValidAdvectionMode,
   isValidBoundaryMode,
   isValidDropMode,
@@ -147,15 +145,6 @@ function validatePigmentsArray(pigments: unknown, label = 'pigments'): void {
     }
     if (!isValidHexColor(p.color)) {
       throw new Error(`Invalid ${label}[${i}].color "${String(p.color)}". Expected a 3- or 6-digit hex color string.`);
-    }
-    if (p.rgb !== undefined) {
-      if (
-        !Array.isArray(p.rgb) ||
-        p.rgb.length !== 3 ||
-        !p.rgb.every((c) => typeof c === 'number' && Number.isFinite(c))
-      ) {
-        throw new Error(`Invalid ${label}[${i}].rgb. Expected [r, g, b] finite numbers.`);
-      }
     }
     const op = assertFiniteNumber(p.opacity, `${label}[${i}].opacity`);
     if (op < 0 || op > 1) {
@@ -313,9 +302,6 @@ function validateConfigPatch(patch: Partial<SimConfig>): void {
   if ('tiledPreview' in raw && typeof patch.tiledPreview !== 'boolean') {
     throw new Error(`Invalid tiledPreview "${String(patch.tiledPreview)}". Expected a boolean.`);
   }
-  if ('dyeColor' in raw && !isValidHexColor(patch.dyeColor)) {
-    throw new Error(`Invalid dyeColor "${String(patch.dyeColor)}". Expected a 3- or 6-digit hex color string.`);
-  }
   if ('paperColor' in raw && !isValidHexColor(patch.paperColor)) {
     throw new Error(`Invalid paperColor "${String(patch.paperColor)}". Expected a 3- or 6-digit hex color string.`);
   }
@@ -404,12 +390,19 @@ function validateRecipeOp(op: RecipeOp): void {
       if (op.y1 !== undefined) assertFiniteNumber(op.y1, 'splat-dye.y1');
       const r = assertFiniteNumber(op.radius, 'splat-dye.radius');
       if (r <= 0) throw new Error(`Invalid splat-dye.radius "${r}". Expected a positive number.`);
-      if (
-        !Array.isArray(op.color) ||
-        op.color.length !== 3 ||
-        !op.color.every((c) => typeof c === 'number' && Number.isFinite(c))
-      ) {
-        throw new Error(`Invalid splat-dye.color "${String(op.color)}". Expected [r, g, b] finite numbers.`);
+      if ('color' in op && (op as Record<string, unknown>).color !== undefined) {
+        throw new Error('Invalid splat-dye.color: splat-dye uses 8-pigment slot indices (pigment: 0..7), not raw RGB arrays.');
+      }
+      if (op.pigment !== undefined) {
+        if (!Number.isInteger(op.pigment) || op.pigment < 0 || op.pigment >= MAX_PIGMENTS) {
+          throw new Error(
+            `Invalid splat-dye.pigment "${String(op.pigment)}". Expected an integer in [0, ${MAX_PIGMENTS - 1}].`,
+          );
+        }
+      }
+      if (op.thickness !== undefined) {
+        const th = assertFiniteNumber(op.thickness, 'splat-dye.thickness');
+        if (th <= 0) throw new Error(`Invalid splat-dye.thickness "${th}". Expected a positive number.`);
       }
       return;
     }
@@ -595,7 +588,6 @@ export class SimulationEngine {
   private paused = false;
   private recipeLog: RecipeOp[] = [];
   private configListeners = new Set<(cfg: SimConfig) => void>();
-  private noticeListeners = new Set<(message: string) => void>();
 
   private exclusiveChain: Promise<void> = Promise.resolve();
   private busyCount = 0;
@@ -615,14 +607,11 @@ export class SimulationEngine {
   private fluidRegionsDirty = false;
   private cellRegionDirty = false;
 
-  // Milestone 3 pigment/drop cursors, splat slot tracking, and UI-only previews
-  private occupiedInkSlots = new Uint8Array(MAX_PIGMENTS);
-  private splatPaletteBackup = new Map<number, PigmentSpec>();
+  // Milestone 3 pigment/drop cursors and UI-only ink volume preview
   private autoPigmentCursor = 0;
   private paletteSeedCounter = 1;
   private stoneSeedCounter = 1;
   private uiPreviewInkVolume = 0;
-  private uiPreviewOccupiedMask: number | null = null;
 
   private constructor(
     gpu: GpuContext,
@@ -833,76 +822,8 @@ export class SimulationEngine {
     return () => this.configListeners.delete(listener);
   }
 
-  onNotice(listener: (message: string) => void): () => void {
-    this.noticeListeners.add(listener);
-    return () => this.noticeListeners.delete(listener);
-  }
-
-  private emitNotice(message: string): void {
-    for (const listener of this.noticeListeners) {
-      listener(message);
-    }
-  }
-
   private hasInflowAxis(): boolean {
     return this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
-  }
-
-  private isSlotOccupiedForSplat(k: number, maskOverride?: number | null): boolean {
-    if (this.hasInflowAxis() && (k === 0 || k === 1)) return true;
-    if (maskOverride !== undefined && maskOverride !== null) {
-      return (maskOverride & (1 << k)) !== 0;
-    }
-    return this.occupiedInkSlots[k] !== 0;
-  }
-
-  private findNearestPigmentSlot(rgb: [number, number, number]): number {
-    let bestSlot = 0;
-    let bestDistSq = Infinity;
-    for (let k = 0; k < MAX_PIGMENTS; k++) {
-      const p = this.config.pigments[k];
-      if (!p) continue;
-      const prgb = p.rgb ?? hexToRgbNormalized(p.color);
-      const dr = prgb[0] - rgb[0];
-      const dg = prgb[1] - rgb[1];
-      const db = prgb[2] - rgb[2];
-      const d2 = dr * dr + dg * dg + db * db;
-      if (d2 < bestDistSq) {
-        bestDistSq = d2;
-        bestSlot = k;
-      }
-    }
-    return bestSlot;
-  }
-
-  /**
-   * Read-only prediction of the actual color the Dye tool will paint for a requested hex color
-   * so the cursor ring shows the exact resolved color (and whether it snaps to a palette pigment).
-   */
-  previewDyeColor(hex: string): { color: string; snapped: boolean } {
-    const rgb = hexToRgbNormalized(hex);
-    for (let k = 0; k < MAX_PIGMENTS; k++) {
-      const p = this.config.pigments[k];
-      if (p && p.opacity >= 0.99 && p.rgb) {
-        if (
-          Math.abs(p.rgb[0] - rgb[0]) < 1e-4 &&
-          Math.abs(p.rgb[1] - rgb[1]) < 1e-4 &&
-          Math.abs(p.rgb[2] - rgb[2]) < 1e-4
-        ) {
-          return { color: hex, snapped: false };
-        }
-      }
-    }
-    for (let k = 0; k < MAX_PIGMENTS; k++) {
-      if (!this.isSlotOccupiedForSplat(k, this.uiPreviewOccupiedMask)) {
-        return { color: hex, snapped: false };
-      }
-    }
-    const bestSlot = this.findNearestPigmentSlot(rgb);
-    return {
-      color: this.config.pigments[bestSlot]?.color ?? hex,
-      snapped: true,
-    };
   }
 
   private markStateDirty(): void {
@@ -1098,8 +1019,7 @@ export class SimulationEngine {
     const prevBuoyancy = this.config.buoyancy;
     const prevWallSlip = this.config.wallSlip;
     const prevLfmWindow = this.config.lfmWindow;
-    const prevPigments = clonePigments(this.config.pigments);
-    const prevDensities = prevPigments.map((p) => p.density);
+    const prevDensities = this.config.pigments.map((p) => p.density);
 
     if (patch.preset !== undefined && patch.preset !== prevPreset) {
       const defaults = getDefaultBoundaryModes(patch.preset);
@@ -1109,7 +1029,6 @@ export class SimulationEngine {
       const pal = buildDefaultPresetPalette(patch.preset);
       if (patch.pigments === undefined) {
         this.config.pigments = clonePigments(pal.pigments);
-        this.splatPaletteBackup.clear();
       }
       if (patch.paperColor === undefined) this.config.paperColor = pal.paperColor;
       if (patch.numColors === undefined) this.config.numColors = pal.numColors;
@@ -1118,11 +1037,6 @@ export class SimulationEngine {
     Object.assign(this.config, patch);
     if (patch.pigments !== undefined) {
       this.config.pigments = clonePigments(patch.pigments);
-      if (patch.preset !== undefined && patch.preset !== prevPreset) {
-        this.splatPaletteBackup.clear();
-      } else {
-        this.pruneSplatPaletteBackup(prevPigments, this.config.pigments);
-      }
     }
 
     if (patch.seed !== undefined) {
@@ -1316,70 +1230,6 @@ export class SimulationEngine {
     }
   }
 
-  private markPresetOccupiedSlots(name: PresetName): void {
-    this.occupiedInkSlots.fill(0);
-    this.uiPreviewOccupiedMask = null;
-    if (name === 'swirl' || name === 'vortex-pair') {
-      for (let k = 0; k < 5; k++) this.occupiedInkSlots[k] = 1;
-    } else if (name === 'shear-jet') {
-      for (let k = 0; k < 4; k++) this.occupiedInkSlots[k] = 1;
-    } else if (name === 'channel-obstacle' || name === 'rayleigh-taylor') {
-      this.occupiedInkSlots[0] = 1;
-      this.occupiedInkSlots[1] = 1;
-    }
-  }
-
-  private restoreSplatPaletteBackup(syncRendererAndUi = false): boolean {
-    if (this.splatPaletteBackup.size === 0) return false;
-    let densityChanged = false;
-    for (const [slot, orig] of this.splatPaletteBackup.entries()) {
-      const prevDensity = this.config.pigments[slot]?.density ?? 0;
-      if (prevDensity !== orig.density) densityChanged = true;
-      this.config.pigments[slot] = {
-        ...orig,
-        ...(orig.rgb ? { rgb: [...orig.rgb] as [number, number, number] } : {}),
-      };
-    }
-    this.splatPaletteBackup.clear();
-    if (syncRendererAndUi) {
-      this.renderer.updatePalette(this.config.pigments, this.config.paperColor, this.config.opticalMode);
-      if (Math.abs(this.config.buoyancy) > 1e-9 && densityChanged) {
-        this.pendingVelWindowReset = true;
-      }
-      this.emitConfig();
-    }
-    return true;
-  }
-
-  private pruneSplatPaletteBackup(prevPigments: PigmentSpec[], nextPigments: PigmentSpec[]): void {
-    if (this.splatPaletteBackup.size === 0) return;
-    for (const slot of Array.from(this.splatPaletteBackup.keys())) {
-      const prev = prevPigments[slot];
-      const next = nextPigments[slot];
-      if (!prev || !next) {
-        this.splatPaletteBackup.delete(slot);
-        continue;
-      }
-      const sameRgb =
-        (prev.rgb === undefined && next.rgb === undefined) ||
-        (prev.rgb !== undefined &&
-          next.rgb !== undefined &&
-          Math.abs(prev.rgb[0] - next.rgb[0]) < 1e-6 &&
-          Math.abs(prev.rgb[1] - next.rgb[1]) < 1e-6 &&
-          Math.abs(prev.rgb[2] - next.rgb[2]) < 1e-6);
-      const unchanged =
-        prev.color.toLowerCase() === next.color.toLowerCase() &&
-        sameRgb &&
-        Math.abs(prev.opacity - next.opacity) < 1e-6 &&
-        Math.abs(prev.density - next.density) < 1e-6 &&
-        Math.abs(prev.viscosity - next.viscosity) < 1e-6 &&
-        Math.abs(prev.surfactant - next.surfactant) < 1e-6;
-      if (!unchanged) {
-        this.splatPaletteBackup.delete(slot);
-      }
-    }
-  }
-
   private writeSimParams(dt: number): void {
     this.simParamsU32[0] = this.grid.n;
     this.simParamsU32[1] = boundaryModeToInt(this.config.bcX);
@@ -1507,21 +1357,12 @@ export class SimulationEngine {
           }
         : applyPaletteDefault;
 
-    if (applyPalFlags.pigments) {
-      this.splatPaletteBackup.clear();
-    } else {
-      // Restore any spare slots temporarily mutated by the Dye tool on reset / resolution reload
-      this.restoreSplatPaletteBackup();
-    }
-
     if (applyPalFlags.pigments || applyPalFlags.paperColor || applyPalFlags.numColors) {
       const pal = buildDefaultPresetPalette(name);
       if (applyPalFlags.pigments) this.config.pigments = clonePigments(pal.pigments);
       if (applyPalFlags.paperColor) this.config.paperColor = pal.paperColor;
       if (applyPalFlags.numColors) this.config.numColors = pal.numColors;
     }
-
-    this.markPresetOccupiedSlots(name);
 
     this.renderer.updatePalette(this.config.pigments, this.config.paperColor, this.config.opticalMode);
     this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
@@ -1614,11 +1455,6 @@ export class SimulationEngine {
       );
       if (stoneDrops.length > 0) {
         this.dropSystem.submitAnalyticDrops(stoneDrops, this.grid, this.flowMap, this.config);
-        for (const d of stoneDrops) {
-          if (d.pigment >= 0 && d.pigment < MAX_PIGMENTS) {
-            this.occupiedInkSlots[d.pigment] = 1;
-          }
-        }
       } else {
         const encoder = this.gpu.device.createCommandEncoder({ label: 'preset:stone-empty-stats' });
         this.flowMap.encodeRefreshInkStats(encoder, this.config);
@@ -1629,14 +1465,12 @@ export class SimulationEngine {
     await this.gpu.device.queue.onSubmittedWorkDone();
     const initStats = await this.flowMap.readMapStats(this.config);
     this.uiPreviewInkVolume = initStats.totalInkVolume;
-    this.uiPreviewOccupiedMask = initStats.occupiedMask;
 
     this.stepCount = 0;
     this.simTime = 0;
     if (record) {
       this.recipeLog = this.buildInitialRecipe(name);
     }
-    this.emitNotice('');
     this.emitConfig();
   }
 
@@ -1978,14 +1812,6 @@ export class SimulationEngine {
       this.flowMap.encodeInkStep(encoder, this.grid, this.config, dt);
     }
 
-    if (this.hasInflowAxis()) {
-      this.occupiedInkSlots[0] = 1;
-      this.occupiedInkSlots[1] = 1;
-      if (this.uiPreviewOccupiedMask !== null) {
-        this.uiPreviewOccupiedMask |= 0b11;
-      }
-    }
-
     this.stepCount++;
     this.simTime += dt;
     this.markStateDirty();
@@ -2081,93 +1907,6 @@ export class SimulationEngine {
     this.gpu.device.queue.submit([encoder.finish()]);
   }
 
-  private async allocateSplatPigmentSlot(
-    rgb: [number, number, number],
-    coversWholeTray: boolean,
-  ): Promise<number> {
-    if (coversWholeTray) {
-      this.occupiedInkSlots.fill(0);
-    }
-
-    // 1. Reuse an existing exact opaque splat color match
-    for (let k = 0; k < MAX_PIGMENTS; k++) {
-      const p = this.config.pigments[k];
-      if (p && p.opacity >= 0.99 && p.rgb) {
-        if (
-          Math.abs(p.rgb[0] - rgb[0]) < 1e-4 &&
-          Math.abs(p.rgb[1] - rgb[1]) < 1e-4 &&
-          Math.abs(p.rgb[2] - rgb[2]) < 1e-4
-        ) {
-          this.occupiedInkSlots[k] = 1;
-          this.uiPreviewOccupiedMask = null;
-          return k;
-        }
-      }
-    }
-
-    // Helper: strictly prefer unoccupied spare slots outside active marbling colors (k >= numColors)
-    // before borrowing unoccupied slots (< numColors, e.g. after clear-ink or full-tray cover).
-    // Slots 0 and 1 are always treated as occupied while an inflow axis is active.
-    const activeCount = Math.max(1, Math.min(MAX_PIGMENTS, this.config.numColors));
-    const findFreeSlot = (): number => {
-      for (let k = MAX_PIGMENTS - 1; k >= activeCount; k--) {
-        if (!this.isSlotOccupiedForSplat(k)) return k;
-      }
-      for (let k = activeCount - 1; k >= 0; k--) {
-        if (!this.isSlotOccupiedForSplat(k)) return k;
-      }
-      return -1;
-    };
-
-    // 2. Allocate a free slot; if all 8 appear occupied, deterministically query GPU occupiedMask
-    //    to reclaim any channels whose ink was painted over or washed out through an outlet.
-    let freeSlot = findFreeSlot();
-    if (freeSlot < 0) {
-      const stats = await this.flowMap.readMapStats(this.config);
-      for (let k = 0; k < MAX_PIGMENTS; k++) {
-        this.occupiedInkSlots[k] = (stats.occupiedMask & (1 << k)) !== 0 ? 1 : 0;
-      }
-      freeSlot = findFreeSlot();
-    }
-
-    if (freeSlot >= 0) {
-      if (!this.splatPaletteBackup.has(freeSlot)) {
-        const orig = this.config.pigments[freeSlot];
-        this.splatPaletteBackup.set(freeSlot, {
-          ...orig,
-          ...(orig.rgb ? { rgb: [...orig.rgb] as [number, number, number] } : {}),
-        });
-      }
-      const prevDensity = this.config.pigments[freeSlot]?.density ?? 0;
-      this.config.pigments[freeSlot] = {
-        color: rgbToHex(rgb[0], rgb[1], rgb[2]),
-        rgb: [rgb[0], rgb[1], rgb[2]],
-        opacity: 1.0,
-        density: 0.0,
-        viscosity: 1.0,
-        surfactant: 1.0,
-      };
-      this.occupiedInkSlots[freeSlot] = 1;
-      this.uiPreviewOccupiedMask = null;
-      this.renderer.updatePalette(this.config.pigments, this.config.paperColor, this.config.opticalMode);
-      if (Math.abs(this.config.buoyancy) > 1e-9 && prevDensity !== 0) {
-        this.pendingVelWindowReset = true;
-      }
-      this.emitConfig();
-      return freeSlot;
-    }
-
-    // 3. All 8 channels genuinely hold live ink: map to nearest existing pigment and notify the user
-    const bestSlot = this.findNearestPigmentSlot(rgb);
-    this.occupiedInkSlots[bestSlot] = 1;
-    this.uiPreviewOccupiedMask = null;
-    const resolvedHex = this.config.pigments[bestSlot]?.color ?? rgbToHex(rgb[0], rgb[1], rgb[2]);
-    this.emitNotice(
-      `All 8 pigment channels are in use — painting with nearest palette color (${resolvedHex}). Clear Ink or Reset to free channels.`,
-    );
-    return bestSlot;
-  }
-
   /**
    * Reads exact GPU-integrated tray ink volume without relying on any UI/metrics cache,
    * keeping analytic drop sizing bit-identical whether or not getMetrics() was polled.
@@ -2202,21 +1941,18 @@ export class SimulationEngine {
       this.config,
     );
     if (drop.pigment >= 0 && drop.pigment < MAX_PIGMENTS) {
-      this.occupiedInkSlots[drop.pigment] = 1;
       this.uiPreviewInkVolume += Math.PI * drop.radius * drop.radius * drop.thickness;
     }
-    this.uiPreviewOccupiedMask = null;
     return true;
   }
 
-  private async submitSplatDyeDispatch(
+  private submitSplatDyeDispatch(
     op: Extract<RecipeOp, { type: 'splat-dye' }>,
     syncInit: boolean,
-  ): Promise<void> {
+  ): Extract<RecipeOp, { type: 'splat-dye' }> {
     const m = this.flowMap.inkRes;
-    const maxCornerDist = Math.hypot(Math.max(op.x, 1 - op.x), Math.max(op.y, 1 - op.y));
-    const coversWholeTray = this.solidCount === 0 && op.radius * 0.88 >= maxCornerDist;
-    const slot = await this.allocateSplatPigmentSlot(op.color, coversWholeTray);
+    const slot = op.pigment !== undefined ? Math.round(op.pigment) : this.consumeNextDropPigment();
+    const thickness = op.thickness ?? 1.0;
     this.writeInteractParams(
       {
         n: m,
@@ -2226,7 +1962,7 @@ export class SimulationEngine {
         x1: op.x1 ?? op.x,
         y1: op.y1 ?? op.y,
         radius: op.radius,
-        strength: 4.0,
+        strength: thickness,
         color: [slot, 0, 0],
       },
       this.interactInkBuf,
@@ -2248,6 +1984,17 @@ export class SimulationEngine {
       this.flowMap.markInkNanDirty();
     }
     this.gpu.device.queue.submit([encoder.finish()]);
+    const logged: Extract<RecipeOp, { type: 'splat-dye' }> = {
+      type: 'splat-dye',
+      x: op.x,
+      y: op.y,
+      radius: op.radius,
+      pigment: slot,
+      thickness,
+    };
+    if (op.x1 !== undefined) logged.x1 = op.x1;
+    if (op.y1 !== undefined) logged.y1 = op.y1;
+    return logged;
   }
 
   private paintObstacleIntoCpu(op: Extract<RecipeOp, { type: 'set-obstacle' }>): {
@@ -2370,8 +2117,8 @@ export class SimulationEngine {
         }
         for (let k = runStart; k < i; k++) {
           const cur = ops[k] as Extract<RecipeOp, { type: 'splat-dye' }>;
-          await this.submitSplatDyeDispatch(cur, k === i - 1);
-          if (record) this.recipeLog.push(structuredClone(cur));
+          const logged = this.submitSplatDyeDispatch(cur, k === i - 1);
+          if (record) this.recipeLog.push(structuredClone(logged));
         }
         continue;
       }
@@ -2491,7 +2238,7 @@ export class SimulationEngine {
       }
 
       case 'splat-dye': {
-        await this.submitSplatDyeDispatch(op, true);
+        loggedOverride = this.submitSplatDyeDispatch(op, true);
         break;
       }
 
@@ -2529,10 +2276,8 @@ export class SimulationEngine {
           };
           this.dropSystem.submitAnalyticDrops([planned], this.grid, this.flowMap, this.config);
           if (pigment >= 0) {
-            if (pigment < MAX_PIGMENTS) this.occupiedInkSlots[pigment] = 1;
             this.uiPreviewInkVolume = meanH + eff.volume;
           }
-          this.uiPreviewOccupiedMask = null;
         }
         loggedOverride = {
           type: 'drop',
@@ -2593,13 +2338,11 @@ export class SimulationEngine {
               surfactant: d.surfactant,
             });
             if (d.pigment >= 0) {
-              if (d.pigment < MAX_PIGMENTS) this.occupiedInkSlots[d.pigment] = 1;
               runningH += eff.volume;
             }
           }
           this.dropSystem.submitAnalyticDrops(attenuated, this.grid, this.flowMap, this.config);
           this.uiPreviewInkVolume = runningH;
-          this.uiPreviewOccupiedMask = null;
         }
         loggedOverride = {
           type: 'suminagashi',
@@ -2631,11 +2374,7 @@ export class SimulationEngine {
           this.flowMap.resetInkMaps(encoder, true, false);
           this.flowMap.encodeRefreshInkStats(encoder, this.config);
           this.gpu.device.queue.submit([encoder.finish()]);
-          this.occupiedInkSlots.fill(0);
           this.uiPreviewInkVolume = 0;
-          this.uiPreviewOccupiedMask = 0;
-          this.restoreSplatPaletteBackup(true);
-          this.emitNotice('');
         } else if (!hasObs) {
           initialMeanH = await this.readLiveTotalInkVolume();
         }
@@ -2677,12 +2416,10 @@ export class SimulationEngine {
             let nextVol = initialMeanH;
             for (const d of stoneDrops) {
               if (d.pigment >= 0) {
-                if (d.pigment < MAX_PIGMENTS) this.occupiedInkSlots[d.pigment] = 1;
                 nextVol += Math.PI * d.radius * d.radius * d.thickness;
               }
             }
             this.uiPreviewInkVolume = nextVol;
-            this.uiPreviewOccupiedMask = null;
           } else if (!clearFirst) {
             const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stone-empty-stats' });
             this.flowMap.encodeRefreshInkStats(encoder, this.config);
@@ -2701,10 +2438,8 @@ export class SimulationEngine {
       }
 
       case 'set-palette': {
-        const prevPigments = clonePigments(this.config.pigments);
-        const prevDensities = prevPigments.map((p) => p.density);
+        const prevDensities = this.config.pigments.map((p) => p.density);
         this.config.pigments = clonePigments(op.pigments);
-        this.pruneSplatPaletteBackup(prevPigments, this.config.pigments);
         if (op.paperColor !== undefined) {
           this.config.paperColor = op.paperColor;
         }
@@ -2733,12 +2468,8 @@ export class SimulationEngine {
         this.flowMap.resetInkMaps(encoder, true, false);
         this.flowMap.encodeRefreshInkStats(encoder, this.config);
         this.gpu.device.queue.submit([encoder.finish()]);
-        this.occupiedInkSlots.fill(0);
         this.uiPreviewInkVolume = 0;
-        this.uiPreviewOccupiedMask = 0;
         this.autoPigmentCursor = 0;
-        this.restoreSplatPaletteBackup(true);
-        this.emitNotice('');
         break;
       }
 
@@ -2908,7 +2639,6 @@ export class SimulationEngine {
       this.flowMap.readMapStats(this.config),
     ]);
     this.uiPreviewInkVolume = mapStats.totalInkVolume;
-    this.uiPreviewOccupiedMask = mapStats.occupiedMask;
     return {
       step: snapStep,
       simTime: snapTime,

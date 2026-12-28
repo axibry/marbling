@@ -125,29 +125,36 @@ describe('Thin-film Kubelka-Munk optical model (Milestone 3)', () => {
     expect(mixed[1]).toBeGreaterThan(0.45);
   });
 
-  it('satisfies exact discrete maximum principle for opaque splat-dye pigments (opacity = 1, h = 4)', () => {
+  it('satisfies exact discrete maximum principle for opaque palette pigments (opacity = 1)', () => {
     const paper = hexToLinearRgb('#f4efe6');
-    const pA = pigmentToKubelkaMunk({ color: '#334d66', rgb: [0.2, 0.3, 0.4], opacity: 1.0 });
-    const pB = pigmentToKubelkaMunk({ color: '#ccb399', rgb: [0.8, 0.7, 0.6], opacity: 1.0 });
+    const pA = pigmentToKubelkaMunk({ color: '#334d66', opacity: 1.0 }); // (51, 77, 102) / 255
+    const pB = pigmentToKubelkaMunk({ color: '#ccb399', opacity: 1.0 }); // (204, 179, 153) / 255
 
     const colA = evalKubelkaMunkRgb([4.0, 0.0], [pA, pB], paper);
     const colB = evalKubelkaMunkRgb([0.0, 4.0], [pA, pB], paper);
 
-    expect(colA[0]).toBeCloseTo(0.2, 4);
-    expect(colA[1]).toBeCloseTo(0.3, 4);
-    expect(colA[2]).toBeCloseTo(0.4, 4);
-    expect(colB[0]).toBeCloseTo(0.8, 4);
-    expect(colB[1]).toBeCloseTo(0.7, 4);
-    expect(colB[2]).toBeCloseTo(0.6, 4);
+    const aR = 51 / 255;
+    const aG = 77 / 255;
+    const aB = 102 / 255;
+    const bR = 204 / 255;
+    const bG = 179 / 255;
+    const bB = 153 / 255;
+
+    expect(colA[0]).toBeCloseTo(aR, 4);
+    expect(colA[1]).toBeCloseTo(aG, 4);
+    expect(colA[2]).toBeCloseTo(aB, 4);
+    expect(colB[0]).toBeCloseTo(bR, 4);
+    expect(colB[1]).toBeCloseTo(bG, 4);
+    expect(colB[2]).toBeCloseTo(bB, 4);
 
     for (const t of [0.1, 0.25, 0.5, 0.75, 0.9]) {
       const m = evalKubelkaMunkRgb([4.0 * (1 - t), 4.0 * t], [pA, pB], paper);
-      expect(m[0]).toBeGreaterThanOrEqual(0.2 - 1e-4);
-      expect(m[0]).toBeLessThanOrEqual(0.8 + 1e-4);
-      expect(m[1]).toBeGreaterThanOrEqual(0.3 - 1e-4);
-      expect(m[1]).toBeLessThanOrEqual(0.7 + 1e-4);
-      expect(m[2]).toBeGreaterThanOrEqual(0.4 - 1e-4);
-      expect(m[2]).toBeLessThanOrEqual(0.6 + 1e-4);
+      expect(m[0]).toBeGreaterThanOrEqual(aR - 1e-4);
+      expect(m[0]).toBeLessThanOrEqual(bR + 1e-4);
+      expect(m[1]).toBeGreaterThanOrEqual(aG - 1e-4);
+      expect(m[1]).toBeLessThanOrEqual(bG + 1e-4);
+      expect(m[2]).toBeGreaterThanOrEqual(aB - 1e-4);
+      expect(m[2]).toBeLessThanOrEqual(bB + 1e-4);
     }
   });
 
@@ -186,7 +193,7 @@ describe('Thin-film Kubelka-Munk optical model (Milestone 3)', () => {
     expect(rt.pigments[1].density).toBe(1);
   });
 
-  it('rejects malformed 3/6-char hex strings without producing NaN, deep-clones rgb tuples, and avoids absorption dips near opacity=0.25', () => {
+  it('rejects malformed 3/6-char hex strings without producing NaN, clones pigment objects, and avoids absorption dips near opacity=0.25', () => {
     expect(isValidHexColor('#f0a')).toBe(true);
     expect(isValidHexColor('#1a2b3c')).toBe(true);
     expect(isValidHexColor('#xyz')).toBe(false);
@@ -200,11 +207,11 @@ describe('Thin-film Kubelka-Munk optical model (Milestone 3)', () => {
     }
 
     const src: PigmentSpec[] = [
-      { color: '#334d66', rgb: [0.2, 0.3, 0.4], opacity: 1, density: 0, viscosity: 1, surfactant: 1 },
+      { color: '#334d66', opacity: 1, density: 0, viscosity: 1, surfactant: 1 },
     ];
     const cloned = clonePigments(src);
-    cloned[0].rgb![0] = 0.99;
-    expect(src[0].rgb![0]).toBe(0.2);
+    cloned[0].color = '#ffffff';
+    expect(src[0].color).toBe('#334d66');
 
     // Mid-tone absorption should stay smooth near opacity = 0.25 (no 7x cliff relative to opacity = 0)
     const k0 = pigmentToKubelkaMunk(makePigment('#80a0c0', 0.0));
