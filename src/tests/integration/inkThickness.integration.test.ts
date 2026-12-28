@@ -594,19 +594,27 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
   });
 
   it('conserves ink volume during incompressible LFM advection, updates live Ink Volume DOM diagnostics, and drives Drop/Suminagashi interactive toolbar tools', async () => {
-    // 1. Incompressible volume conservation under LFM advection + vigorous stirring
+    // 1. Incompressible volume conservation under LFM advection + vigorous stirring (fully explicit standalone config)
     const advRes = await page.evaluate(async () => {
       await window.__marbling!.runRecipe([
         {
           type: 'config',
           patch: {
             simRes: 64,
-            inkRes: 128,
+            inkRes: 256,
             bcX: 'walled',
             bcY: 'walled',
             advectionMode: 'lfm',
+            localReinit: true,
+            reinitThreshold: 0.5,
+            mgpcgIters: 10,
             dropMode: 'analytic',
+            numDrops: 60,
+            dropRadius: 0.065,
+            dropThickness: 0.6,
+            dropSurfactant: 1.0,
             surfacePressure: 0.8,
+            seed: 42,
             damping: 0,
             viscosity: 0,
           },
@@ -687,31 +695,35 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
     expect(sumiCursor.borderStyle).toBe('dashed');
     await page.mouse.click(sx, sy);
 
-    // Wait for interactive queue + diagnostics DOM refresh
-    await page.waitForTimeout(450);
-
-    const uiCheck = await page.evaluate(async () => {
+    // Drain interactive op queue deterministically via getMetrics(), then wait for Diagnostics DOM refresh
+    const uiMetrics = await page.evaluate(async () => {
       const metrics = await window.__marbling!.getMetrics();
       const recipe = window.__marbling!.exportRecipe();
-      const labels = Array.from(document.querySelectorAll('.tp-lblv'));
-      const inkVolRow = labels.find((el) => el.textContent?.includes('Ink Volume'));
-      const inkVolText = inkVolRow?.querySelector('input')?.value ?? '';
       return {
         totalInkVolume: metrics.totalInkVolume,
         nanCount: metrics.nanCount,
-        inkVolText,
         hasDropOp: recipe.some((op) => op.type === 'drop'),
         hasSumiOp: recipe.some((op) => op.type === 'suminagashi'),
         errors: window.__marbling!.getErrors(),
       };
     });
 
-    expect(uiCheck.errors).toEqual([]);
-    expect(uiCheck.nanCount).toBe(0);
-    expect(uiCheck.totalInkVolume).toBeGreaterThan(0.01);
-    expect(uiCheck.hasDropOp).toBe(true);
-    expect(uiCheck.hasSumiOp).toBe(true);
-    expect(parseFloat(uiCheck.inkVolText)).toBeCloseTo(uiCheck.totalInkVolume, 2);
+    await page.waitForFunction(
+      (expectedVol) => {
+        const labels = Array.from(document.querySelectorAll('.tp-lblv'));
+        const inkVolRow = labels.find((el) => el.textContent?.includes('Ink Volume'));
+        const val = parseFloat(inkVolRow?.querySelector('input')?.value ?? 'NaN');
+        return Number.isFinite(val) && Math.abs(val - expectedVol) < 0.005;
+      },
+      uiMetrics.totalInkVolume,
+      { timeout: 5000 },
+    );
+
+    expect(uiMetrics.errors).toEqual([]);
+    expect(uiMetrics.nanCount).toBe(0);
+    expect(uiMetrics.totalInkVolume).toBeGreaterThan(0.01);
+    expect(uiMetrics.hasDropOp).toBe(true);
+    expect(uiMetrics.hasSumiOp).toBe(true);
   });
 
   it('honors suminagashi clearSurfactant, decouples paperColor/numColors from preset densities, preserves grid.p, rejects invalid hex, and keeps splat->analytic replay exact', async () => {
@@ -896,5 +908,313 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
     expect(res.obsDropNans).toBe(0);
     expect(res.obsDropVolDelta).toBeLessThan(1e-5);
     expect(res.maxReplayDiff).toBeLessThan(1e-5);
+  });
+
+  it('handles divided-tray and closed-box physics drops, preserves physics in refreshColors, protects live palette in splat-dye, keeps getMetrics pure for analytic replay, and conserves volume for analytic drops near obstacles', async () => {
+    const res = await page.evaluate(async () => {
+      const expectedDropVol = (r: number, h: number) => Math.PI * r * r * h;
+
+      // 1a. Full-height dividing wall: physics drop on left balances strictly inside left chamber & leaves right chamber untouched
+      await window.__marbling!.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 128,
+            bcX: 'walled',
+            bcY: 'walled',
+            dropMode: 'physics',
+            surfacePressure: 0,
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'set-obstacle', x: 0.5, y: 0.0, x1: 0.5, y1: 1.0, radius: 0.045, solid: true },
+        // Reference drop in right chamber
+        { type: 'drop', x: 0.75, y: 0.5, radius: 0.06, thickness: 0.8, pigment: 1, mode: 'physics' },
+      ]);
+      const rightBeforeWallDrop = await window.__marbling!.readField('thickness', {
+        x: 78,
+        y: 0,
+        width: 50,
+        height: 128,
+      });
+      const volBeforeLeftDrop = (await window.__marbling!.getMetrics()).totalInkVolume;
+      await window.__marbling!.applyOp({
+        type: 'drop',
+        x: 0.25,
+        y: 0.4,
+        radius: 0.065,
+        thickness: 0.6,
+        pigment: 0,
+        mode: 'physics',
+      });
+      const wallDropMetrics = await window.__marbling!.getMetrics();
+      const rightAfterWallDrop = await window.__marbling!.readField('thickness', {
+        x: 78,
+        y: 0,
+        width: 50,
+        height: 128,
+      });
+      let maxRightChamberDiff = 0;
+      for (let i = 0; i < rightBeforeWallDrop.length; i++) {
+        maxRightChamberDiff = Math.max(maxRightChamberDiff, Math.abs(rightBeforeWallDrop[i] - rightAfterWallDrop[i]));
+      }
+      const wallLeftVolAdded = wallDropMetrics.totalInkVolume - volBeforeLeftDrop;
+      const wallLeftVolExpected = expectedDropVol(0.065, 0.6);
+
+      // 1b. Closed interior box: physics drop inside box balances strictly inside box & leaves outer region untouched
+      await window.__marbling!.runRecipe([
+        { type: 'clear-obstacles' },
+        { type: 'clear-ink' },
+        { type: 'set-obstacle', x: 0.3, y: 0.3, x1: 0.7, y1: 0.3, radius: 0.035, solid: true, project: false },
+        { type: 'set-obstacle', x: 0.3, y: 0.7, x1: 0.7, y1: 0.7, radius: 0.035, solid: true, project: false },
+        { type: 'set-obstacle', x: 0.3, y: 0.3, x1: 0.3, y1: 0.7, radius: 0.035, solid: true, project: false },
+        { type: 'set-obstacle', x: 0.7, y: 0.3, x1: 0.7, y1: 0.7, radius: 0.035, solid: true },
+        { type: 'drop', x: 0.14, y: 0.5, radius: 0.055, thickness: 0.7, pigment: 2, mode: 'physics' },
+      ]);
+      const outerBeforeBoxDrop = await window.__marbling!.readField('thickness', {
+        x: 0,
+        y: 0,
+        width: 30,
+        height: 128,
+      });
+      const volBeforeBoxDrop = (await window.__marbling!.getMetrics()).totalInkVolume;
+      await window.__marbling!.applyOp({
+        type: 'drop',
+        x: 0.5,
+        y: 0.5,
+        radius: 0.065,
+        thickness: 0.6,
+        pigment: 0,
+        mode: 'physics',
+      });
+      const boxDropMetrics = await window.__marbling!.getMetrics();
+      const outerAfterBoxDrop = await window.__marbling!.readField('thickness', {
+        x: 0,
+        y: 0,
+        width: 30,
+        height: 128,
+      });
+      let maxOuterBoxDiff = 0;
+      for (let i = 0; i < outerBeforeBoxDrop.length; i++) {
+        maxOuterBoxDiff = Math.max(maxOuterBoxDiff, Math.abs(outerBeforeBoxDrop[i] - outerAfterBoxDrop[i]));
+      }
+      const boxVolAdded = boxDropMetrics.totalInkVolume - volBeforeBoxDrop;
+      const boxVolExpected = expectedDropVol(0.065, 0.6);
+
+      // 2. refreshColors() preserves Rayleigh-Taylor densities & custom surfactant
+      await window.__marbling!.loadPreset('rayleigh-taylor');
+      await window.__marbling!.setConfig({ simRes: 64, inkRes: 128 });
+      const rtPrePigments = window.__marbling!.getConfig().pigments;
+      rtPrePigments[0].surfactant = 2.25;
+      await window.__marbling!.setConfig({ pigments: rtPrePigments });
+      const rtPreColors = rtPrePigments.map((p) => p.color);
+      await window.__marbling!.refreshColors('marbling');
+      const rtPostCfg = window.__marbling!.getConfig();
+      const rtPostMetrics = await window.__marbling!.step(60);
+
+      // 3. splat-dye never overwrites live marbling slots and restores spare splat slots on reset()
+      await window.__marbling!.loadPreset('swirl');
+      await window.__marbling!.setConfig({ simRes: 64, inkRes: 128 });
+      const swirlOrigPigments = window.__marbling!.getConfig().pigments;
+      const topStripBefore = await window.__marbling!.readField('dye', { x: 0, y: 96, width: 128, height: 32 });
+      const splatColors: [number, number, number][] = [
+        [0.95, 0.1, 0.1],
+        [0.1, 0.95, 0.1],
+        [0.1, 0.1, 0.95],
+        [0.95, 0.95, 0.1],
+        [0.95, 0.1, 0.95],
+        [0.1, 0.95, 0.95],
+      ];
+      for (let k = 0; k < splatColors.length; k++) {
+        await window.__marbling!.applyOp({
+          type: 'splat-dye',
+          x: 0.12 + k * 0.15,
+          y: 0.15,
+          radius: 0.04,
+          color: splatColors[k],
+        });
+      }
+      const swirlAfterSplatPigments = window.__marbling!.getConfig().pigments;
+      const topStripAfter = await window.__marbling!.readField('dye', { x: 0, y: 96, width: 128, height: 32 });
+      let maxTopRecolorDiff = 0;
+      for (let i = 0; i < topStripBefore.length; i += 4) {
+        maxTopRecolorDiff = Math.max(
+          maxTopRecolorDiff,
+          Math.abs(topStripBefore[i] - topStripAfter[i]),
+          Math.abs(topStripBefore[i + 1] - topStripAfter[i + 1]),
+          Math.abs(topStripBefore[i + 2] - topStripAfter[i + 2]),
+        );
+      }
+      const activeSlotsUnchanged = swirlOrigPigments
+        .slice(0, 5)
+        .every((orig, idx) => orig.color === swirlAfterSplatPigments[idx].color && orig.opacity === swirlAfterSplatPigments[idx].opacity);
+      // Editing an unrelated pigment slot (like Tweakpane single-slot color edit) must NOT bake temporary splat slots
+      const editedPigments = window.__marbling!.getConfig().pigments;
+      editedPigments[0].color = '#123456';
+      await window.__marbling!.setConfig({ pigments: editedPigments });
+      await window.__marbling!.reset();
+      const swirlResetPigments = window.__marbling!.getConfig().pigments;
+      const allSlotsRestoredOnReset =
+        swirlResetPigments[0].color === '#123456' &&
+        swirlOrigPigments.slice(1).every(
+          (orig, idx) =>
+            orig.color === swirlResetPigments[idx + 1].color &&
+            Math.abs(orig.opacity - swirlResetPigments[idx + 1].opacity) < 1e-6 &&
+            orig.rgb === undefined &&
+            swirlResetPigments[idx + 1].rgb === undefined,
+        );
+      // clear-ink must also restore temporary splat slots immediately
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.2, y: 0.2, radius: 0.04, color: [0, 1, 0] });
+      await window.__marbling!.applyOp({ type: 'clear-ink' });
+      const swirlClearInkPigments = window.__marbling!.getConfig().pigments;
+      const slot7RestoredOnClearInk =
+        swirlClearInkPigments[7].color === swirlOrigPigments[7].color &&
+        swirlClearInkPigments[7].rgb === undefined;
+
+      // 4. Interleaved getMetrics() polls do NOT alter subsequent analytic drop sizes (live vs runRecipe bit-exact)
+      await window.__marbling!.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 128,
+            bcX: 'walled',
+            bcY: 'walled',
+            dropMode: 'analytic',
+            surfacePressure: 1.5,
+            numDrops: 12,
+            dropRadius: 0.07,
+            dropThickness: 0.65,
+            seed: 42,
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      await window.__marbling!.getMetrics();
+      await window.__marbling!.applyOp({ type: 'drop', x: 0.3, y: 0.35, radius: 0.08, thickness: 0.7, pigment: 0, mode: 'analytic' });
+      await window.__marbling!.getMetrics();
+      await window.__marbling!.applyOp({ type: 'drop', x: 0.65, y: 0.45, radius: 0.085, thickness: 0.65, pigment: 1, mode: 'analytic' });
+      await window.__marbling!.getMetrics();
+      await window.__marbling!.applyOp({ type: 'suminagashi', x: 0.48, y: 0.68, radius: 0.055, rings: 3, pigment: 2, mode: 'analytic' });
+      await window.__marbling!.getMetrics();
+      await window.__marbling!.applyOp({ type: 'stir', x0: 0.2, y0: 0.2, x1: 0.8, y1: 0.8, radius: 0.1, strength: 2.0 });
+      await window.__marbling!.step(12);
+      const liveMultiThick = await window.__marbling!.readField('thickness');
+      const exportedMulti = window.__marbling!.exportRecipe();
+      await window.__marbling!.loadPreset('swirl');
+      await window.__marbling!.runRecipe(exportedMulti);
+      const replayMultiThick = await window.__marbling!.readField('thickness');
+      let maxMultiReplayDiff = 0;
+      for (let i = 0; i < liveMultiThick.length; i++) {
+        maxMultiReplayDiff = Math.max(maxMultiReplayDiff, Math.abs(liveMultiThick[i] - replayMultiThick[i]));
+      }
+
+      // 5. Analytic drops & generate-stone automatically route around obstacles and conserve ink volume (< 2%)
+      await window.__marbling!.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 128,
+            bcX: 'walled',
+            bcY: 'walled',
+            dropMode: 'analytic',
+            surfacePressure: 0,
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.12, solid: true },
+      ]);
+      for (let k = 0; k < 8; k++) {
+        await window.__marbling!.applyOp({
+          type: 'drop',
+          x: 0.3,
+          y: 0.5,
+          radius: 0.09,
+          thickness: 1.0,
+          pigment: k % 4,
+          mode: 'analytic',
+        });
+      }
+      const obsAnalyticMetrics = await window.__marbling!.getMetrics();
+      const obsAnalyticExpected = 8 * expectedDropVol(0.09, 1.0);
+
+      // generate-stone with obstacle present stays finite and leaves solid obstacle interior ink-free
+      await window.__marbling!.applyOp({
+        type: 'generate-stone',
+        numDrops: 8,
+        dropRadius: 0.065,
+        dropThickness: 0.6,
+        seed: 123,
+        clearFirst: true,
+      });
+      const obsStoneMetrics = await window.__marbling!.getMetrics();
+      const obsCenterThick = await window.__marbling!.readField('thickness', { x: 62, y: 62, width: 4, height: 4 });
+      let maxObsCenterInk = 0;
+      for (let i = 0; i < obsCenterThick.length; i++) {
+        maxObsCenterInk = Math.max(maxObsCenterInk, Math.abs(obsCenterThick[i]));
+      }
+
+      return {
+        wallDropNans: wallDropMetrics.nanCount,
+        wallLeftRelErr: Math.abs(wallLeftVolAdded - wallLeftVolExpected) / wallLeftVolExpected,
+        maxRightChamberDiff,
+        boxDropNans: boxDropMetrics.nanCount,
+        boxRelErr: Math.abs(boxVolAdded - boxVolExpected) / boxVolExpected,
+        maxOuterBoxDiff,
+        rtColorChanged: rtPostCfg.pigments[0].color !== rtPreColors[0] || rtPostCfg.pigments[1].color !== rtPreColors[1],
+        rtDens0: rtPostCfg.pigments[0].density,
+        rtDens1: rtPostCfg.pigments[1].density,
+        rtSurf0: rtPostCfg.pigments[0].surfactant,
+        rtKe: rtPostMetrics.kineticEnergy,
+        rtNans: rtPostMetrics.nanCount,
+        activeSlotsUnchanged,
+        maxTopRecolorDiff,
+        allSlotsRestoredOnReset,
+        slot7RestoredOnClearInk,
+        maxMultiReplayDiff,
+        obsAnalyticNans: obsAnalyticMetrics.nanCount,
+        obsAnalyticRelErr: Math.abs(obsAnalyticMetrics.totalInkVolume - obsAnalyticExpected) / obsAnalyticExpected,
+        obsStoneNans: obsStoneMetrics.nanCount,
+        obsStoneVol: obsStoneMetrics.totalInkVolume,
+        maxObsCenterInk,
+        errors: window.__marbling!.getErrors(),
+      };
+    });
+
+    expect(res.errors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    // 1a. Full-height wall
+    expect(res.wallDropNans).toBe(0);
+    expect(res.wallLeftRelErr).toBeLessThan(0.02);
+    expect(res.maxRightChamberDiff).toBe(0);
+    // 1b. Closed box
+    expect(res.boxDropNans).toBe(0);
+    expect(res.boxRelErr).toBeLessThan(0.02);
+    expect(res.maxOuterBoxDiff).toBe(0);
+    // 2. refreshColors preserves RT physics & surfactant
+    expect(res.rtColorChanged).toBe(true);
+    expect(res.rtDens0).toBe(-1);
+    expect(res.rtDens1).toBe(1);
+    expect(res.rtSurf0).toBeCloseTo(2.25, 6);
+    expect(res.rtNans).toBe(0);
+    expect(res.rtKe).toBeGreaterThan(0.005);
+    // 3. splat-dye palette protection, single-slot edit safety, clear-ink & reset restore
+    expect(res.activeSlotsUnchanged).toBe(true);
+    expect(res.maxTopRecolorDiff).toBeLessThan(1e-5);
+    expect(res.allSlotsRestoredOnReset).toBe(true);
+    expect(res.slot7RestoredOnClearInk).toBe(true);
+    // 4. getMetrics purity for analytic drop replay
+    expect(res.maxMultiReplayDiff).toBeLessThan(1e-5);
+    // 5. Analytic drops & stone near obstacle conserve volume
+    expect(res.obsAnalyticNans).toBe(0);
+    expect(res.obsAnalyticRelErr).toBeLessThan(0.02);
+    expect(res.obsStoneNans).toBe(0);
+    expect(res.obsStoneVol).toBeGreaterThan(0.02);
+    expect(res.maxObsCenterInk).toBeLessThan(1e-6);
   });
 });

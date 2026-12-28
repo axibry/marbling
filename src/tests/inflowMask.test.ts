@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeInflowMask } from '../sim/inflowMask';
+import { computeFluidRegions, computeInflowMask, findDropFluidRegion } from '../sim/inflowMask';
 
 function idx(i: number, j: number, n: number): number {
   return j * n + i;
@@ -129,5 +129,93 @@ describe('computeInflowMask BFS reachability', () => {
     // Cell (0, 0) is solid; fluid cells (0, 1..n-1) lie above the diagonal and cannot cross to (n-1, 0..n-2)
     const res = computeInflowMask(solid, n, 'inflow', 'walled');
     expect(res.activeXInflow).toBe(0);
+  });
+});
+
+describe('computeFluidRegions and findDropFluidRegion', () => {
+  it('labels open trays as a single region with outflow flag matching boundary modes', () => {
+    const n = 16;
+    const empty = new Float32Array(n * n);
+    const closed = computeFluidRegions(empty, n, 'walled', 'walled');
+    expect(closed.numRegions).toBe(1);
+    expect(closed.regionHasOutflow[1]).toBe(false);
+    expect(closed.regionCellCounts[1]).toBe(n * n);
+    expect(findDropFluidRegion(closed, n, 0.5, 0.5, 0.06, 'walled', 'walled')).toEqual({
+      regionId: 1,
+      isClosed: true,
+    });
+
+    const open = computeFluidRegions(empty, n, 'inflow', 'walled');
+    expect(open.numRegions).toBe(1);
+    expect(open.regionHasOutflow[1]).toBe(true);
+    expect(findDropFluidRegion(open, n, 0.5, 0.5, 0.06, 'inflow', 'walled')).toEqual({
+      regionId: 1,
+      isClosed: false,
+    });
+  });
+
+  it('splits a walled tray across a full-height wall into two distinct closed regions', () => {
+    const n = 16;
+    const solid = new Float32Array(n * n);
+    for (let j = 0; j < n; j++) {
+      solid[idx(7, j, n)] = 1;
+      solid[idx(8, j, n)] = 1;
+    }
+    const regions = computeFluidRegions(solid, n, 'walled', 'walled');
+    expect(regions.numRegions).toBe(2);
+    const left = findDropFluidRegion(regions, n, 0.25, 0.5, 0.06, 'walled', 'walled');
+    const right = findDropFluidRegion(regions, n, 0.75, 0.5, 0.06, 'walled', 'walled');
+    expect(left.regionId).toBeGreaterThan(0);
+    expect(right.regionId).toBeGreaterThan(0);
+    expect(left.regionId).not.toBe(right.regionId);
+    expect(left.isClosed).toBe(true);
+    expect(right.isClosed).toBe(true);
+    expect(regions.regionCellCounts[left.regionId]).toBe(7 * n);
+    expect(regions.regionCellCounts[right.regionId]).toBe(7 * n);
+
+    // Under periodic X, the two sides wrap around and merge back into a single connected region
+    const periodicX = computeFluidRegions(solid, n, 'periodic', 'walled');
+    expect(periodicX.numRegions).toBe(1);
+  });
+
+  it('distinguishes a sealed interior box (closed) from an open outer channel (with outflow)', () => {
+    const n = 16;
+    const solid = new Float32Array(n * n);
+    for (let k = 4; k <= 11; k++) {
+      solid[idx(k, 4, n)] = 1;
+      solid[idx(k, 11, n)] = 1;
+      solid[idx(4, k, n)] = 1;
+      solid[idx(11, k, n)] = 1;
+    }
+    const regions = computeFluidRegions(solid, n, 'inflow', 'walled');
+    expect(regions.numRegions).toBe(2);
+    const inside = findDropFluidRegion(regions, n, 0.5, 0.5, 0.05, 'inflow', 'walled');
+    const outside = findDropFluidRegion(regions, n, 0.1, 0.5, 0.05, 'inflow', 'walled');
+    expect(inside.regionId).not.toBe(outside.regionId);
+    expect(inside.isClosed).toBe(true);
+    expect(outside.isClosed).toBe(false);
+    expect(regions.regionCellCounts[inside.regionId]).toBe(36);
+  });
+
+  it('falls back to nearest fluid cell on solid edge and returns regionId 0 deep inside solid', () => {
+    const n = 32;
+    const solid = new Float32Array(n * n);
+    // Solid block spanning i in [10..22], j in [10..22]
+    for (let j = 10; j <= 22; j++) {
+      for (let i = 10; i <= 22; i++) {
+        solid[idx(i, j, n)] = 1;
+      }
+    }
+    const regions = computeFluidRegions(solid, n, 'walled', 'walled');
+    expect(regions.numRegions).toBe(1);
+
+    // Dead center of thick solid block -> no fluid within 0.4 * radius
+    const deep = findDropFluidRegion(regions, n, 0.5, 0.5, 0.05, 'walled', 'walled');
+    expect(deep.regionId).toBe(0);
+
+    // Just inside solid border (i=10, j=16) -> snaps to adjacent fluid region 1
+    const edge = findDropFluidRegion(regions, n, 10.5 / n, 16.5 / n, 0.08, 'walled', 'walled');
+    expect(edge.regionId).toBe(1);
+    expect(edge.isClosed).toBe(true);
   });
 });

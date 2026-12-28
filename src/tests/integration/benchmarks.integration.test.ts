@@ -529,7 +529,7 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
 
       await sharedPage.mouse.move(...pt(0.25, 0.5));
       await sharedPage.mouse.down();
-      await sharedPage.waitForTimeout(40);
+      await sharedPage.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
       const stepStart = await sharedPage.evaluate(async () => (await window.__marbling!.getMetrics()).step);
 
       for (let k = 1; k <= 40; k++) {
@@ -537,7 +537,10 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
         const u = 0.5 + 0.22 * Math.cos(angle);
         const v = 0.5 + 0.22 * Math.sin(angle);
         await sharedPage.mouse.move(...pt(u, v));
-        await sharedPage.waitForTimeout(40);
+        // Pace pointer moves on real browser animation frames (no wall-clock timer sleep)
+        await sharedPage.evaluate(
+          () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+        );
       }
 
       const during = await sharedPage.evaluate(async () => {

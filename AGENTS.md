@@ -63,7 +63,7 @@ marbling/
 1. **Strict `src/sim/` vs. `src/ui/` decoupling:** All simulation state, stepping, recipes, presets, and metrics live in `src/sim/`. The UI (`src/ui/`) only reads state and calls engine methods so headless scripts and `window.__marbling` drive the exact same codepath.
 2. **Storage buffers everywhere for simulation grids:** Do **not** rely on `float32-filterable` textures or `rgba32float` read-write storage textures. Use `storage` buffers (`array<f32>`, `array<vec2f>`, `array<vec4f>`) with explicit indexing and manual bilinear/bicubic interpolation in WGSL (staying within the default 8-storage-buffer-per-stage WebGPU limit). Only use `GPUTexture` for final canvas/PNG presentation.
 3. **MAC staggered grid dimensions** (for a cell-centered grid of size `N × N`, power-of-two `N`):
-   - Cell centers (`p`, `div`, `rhs`, `solid`, `vort`): `N × N`, cell `(i, j)` center is at `(i + 0.5, j + 0.5)` in grid units.
+   - Cell centers (`p`, `div`, `rhs`, `solid`, `vort`, `cellRegion`): `N × N`, cell `(i, j)` center is at `(i + 0.5, j + 0.5)` in grid units (`cellRegion` labels 4-connected fluid components for per-region divergent-Poisson physics drops and blocked-inflow compatibility).
    - Decoupled 8-channel ink thicknesses & bidirectional flow maps (`dye`, `dyeInit`, `dyeBase`, `psi`, `phi`, `phiBase`, `cellEpoch`): `M × M` at `inkRes` (default `1024`, selectable `64..2048`), owned by `FlowMapSystem` (`src/sim/flowMap.ts`). Each ink buffer packs 8 pigment thickness channels $(h_0,\dots,h_7)$ as `2 × vec4f` (`cells * 2` elements) inside one `StorageBuffer` to stay strictly `<= 8` storage buffers per shader stage. `psi` and `phi` store continuous normalized displacements `psi(x) - x` and `phi(x) - x` in `[0, 1]` tray units.
    - Horizontal velocity `u` (vertical faces): `(N + 1) × N`, face `(i, j)` sits at `(i, j + 0.5)`.
      - Under `Periodic` X: `u[N, j] == u[0, j]` (wrap index `i % N` for interior logic, keep `(N+1)` layout uniform across boundary modes so shaders stay unified).
@@ -74,6 +74,7 @@ marbling/
 4. **Power-of-two `simRes` and `inkRes`:** Geometric Multigrid halves `N → N/2 → ... → 4`. Keep `simRes` in `{64, 128, 256, 512, 1024}` and decoupled `inkRes` in `{64, 128, 256, 512, 1024, 2048}` (tiled in `16 × 16` blocks for per-tile distortion reduction & local reinit).
 5. **WGSL uniform alignment:** Always pad uniform structs to 16-byte boundaries (`vec4` / explicit `u32`/`f32` padding) and verify byte offsets match `ArrayBuffer` views in TypeScript.
 6. **Zero silent GPU failures:** Every shader module is compiled through `gpu/context.ts` which logs `getCompilationInfo()` diagnostics, and pipelines/dispatches capture `pushErrorScope` + `uncapturederror` into `window.__marbling.getErrors()`.
+7. **Zero wall-clock timers in tests:** Never use `waitForTimeout`, `setTimeout`, or `setInterval` in `src/tests/`. Wait deterministically via `page.waitForFunction(...)`, `requestAnimationFrame` layout/drag pacing, or `window.__marbling` calls (`getMetrics()` / `readField()`, which automatically drain queued interactive ops).
 
 ---
 
