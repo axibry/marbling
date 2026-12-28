@@ -674,6 +674,7 @@ export class SimulationEngine {
     const prevViscosity = this.config.viscosity;
     const prevBuoyancy = this.config.buoyancy;
     const prevWallSlip = this.config.wallSlip;
+    const prevLfmWindow = this.config.lfmWindow;
 
     if (patch.preset !== undefined && patch.preset !== prevPreset) {
       const defaults = getDefaultBoundaryModes(patch.preset);
@@ -716,7 +717,7 @@ export class SimulationEngine {
         this.config.viscosity !== prevViscosity ||
         this.config.buoyancy !== prevBuoyancy ||
         this.config.wallSlip !== prevWallSlip;
-      const windowShrunk = this.config.lfmWindow < this.flowMap.currentWindowLen;
+      const windowShrunk = this.config.lfmWindow < prevLfmWindow;
 
       if (bcChanged || inflowChanged) {
         if (bcChanged) {
@@ -725,7 +726,7 @@ export class SimulationEngine {
         const encoder = this.gpu.device.createCommandEncoder({ label: 'config:bc-reproject' });
         this.encodeBoundaryAndProject(encoder);
         this.flowMap.resetVelocityWindow(encoder, this.grid);
-        if (bcChanged || (advectionChanged && this.config.advectionMode === 'lfm')) {
+        if (bcChanged || advectionChanged) {
           this.flowMap.resetInkMaps(encoder, true, false);
         }
         this.gpu.device.queue.submit([encoder.finish()]);
@@ -733,7 +734,7 @@ export class SimulationEngine {
       } else if (advectionChanged || windowShrunk || physicsChanged) {
         const encoder = this.gpu.device.createCommandEncoder({ label: 'config:flowmap-reset' });
         this.flowMap.resetVelocityWindow(encoder, this.grid);
-        if (advectionChanged && this.config.advectionMode === 'lfm') {
+        if (advectionChanged) {
           this.flowMap.resetInkMaps(encoder, true, false);
         }
         this.gpu.device.queue.submit([encoder.finish()]);
@@ -1271,27 +1272,35 @@ export class SimulationEngine {
     const hasViscosity = this.config.viscosity > 1e-9;
 
     if (this.config.advectionMode === 'lfm') {
+      // Prepare shared full-step LFM uniform once for this command encoder
+      this.flowMap.prepareLfmStepUniform(this.config, dt);
+
       // 1. Midpoint velocity predictor u^k -> u^{k+1/2} (RK2 SL half-step + half buoyancy + MGPCG)
       this.encodeSemiLagrangianVelAdvect(encoder, this.simParamsHalfBuf);
       if (hasBuoyancy) {
         this.flowMap.encodeBuoyancy(encoder, this.grid, this.config, dt * 0.5, true);
       }
       this.encodeBoundaryAndProject(encoder, Math.min(this.config.mgpcgIters, 6), 0);
-      const slot = this.flowMap.storeMidpointVelocity(encoder, this.grid, dt);
+      this.flowMap.storeMidpointVelocity(encoder, this.grid);
 
-      // 2. Coupled RK4 backward flow-map + Jacobian covector pullback through velocity ring buffer
-      this.flowMap.encodeLfmVelocityPullback(encoder, this.grid, this.config, dt);
+      // 2. Coupled RK4 backward flow-map + pure SL(2) Jacobian covector pullback through velocity ring
+      this.flowMap.encodeLfmVelocityPullback(encoder, this.grid);
 
-      // 3. Apply non-gradient external/viscous impulses and record Duhamel delta into ring buffer
-      if (hasBuoyancy || hasViscosity) {
+      // 3. Apply non-gradient external/viscous impulses and record Duhamel delta into ring buffer.
+      // When viscosity is active, project m = u + grad(q) to divergence-free u* BEFORE implicit
+      // diffusion so wall/obstacle Laplacian stencils never diffuse the multi-step Bernoulli potential grad(q).
+      if (hasViscosity) {
+        this.encodeBoundaryAndProject(encoder, this.config.mgpcgIters, 0);
         this.flowMap.encodeSnapshotPreDelta(encoder, this.grid);
         if (hasBuoyancy) {
           this.flowMap.encodeBuoyancy(encoder, this.grid, this.config, dt, false);
         }
-        if (hasViscosity) {
-          this.encodeViscosity(encoder);
-        }
-        this.flowMap.encodeRecordDelta(encoder, this.grid, this.config, slot, dt);
+        this.encodeViscosity(encoder);
+        this.flowMap.encodeRecordDelta(encoder, this.grid);
+      } else if (hasBuoyancy) {
+        this.flowMap.encodeSnapshotPreDelta(encoder, this.grid);
+        this.flowMap.encodeBuoyancy(encoder, this.grid, this.config, dt, false);
+        this.flowMap.encodeRecordDelta(encoder, this.grid);
       }
 
       // 4. Boundary enforcement + MGPCG pressure projection + 2-iter polish + divergence/vorticity
@@ -1301,8 +1310,8 @@ export class SimulationEngine {
         this.config.mgpcgIters >= 6 ? 2 : 0,
       );
 
-      // 5. Reset LFM window once ring reaches configured lfmWindow length
-      this.flowMap.maybeResetWindowAfterStep(encoder, this.grid, this.config.lfmWindow);
+      // 5. GPU-resident adaptive velocity-window reset (when activeLen >= lfmWindow or peak ||J||_F^2 > threshold)
+      this.flowMap.maybeResetWindowAfterStep(encoder, this.grid);
 
       // 6. Decoupled inkRes bidirectional flow maps + clamped Catmull-Rom + adaptive tile/global reinit
       this.flowMap.encodeInkStep(encoder, this.grid, this.config, dt);
@@ -1364,6 +1373,15 @@ export class SimulationEngine {
    * Synchronous non-blocking single frame submit for the interactive rAF loop.
    */
   submitInteractiveStep(): void {
+    if (this.pendingObstacleFinalize) {
+      void this.runExclusive(async () => {
+        if (this.pendingObstacleFinalize) {
+          await this.finalizeObstacleUnlocked();
+          await this.gpu.device.queue.onSubmittedWorkDone();
+        }
+      });
+      return;
+    }
     const dt = this.config.dt;
     const encoder = this.gpu.device.createCommandEncoder({ label: `frame:${this.stepCount}` });
     this.encodeStep(encoder, dt);
@@ -1471,6 +1489,7 @@ export class SimulationEngine {
     this.solver.markSolidDirty();
     this.encodeBoundaryAndProject(encoder);
     this.flowMap.resetVelocityWindow(encoder, this.grid);
+    this.flowMap.resetInkMaps(encoder, true, false);
     this.pendingVelWindowReset = false;
     this.gpu.device.queue.submit([encoder.finish()]);
   }
@@ -1640,6 +1659,7 @@ export class SimulationEngine {
           this.solver.markSolidDirty();
           this.encodeBoundaryAndProject(encoder);
           this.flowMap.resetVelocityWindow(encoder, this.grid);
+          this.flowMap.resetInkMaps(encoder, true, false);
           this.pendingVelWindowReset = false;
           this.gpu.device.queue.submit([encoder.finish()]);
         }

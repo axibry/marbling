@@ -231,7 +231,11 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let prev = trace_rk4_tray(pos, -params.dt);
 
-  // Check active inflow boundary crossing
+  let perX = params.bcX == 0u;
+  let perY = params.bcY == 0u;
+
+  // Check direct active inflow boundary crossing; store continuous displacement d_psi = entry - pos
+  // so periodic tangential advection, Show Disp, and readField('psi') stay smooth and physically exact.
   let n = params.simRes;
   let nf = f32(n);
   let crossX = params.bcX == 2u && prev.x < 0.0;
@@ -243,7 +247,8 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pyCross = mix(pos.y, prev.y, clamp(txCross, 0.0, 1.0));
     let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
     if (inflowMask[jRow] > 0.5) {
-      map_out[cid] = vec2<f32>(pyCross, 0.0);
+      let entryY = select(clamp(pyCross, 0.0, 1.0), pyCross, perY);
+      map_out[cid] = vec2<f32>(-pos.x, entryY - pos.y);
       epoch_out[cid] = INFLOW_EPOCH_BIT | 0u;
       return;
     }
@@ -252,7 +257,8 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pxCross = mix(pos.x, prev.x, clamp(tyCross, 0.0, 1.0));
     let iCol = inflow_edge_index(pxCross * nf, params.bcX, n);
     if (inflowMask[n + iCol] > 0.5) {
-      map_out[cid] = vec2<f32>(pxCross, 0.0);
+      let entryX = select(clamp(pxCross, 0.0, 1.0), pxCross, perX);
+      map_out[cid] = vec2<f32>(entryX - pos.x, -pos.y);
       epoch_out[cid] = INFLOW_EPOCH_BIT | 1u;
       return;
     }
@@ -261,14 +267,13 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pyCross = mix(pos.y, prev.y, clamp(txCross, 0.0, 1.0));
     let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
     if (inflowMask[jRow] > 0.5) {
-      map_out[cid] = vec2<f32>(pyCross, 0.0);
+      let entryY = select(clamp(pyCross, 0.0, 1.0), pyCross, perY);
+      map_out[cid] = vec2<f32>(-pos.x, entryY - pos.y);
       epoch_out[cid] = INFLOW_EPOCH_BIT | 0u;
       return;
     }
   }
 
-  let perX = params.bcX == 0u;
-  let perY = params.bcY == 0u;
   var prevClamped = prev;
   if (!perX) { prevClamped.x = clamp(prevClamped.x, 0.0, 1.0); }
   if (!perY) { prevClamped.y = clamp(prevClamped.y, 0.0, 1.0); }
@@ -293,43 +298,19 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let ni = select(ix0, ix1, tx >= 0.5);
   let nj = select(iy0, iy1, ty >= 0.5);
-  var nearId = idx_cell(ni, nj, m);
-  var refEpoch = epoch_in[nearId];
+  var refEpoch = epoch_in[idx_cell(ni, nj, m)];
   if (is_solid_ink_cell(ni, nj)) {
     if (!is_solid_ink_cell(ix0, iy0)) {
-      nearId = id00;
       refEpoch = epoch_in[id00];
     } else if (!is_solid_ink_cell(ix1, iy0)) {
-      nearId = id10;
       refEpoch = epoch_in[id10];
     } else if (!is_solid_ink_cell(ix0, iy1)) {
-      nearId = id01;
       refEpoch = epoch_in[id01];
     } else if (!is_solid_ink_cell(ix1, iy1)) {
-      nearId = id11;
       refEpoch = epoch_in[id11];
     } else {
       refEpoch = epoch_in[cid];
     }
-  }
-
-  // If the characteristic landed on an inflow-origin cell, carry forward the exact entry coordinate
-  if ((refEpoch & INFLOW_EPOCH_BIT) != 0u) {
-    var wSum = 0.0;
-    var coordAcc = 0.0;
-    let w00 = select(0.0, (1.0 - tx) * (1.0 - ty), epoch_in[id00] == refEpoch && !is_solid_ink_cell(ix0, iy0));
-    let w10 = select(0.0, tx * (1.0 - ty), epoch_in[id10] == refEpoch && !is_solid_ink_cell(ix1, iy0));
-    let w01 = select(0.0, (1.0 - tx) * ty, epoch_in[id01] == refEpoch && !is_solid_ink_cell(ix0, iy1));
-    let w11 = select(0.0, tx * ty, epoch_in[id11] == refEpoch && !is_solid_ink_cell(ix1, iy1));
-    wSum = w00 + w10 + w01 + w11;
-    if (wSum > 1e-6) {
-      coordAcc = (w00 * map_in[id00].x + w10 * map_in[id10].x + w01 * map_in[id01].x + w11 * map_in[id11].x) / wSum;
-    } else {
-      coordAcc = map_in[nearId].x;
-    }
-    map_out[cid] = vec2<f32>(coordAcc, 0.0);
-    epoch_out[cid] = refEpoch;
-    return;
   }
 
   var ix: array<u32, 4>;
@@ -350,6 +331,8 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let stepDisp = prevClamped - pos;
+  var dNew = map_in[cid];
+  var outEp = epoch_in[cid];
 
   if (canBicubic) {
     let wx = catmull_weights(tx);
@@ -371,25 +354,88 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
         wx.w * map_in[idx_cell(ix[3], iy[b], m)];
       acc += wy[b] * rowVal;
     }
-    map_out[cid] = stepDisp + clamp(acc, dMin, dMax);
-    epoch_out[cid] = refEpoch;
+    dNew = stepDisp + clamp(acc, dMin, dMax);
+    outEp = refEpoch;
+  } else {
+    // Fallback near solid obstacles or epoch boundaries: same-epoch non-solid bilinear
+    let w00 = select(0.0, (1.0 - tx) * (1.0 - ty), epoch_in[id00] == refEpoch && !is_solid_ink_cell(ix0, iy0));
+    let w10 = select(0.0, tx * (1.0 - ty), epoch_in[id10] == refEpoch && !is_solid_ink_cell(ix1, iy0));
+    let w01 = select(0.0, (1.0 - tx) * ty, epoch_in[id01] == refEpoch && !is_solid_ink_cell(ix0, iy1));
+    let w11 = select(0.0, tx * ty, epoch_in[id11] == refEpoch && !is_solid_ink_cell(ix1, iy1));
+    let wSum = w00 + w10 + w01 + w11;
+    if (wSum > 1e-6) {
+      let dInterp = (w00 * map_in[id00] + w10 * map_in[id10] + w01 * map_in[id01] + w11 * map_in[id11]) / wSum;
+      dNew = stepDisp + dInterp;
+      outEp = refEpoch;
+    }
+  }
+
+  // Inflow-origin cells keep exact normal displacement to the inflow plane (x=0 or y=0)
+  // while their tangential displacement advects smoothly across periodic seams.
+  if ((outEp & INFLOW_EPOCH_BIT) != 0u) {
+    if ((outEp & 1u) == 0u) {
+      dNew.x = -pos.x;
+      if (!perY) {
+        dNew.y = clamp(pos.y + dNew.y, 0.0, 1.0) - pos.y;
+      }
+    } else {
+      dNew.y = -pos.y;
+      if (!perX) {
+        dNew.x = clamp(pos.x + dNew.x, 0.0, 1.0) - pos.x;
+      }
+    }
+    map_out[cid] = dNew;
+    epoch_out[cid] = outEp;
     return;
   }
 
-  // Fallback near solid obstacles or epoch boundaries: same-epoch non-solid bilinear
-  let w00 = select(0.0, (1.0 - tx) * (1.0 - ty), epoch_in[id00] == refEpoch && !is_solid_ink_cell(ix0, iy0));
-  let w10 = select(0.0, tx * (1.0 - ty), epoch_in[id10] == refEpoch && !is_solid_ink_cell(ix1, iy0));
-  let w01 = select(0.0, (1.0 - tx) * ty, epoch_in[id01] == refEpoch && !is_solid_ink_cell(ix0, iy1));
-  let w11 = select(0.0, tx * ty, epoch_in[id11] == refEpoch && !is_solid_ink_cell(ix1, iy1));
-  let wSum = w00 + w10 + w01 + w11;
-  if (wSum > 1e-6) {
-    let dInterp = (w00 * map_in[id00] + w10 * map_in[id10] + w01 * map_in[id01] + w11 * map_in[id11]) / wSum;
-    map_out[cid] = stepDisp + dInterp;
-    epoch_out[cid] = refEpoch;
-  } else {
-    map_out[cid] = map_in[cid];
-    epoch_out[cid] = epoch_in[cid];
+  // Detect accumulated sub-half-cell inflow entry when u*dt < 0.5/inkRes prevents single-step crossing
+  let src = pos + dNew;
+  let accCrossX = params.bcX == 2u && src.x <= 0.0;
+  let accCrossY = params.bcY == 2u && src.y <= 0.0;
+  let txAcc = select(2.0, clamp(prevClamped.x / max(prevClamped.x - src.x, 1e-6), 0.0, 1.0), accCrossX);
+  let tyAcc = select(2.0, clamp(prevClamped.y / max(prevClamped.y - src.y, 1e-6), 0.0, 1.0), accCrossY);
+
+  if (accCrossX && (!accCrossY || txAcc <= tyAcc)) {
+    let pyCross = mix(prevClamped.y, src.y, txAcc);
+    let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
+    if (inflowMask[jRow] > 0.5) {
+      let entryY = select(clamp(pyCross, 0.0, 1.0), pyCross, perY);
+      map_out[cid] = vec2<f32>(-pos.x, entryY - pos.y);
+      epoch_out[cid] = INFLOW_EPOCH_BIT | 0u;
+      return;
+    }
   }
+  if (accCrossY) {
+    let pxCross = mix(prevClamped.x, src.x, tyAcc);
+    let iCol = inflow_edge_index(pxCross * nf, params.bcX, n);
+    if (inflowMask[n + iCol] > 0.5) {
+      let entryX = select(clamp(pxCross, 0.0, 1.0), pxCross, perX);
+      map_out[cid] = vec2<f32>(entryX - pos.x, -pos.y);
+      epoch_out[cid] = INFLOW_EPOCH_BIT | 1u;
+      return;
+    }
+  }
+  if (accCrossX && accCrossY && tyAcc < txAcc) {
+    let pyCross = mix(prevClamped.y, src.y, txAcc);
+    let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
+    if (inflowMask[jRow] > 0.5) {
+      let entryY = select(clamp(pyCross, 0.0, 1.0), pyCross, perY);
+      map_out[cid] = vec2<f32>(-pos.x, entryY - pos.y);
+      epoch_out[cid] = INFLOW_EPOCH_BIT | 0u;
+      return;
+    }
+  }
+
+  // Clamp non-periodic backward coordinates to [0, 1] so walled/outflow suction never drifts unboundedly
+  if (!perX) {
+    dNew.x = clamp(pos.x + dNew.x, 0.0, 1.0) - pos.x;
+  }
+  if (!perY) {
+    dNew.y = clamp(pos.y + dNew.y, 0.0, 1.0) - pos.y;
+  }
+  map_out[cid] = dNew;
+  epoch_out[cid] = outEp;
 }
 
 // Purely Lagrangian RK4 forward update of d_phi(x) = phi(x) - x (zero map interpolation blur!)
@@ -459,7 +505,8 @@ fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   if ((ep & INFLOW_EPOCH_BIT) != 0u) {
     let isYAxis = (ep & 1u) != 0u;
     let perTangential = select(params.bcY == 0u, params.bcX == 0u, isYAxis);
-    dye_out[cid] = inflow_band_dye(d.x, perTangential);
+    let entryCoord = select(pos.y + d.y, pos.x + d.x, isYAxis);
+    dye_out[cid] = inflow_band_dye(entryCoord, perTangential);
     return;
   }
 
@@ -628,9 +675,25 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
   let w01 = select((1.0 - tx) * ty, 0.0, is_solid_ink_cell(ix0, iy1));
   let w11 = select(tx * ty, 0.0, is_solid_ink_cell(ix1, iy1));
   let wSum = w00 + w10 + w01 + w11;
-  if (wSum <= 1e-6) {
-    dye_out[cid] = selfDye;
-    return;
+  var sampled = selfDye;
+  if (wSum > 1e-6) {
+    sampled = (dye_in[id00] * w00 + dye_in[id10] * w10 + dye_in[id01] * w01 + dye_in[id11] * w11) / wSum;
   }
-  dye_out[cid] = (dye_in[id00] * w00 + dye_in[id10] * w10 + dye_in[id01] * w01 + dye_in[id11] * w11) / wSum;
+
+  // Linearly interpolate against the Dirichlet inflow plane x=0 / y=0 when prev lies in the
+  // sub-half-cell boundary strip [0, 0.5/inkRes), preventing inflow stall when u*dt < 0.5/inkRes.
+  let halfCell = 0.5 / mf;
+  let nearX = params.bcX == 2u && prev.x >= 0.0 && prev.x < halfCell &&
+    inflowMask[inflow_edge_index(prev.y * nf, params.bcY, n)] > 0.5;
+  let nearY = params.bcY == 2u && prev.y >= 0.0 && prev.y < halfCell &&
+    inflowMask[n + inflow_edge_index(prev.x * nf, params.bcX, n)] > 0.5;
+  if (nearX && (!nearY || prev.x <= prev.y)) {
+    let alpha = clamp(prev.x * mf * 2.0, 0.0, 1.0);
+    sampled = mix(inflow_band_dye(prev.y, perY), sampled, alpha);
+  } else if (nearY) {
+    let alpha = clamp(prev.y * mf * 2.0, 0.0, 1.0);
+    sampled = mix(inflow_band_dye(prev.x, perX), sampled, alpha);
+  }
+
+  dye_out[cid] = sampled;
 }

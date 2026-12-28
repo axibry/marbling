@@ -9,6 +9,7 @@ import inkFlowMapWgsl from './shaders/ink_flow_map.wgsl?raw';
 import inkReinitWgsl from './shaders/ink_reinit.wgsl?raw';
 
 export const MAX_LFM_WINDOW = 16;
+export const VEL_STRETCH_THRESHOLD = 3.8;
 
 export interface InkMapStats {
   maxMapDistortion: number;
@@ -19,9 +20,10 @@ export interface InkMapStats {
 
 /**
  * Manages Milestone 2 GPU resources and compute passes:
- * - Covector / Leapfrog Flow-Map (LFM) velocity ring buffer (Nabizadeh et al. 2022; Sun et al. 2025)
+ * - Covector / Leapfrog Flow-Map (LFM) velocity ring buffer with GPU-resident adaptive stretch reset
+ *   (Nabizadeh et al. 2022; Sun et al. 2025)
  * - Decoupled high-resolution (`inkRes`) bidirectional ink flow maps (Qu et al. 2019 BiMocq2)
- * - Per-tile local reinitialization with dependency closure (Narita & Ando 2022)
+ * - Per-tile local reinitialization with race-free dependency closure (Narita & Ando 2022)
  * - Boussinesq vertical buoyancy coupling from `dye.a`
  */
 export class FlowMapSystem {
@@ -30,15 +32,14 @@ export class FlowMapSystem {
   private simRes: SimRes;
   private _inkRes: InkRes;
 
-  // Velocity ring buffers at simRes (capacity MAX_LFM_WINDOW)
-  private uBase: StorageBuffer;
-  private vBase: StorageBuffer;
+  // Velocity ring buffers at simRes: uRing/vRing hold MAX_LFM_WINDOW + 1 slots (slot 16 = uBase/vBase)
   private uRing: StorageBuffer;
   private vRing: StorageBuffer;
   private duRing: StorageBuffer;
   private dvRing: StorageBuffer;
   private uPreDelta: StorageBuffer;
   private vPreDelta: StorageBuffer;
+  private readonly ringMeta: StorageBuffer;
 
   // Decoupled ink & flow-map buffers at inkRes
   private _dye: PingPongBuffer;
@@ -51,11 +52,6 @@ export class FlowMapSystem {
   private tileReinit: StorageBuffer;
   private mapStats: StorageBuffer;
 
-  // LFM window state
-  private windowLen = 0;
-  private readonly dts = new Float32Array(MAX_LFM_WINDOW);
-  private readonly hasDelta = new Uint32Array(MAX_LFM_WINDOW);
-
   // Ink flow-map state
   private nextEpoch = 1;
   private inkMapsIdentity = true;
@@ -65,14 +61,13 @@ export class FlowMapSystem {
   private readonly lfmMidBuoyUniform: UniformBuffer;
   private readonly lfmFullBuoyUniform: UniformBuffer;
   private readonly lfmAdvectUniform: UniformBuffer;
-  private readonly lfmDeltaUniform: UniformBuffer;
   private readonly inkMapUniform: UniformBuffer;
   private readonly inkReinitUniform: UniformBuffer;
   private readonly inkReinitOddUniform: UniformBuffer;
   private readonly inkReinitVerifyUniform: UniformBuffer;
   private readonly inkReinitSlUniform: UniformBuffer;
 
-  private readonly lfmData = new ArrayBuffer(176);
+  private readonly lfmData = new ArrayBuffer(64);
   private readonly lfmU32 = new Uint32Array(this.lfmData);
   private readonly lfmF32 = new Float32Array(this.lfmData);
 
@@ -81,7 +76,17 @@ export class FlowMapSystem {
   private readonly inkF32 = new Float32Array(this.inkData);
 
   private readonly lfmKernels: Record<
-    'lfm_advect_u' | 'lfm_advect_v' | 'apply_buoyancy_v' | 'record_delta_u' | 'record_delta_v',
+    | 'lfm_store_midpoint_u'
+    | 'lfm_store_midpoint_v'
+    | 'lfm_advance_slot'
+    | 'lfm_advect_u'
+    | 'lfm_advect_v'
+    | 'apply_buoyancy_v'
+    | 'record_delta_u'
+    | 'record_delta_v'
+    | 'lfm_check_vel_reset'
+    | 'lfm_maybe_copy_base_u'
+    | 'lfm_maybe_copy_base_v',
     ComputeKernel
   >;
   private readonly inkKernels: Record<
@@ -113,14 +118,13 @@ export class FlowMapSystem {
     this.reinitKernels = reinitKernels;
 
     const simBufs = this.allocateSimBuffers(simRes);
-    this.uBase = simBufs.uBase;
-    this.vBase = simBufs.vBase;
     this.uRing = simBufs.uRing;
     this.vRing = simBufs.vRing;
     this.duRing = simBufs.duRing;
     this.dvRing = simBufs.dvRing;
     this.uPreDelta = simBufs.uPreDelta;
     this.vPreDelta = simBufs.vPreDelta;
+    this.ringMeta = new StorageBuffer(gpu, 'lfm:ringMeta', 40, 4);
 
     const inkBufs = this.allocateInkBuffers(inkRes);
     this._dye = inkBufs.dye;
@@ -133,10 +137,9 @@ export class FlowMapSystem {
     this.tileReinit = inkBufs.tileReinit;
     this.mapStats = new StorageBuffer(gpu, 'flowmap:mapStats', 8, 4);
 
-    this.lfmMidBuoyUniform = new UniformBuffer(gpu, 'lfm:midBuoy', 176);
-    this.lfmFullBuoyUniform = new UniformBuffer(gpu, 'lfm:fullBuoy', 176);
-    this.lfmAdvectUniform = new UniformBuffer(gpu, 'lfm:advect', 176);
-    this.lfmDeltaUniform = new UniformBuffer(gpu, 'lfm:delta', 176);
+    this.lfmMidBuoyUniform = new UniformBuffer(gpu, 'lfm:midBuoy', 64);
+    this.lfmFullBuoyUniform = new UniformBuffer(gpu, 'lfm:fullBuoy', 64);
+    this.lfmAdvectUniform = new UniformBuffer(gpu, 'lfm:advect', 64);
     this.inkMapUniform = new UniformBuffer(gpu, 'ink:mapParams', 48);
     this.inkReinitUniform = new UniformBuffer(gpu, 'ink:reinitParams', 48);
     this.inkReinitOddUniform = new UniformBuffer(gpu, 'ink:reinitOddParams', 48);
@@ -147,11 +150,17 @@ export class FlowMapSystem {
   static async create(gpu: GpuContext, simRes: SimRes, inkRes: InkRes): Promise<FlowMapSystem> {
     const [lfmKernels, inkKernels, reinitKernels] = await Promise.all([
       ComputeKernel.createMany(gpu, 'lfm_velocity.wgsl', lfmVelocityWgsl, [
+        'lfm_store_midpoint_u',
+        'lfm_store_midpoint_v',
+        'lfm_advance_slot',
         'lfm_advect_u',
         'lfm_advect_v',
         'apply_buoyancy_v',
         'record_delta_u',
         'record_delta_v',
+        'lfm_check_vel_reset',
+        'lfm_maybe_copy_base_u',
+        'lfm_maybe_copy_base_v',
       ] as const),
       ComputeKernel.createMany(gpu, 'ink_flow_map.wgsl', inkFlowMapWgsl, [
         'ink_advect_psi',
@@ -194,10 +203,6 @@ export class FlowMapSystem {
     return Math.max(1, this._inkRes >> 4);
   }
 
-  get currentWindowLen(): number {
-    return this.windowLen;
-  }
-
   markInkNanDirty(): void {
     this.inkNanDirty = true;
   }
@@ -205,11 +210,10 @@ export class FlowMapSystem {
   private allocateSimBuffers(n: SimRes) {
     const uStride = (n + 1) * n;
     const vStride = n * (n + 1);
+    const totalSlots = MAX_LFM_WINDOW + 1; // slots 0..15 midpoints, slot 16 = uBase/vBase
     return {
-      uBase: new StorageBuffer(this.gpu, `lfm:uBase:${n}`, uStride, 4),
-      vBase: new StorageBuffer(this.gpu, `lfm:vBase:${n}`, vStride, 4),
-      uRing: new StorageBuffer(this.gpu, `lfm:uRing:${n}`, uStride * MAX_LFM_WINDOW, 4),
-      vRing: new StorageBuffer(this.gpu, `lfm:vRing:${n}`, vStride * MAX_LFM_WINDOW, 4),
+      uRing: new StorageBuffer(this.gpu, `lfm:uRing:${n}`, uStride * totalSlots, 4),
+      vRing: new StorageBuffer(this.gpu, `lfm:vRing:${n}`, vStride * totalSlots, 4),
       duRing: new StorageBuffer(this.gpu, `lfm:duRing:${n}`, uStride * MAX_LFM_WINDOW, 4),
       dvRing: new StorageBuffer(this.gpu, `lfm:dvRing:${n}`, vStride * MAX_LFM_WINDOW, 4),
       uPreDelta: new StorageBuffer(this.gpu, `lfm:uPreDelta:${n}`, uStride, 4),
@@ -235,8 +239,6 @@ export class FlowMapSystem {
 
   reallocateSim(newSimRes: SimRes): void {
     const old = [
-      this.uBase,
-      this.vBase,
       this.uRing,
       this.vRing,
       this.duRing,
@@ -246,17 +248,13 @@ export class FlowMapSystem {
     ];
     this.simRes = newSimRes;
     const next = this.allocateSimBuffers(newSimRes);
-    this.uBase = next.uBase;
-    this.vBase = next.vBase;
     this.uRing = next.uRing;
     this.vRing = next.vRing;
     this.duRing = next.duRing;
     this.dvRing = next.dvRing;
     this.uPreDelta = next.uPreDelta;
     this.vPreDelta = next.vPreDelta;
-    this.windowLen = 0;
-    this.dts.fill(0);
-    this.hasDelta.fill(0);
+    this.ringMeta.clear();
     this.clearBindCaches();
     for (const buf of old) buf.destroy();
   }
@@ -305,7 +303,6 @@ export class FlowMapSystem {
   private writeLfmUniform(
     target: UniformBuffer,
     cfg: SimConfig,
-    windowLenOrSlot: number,
     stepDt: number,
   ): void {
     const n = this.simRes;
@@ -313,7 +310,7 @@ export class FlowMapSystem {
     this.lfmU32[1] = boundaryModeToInt(cfg.bcX);
     this.lfmU32[2] = boundaryModeToInt(cfg.bcY);
     this.lfmU32[3] = cfg.wallSlip === 'no-slip' ? 1 : 0;
-    this.lfmU32[4] = windowLenOrSlot;
+    this.lfmU32[4] = Math.max(1, Math.min(MAX_LFM_WINDOW, Math.round(cfg.lfmWindow)));
     this.lfmU32[5] = (n + 1) * n;
     this.lfmU32[6] = n * (n + 1);
     this.lfmU32[7] = this._inkRes;
@@ -321,10 +318,10 @@ export class FlowMapSystem {
     this.lfmF32[9] = cfg.inflowSpeed;
     this.lfmF32[10] = cfg.buoyancy;
     this.lfmF32[11] = stepDt;
-    for (let k = 0; k < MAX_LFM_WINDOW; k++) {
-      this.lfmF32[12 + k] = this.dts[k];
-      this.lfmU32[28 + k] = this.hasDelta[k];
-    }
+    this.lfmF32[12] = VEL_STRETCH_THRESHOLD;
+    this.lfmU32[13] = 0;
+    this.lfmU32[14] = 0;
+    this.lfmU32[15] = 0;
     target.write(new Uint8Array(this.lfmData));
   }
 
@@ -362,20 +359,22 @@ export class FlowMapSystem {
   }
 
   /**
-   * Snapshots the current divergence-free grid velocity into the LFM window base
-   * and resets the ring buffer length to 0.
+   * Snapshots the current divergence-free grid velocity into slot 16 (`BASE_SLOT`) of `uRing/vRing`
+   * and resets GPU-resident `ringMeta` to empty (`activeLen = 0`).
    */
   resetVelocityWindow(encoder: GPUCommandEncoder, grid: MacGrid): void {
-    this.uBase.copyFrom(encoder, grid.u.read);
-    this.vBase.copyFrom(encoder, grid.v.read);
-    this.windowLen = 0;
-    this.dts.fill(0);
-    this.hasDelta.fill(0);
+    const n = grid.n;
+    const uBytes = (n + 1) * n * 4;
+    const vBytes = n * (n + 1) * 4;
+    encoder.copyBufferToBuffer(grid.u.read.buffer, 0, this.uRing.buffer, MAX_LFM_WINDOW * uBytes, uBytes);
+    encoder.copyBufferToBuffer(grid.v.read.buffer, 0, this.vRing.buffer, MAX_LFM_WINDOW * vBytes, vBytes);
+    this.ringMeta.clear(encoder);
   }
 
   /**
-   * Resets ink flow maps (`psi = 0, phi = 0, cellEpoch = 0, tileEpoch = 0`) and stats.
+   * Resets ink flow maps (`psi = 0, phi = 0, cellEpoch = 0, tileEpoch = 0`) and distortion stat.
    * When `copyDyeToInit` is true, copies `dye.read` into `dyeInit`.
+   * When `clearStats` is false, zeroes `maxDistBits` while preserving cumulative `inkReinitCount`.
    */
   resetInkMaps(encoder: GPUCommandEncoder, copyDyeToInit: boolean, clearStats = true): void {
     if (copyDyeToInit) {
@@ -389,6 +388,9 @@ export class FlowMapSystem {
     this.tileReinit.clear(encoder);
     if (clearStats) {
       this.mapStats.clear(encoder);
+    } else {
+      // Maps are now identity, so clear maxDistBits (word 0) while preserving cumulative reinitCount
+      encoder.clearBuffer(this.mapStats.buffer, 0, 4);
     }
     this.nextEpoch = 1;
     this.inkMapsIdentity = true;
@@ -414,6 +416,13 @@ export class FlowMapSystem {
   }
 
   /**
+   * Writes the shared full-step `lfmAdvectUniform` once at the start of an LFM step.
+   */
+  prepareLfmStepUniform(cfg: SimConfig, dt: number): void {
+    this.writeLfmUniform(this.lfmAdvectUniform, cfg, dt);
+  }
+
+  /**
    * Applies vertical Boussinesq buoyancy from `dye.a` to `grid.v.read`.
    * Uses `lfmMidBuoyUniform` when `isMidpoint === true` and `lfmFullBuoyUniform` otherwise.
    */
@@ -427,7 +436,7 @@ export class FlowMapSystem {
     if (Math.abs(cfg.buoyancy) <= 1e-9) return;
     const n = grid.n;
     const uniform = isMidpoint ? this.lfmMidBuoyUniform : this.lfmFullBuoyUniform;
-    this.writeLfmUniform(uniform, cfg, Math.max(1, this.windowLen), stepDt);
+    this.writeLfmUniform(uniform, cfg, stepDt);
     const pass = encoder.beginComputePass({ label: isMidpoint ? 'lfm:buoy-mid' : 'lfm:buoy-full' });
     this.lfmKernels.apply_buoyancy_v.dispatch2D(
       pass,
@@ -439,28 +448,42 @@ export class FlowMapSystem {
   }
 
   /**
-   * Copies the divergence-free midpoint velocity `u^{k+1/2}, v^{k+1/2}` into the next ring slot.
+   * Stores the divergence-free midpoint velocity `u^{k+1/2}, v^{k+1/2}` into `uRing/vRing[ringMeta.activeLen]`
+   * and advances `ringMeta.activeLen` on the GPU.
    */
-  storeMidpointVelocity(encoder: GPUCommandEncoder, grid: MacGrid, dt: number): number {
-    const slot = this.windowLen;
+  storeMidpointVelocity(encoder: GPUCommandEncoder, grid: MacGrid): void {
     const n = grid.n;
-    const uBytes = (n + 1) * n * 4;
-    const vBytes = n * (n + 1) * 4;
-    encoder.copyBufferToBuffer(grid.u.read.buffer, 0, this.uRing.buffer, slot * uBytes, uBytes);
-    encoder.copyBufferToBuffer(grid.v.read.buffer, 0, this.vRing.buffer, slot * vBytes, vBytes);
-    this.dts[slot] = dt;
-    this.hasDelta[slot] = 0;
-    this.windowLen = slot + 1;
-    return slot;
+    const uStride = (n + 1) * n;
+    const vStride = n * (n + 1);
+    const pass = encoder.beginComputePass({ label: 'lfm:store-mid' });
+    this.lfmKernels.lfm_store_midpoint_u.dispatch1D(
+      pass,
+      [this.lfmAdvectUniform, null, null, this.ringMeta, grid.u.read, null, null, null, this.uRing],
+      uStride,
+      256,
+    );
+    this.lfmKernels.lfm_store_midpoint_v.dispatch1D(
+      pass,
+      [this.lfmAdvectUniform, null, null, this.ringMeta, grid.v.read, null, null, null, this.vRing],
+      vStride,
+      256,
+    );
+    this.lfmKernels.lfm_advance_slot.dispatch1D(
+      pass,
+      [this.lfmAdvectUniform, null, null, this.ringMeta],
+      1,
+      1,
+    );
+    pass.end();
   }
 
   /**
-   * Performs coupled RK4 backward flow-map + Jacobian covector pullback through `uRing/vRing[0..windowLen-1]`,
-   * writing the advected covector velocity into `grid.u.write/v.write` and swapping `grid.u/v`.
+   * Performs coupled RK4 backward flow-map + pure SL(2) Jacobian covector pullback through
+   * `uRing/vRing[0..ringMeta.activeLen-1]`, writing into `grid.u.write/v.write`, swapping `grid.u/v`,
+   * and reducing peak `||J||_F^2` into `ringMeta.maxFrob2Bits`.
    */
-  encodeLfmVelocityPullback(encoder: GPUCommandEncoder, grid: MacGrid, cfg: SimConfig, dt: number): void {
+  encodeLfmVelocityPullback(encoder: GPUCommandEncoder, grid: MacGrid): void {
     const n = grid.n;
-    this.writeLfmUniform(this.lfmAdvectUniform, cfg, this.windowLen, dt);
     const pass = encoder.beginComputePass({ label: 'lfm:pullback-vel' });
     this.lfmKernels.lfm_advect_u.dispatch2D(
       pass,
@@ -468,8 +491,8 @@ export class FlowMapSystem {
         this.lfmAdvectUniform,
         this.uRing,
         this.vRing,
-        this.uBase,
-        this.vBase,
+        this.ringMeta,
+        null,
         this.duRing,
         this.dvRing,
         grid.solid,
@@ -484,8 +507,8 @@ export class FlowMapSystem {
         this.lfmAdvectUniform,
         this.uRing,
         this.vRing,
-        this.uBase,
-        this.vBase,
+        this.ringMeta,
+        null,
         this.duRing,
         this.dvRing,
         grid.solid,
@@ -509,37 +532,77 @@ export class FlowMapSystem {
   }
 
   /**
-   * Records `duRing[slot] = grid.u.read - uPreDelta` and `dvRing[slot] = grid.v.read - vPreDelta`.
+   * Records `duRing[slot] = grid.u.read - uPreDelta` and `dvRing[slot] = grid.v.read - vPreDelta`
+   * using the GPU-resident slot index `ringMeta.activeLen - 1`.
    */
-  encodeRecordDelta(encoder: GPUCommandEncoder, grid: MacGrid, cfg: SimConfig, slot: number, dt: number): void {
+  encodeRecordDelta(encoder: GPUCommandEncoder, grid: MacGrid): void {
     const n = grid.n;
     const uStride = (n + 1) * n;
     const vStride = n * (n + 1);
-    this.writeLfmUniform(this.lfmDeltaUniform, cfg, slot, dt);
     const pass = encoder.beginComputePass({ label: 'lfm:record-delta' });
     this.lfmKernels.record_delta_u.dispatch1D(
       pass,
-      [this.lfmDeltaUniform, null, null, grid.u.read, this.uPreDelta, null, null, null, this.duRing],
+      [
+        this.lfmAdvectUniform,
+        null,
+        null,
+        this.ringMeta,
+        grid.u.read,
+        this.uPreDelta,
+        null,
+        null,
+        this.duRing,
+      ],
       uStride,
       256,
     );
     this.lfmKernels.record_delta_v.dispatch1D(
       pass,
-      [this.lfmDeltaUniform, null, null, grid.v.read, this.vPreDelta, null, null, null, this.dvRing],
+      [
+        this.lfmAdvectUniform,
+        null,
+        null,
+        this.ringMeta,
+        grid.v.read,
+        this.vPreDelta,
+        null,
+        null,
+        this.dvRing,
+      ],
       vStride,
       256,
     );
     pass.end();
-    this.hasDelta[slot] = 1;
   }
 
   /**
-   * Resets the LFM velocity ring buffer window once it reaches `cfg.lfmWindow`.
+   * Adaptively resets the LFM velocity window on the GPU when `ringMeta.activeLen >= lfmWindow`
+   * OR peak Jacobian stretch `||J||_F^2 > VEL_STRETCH_THRESHOLD`, copying projected velocity into `BASE_SLOT`.
    */
-  maybeResetWindowAfterStep(encoder: GPUCommandEncoder, grid: MacGrid, lfmWindow: number): void {
-    if (this.windowLen >= Math.max(1, Math.min(MAX_LFM_WINDOW, lfmWindow))) {
-      this.resetVelocityWindow(encoder, grid);
-    }
+  maybeResetWindowAfterStep(encoder: GPUCommandEncoder, grid: MacGrid): void {
+    const n = grid.n;
+    const uStride = (n + 1) * n;
+    const vStride = n * (n + 1);
+    const pass = encoder.beginComputePass({ label: 'lfm:adaptive-vel-reset' });
+    this.lfmKernels.lfm_check_vel_reset.dispatch1D(
+      pass,
+      [this.lfmAdvectUniform, null, null, this.ringMeta],
+      1,
+      1,
+    );
+    this.lfmKernels.lfm_maybe_copy_base_u.dispatch1D(
+      pass,
+      [this.lfmAdvectUniform, null, null, this.ringMeta, grid.u.read, null, null, null, this.uRing],
+      uStride,
+      256,
+    );
+    this.lfmKernels.lfm_maybe_copy_base_v.dispatch1D(
+      pass,
+      [this.lfmAdvectUniform, null, null, this.ringMeta, grid.v.read, null, null, null, this.vRing],
+      vStride,
+      256,
+    );
+    pass.end();
   }
 
   /**
@@ -776,14 +839,13 @@ export class FlowMapSystem {
   }
 
   destroy(): void {
-    this.uBase.destroy();
-    this.vBase.destroy();
     this.uRing.destroy();
     this.vRing.destroy();
     this.duRing.destroy();
     this.dvRing.destroy();
     this.uPreDelta.destroy();
     this.vPreDelta.destroy();
+    this.ringMeta.destroy();
 
     this._dye.destroy();
     this._dyeInit.destroy();
@@ -798,7 +860,6 @@ export class FlowMapSystem {
     this.lfmMidBuoyUniform.destroy();
     this.lfmFullBuoyUniform.destroy();
     this.lfmAdvectUniform.destroy();
-    this.lfmDeltaUniform.destroy();
     this.inkMapUniform.destroy();
     this.inkReinitUniform.destroy();
     this.inkReinitOddUniform.destroy();

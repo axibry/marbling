@@ -39,9 +39,17 @@ describe('parseUrlState', () => {
     });
   });
 
+  it('accepts high reinitThreshold and negative buoyancy consistently with validateConfigPatch', () => {
+    const parsed = parseUrlState('?reinitThreshold=100&buoyancy=-1.5');
+    expect(parsed.configPatch).toEqual({
+      reinitThreshold: 100,
+      buoyancy: -1.5,
+    });
+  });
+
   it('ignores invalid or out-of-range parameters safely', () => {
     const parsed = parseUrlState(
-      '?preset=bogus&simRes=300&inkRes=999&advection=bogus&lfmWindow=99&reinitThreshold=-1&buoyancy=-2&bcX=nope&steps=-5&dt=99&view=nope',
+      '?preset=bogus&simRes=300&inkRes=999&advection=bogus&lfmWindow=99&reinitThreshold=-1&buoyancy=NaN&bcX=nope&steps=-5&dt=99&view=nope',
     );
     expect(parsed.configPatch).toEqual({});
     expect(parsed.bcOverride).toEqual({});

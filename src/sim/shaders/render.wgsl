@@ -218,13 +218,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     color = heat_cmap(logv * params.gain);
   } else {
     // Show Disp (viewMode == 5u): backward flow-map displacement d_psi(x) = psi(x) - x
+    // Zero-weight solid neighbors to prevent zero-displacement halo around obstacles
     let cm = cell_coords_res(uv, m);
     let tm = cell_frac_res(uv, m);
-    let d00 = psi_field[idx_cell(cm.x, cm.z, m)];
-    let d10 = psi_field[idx_cell(cm.y, cm.z, m)];
-    let d01 = psi_field[idx_cell(cm.x, cm.w, m)];
-    let d11 = psi_field[idx_cell(cm.y, cm.w, m)];
-    let dVal = mix(mix(d00, d10, tm.x), mix(d01, d11, tm.x), tm.y);
+    let id00 = idx_cell(cm.x, cm.z, m);
+    let id10 = idx_cell(cm.y, cm.z, m);
+    let id01 = idx_cell(cm.x, cm.w, m);
+    let id11 = idx_cell(cm.y, cm.w, m);
+    let w00 = select((1.0 - tm.x) * (1.0 - tm.y), 0.0, is_solid_ink(cm.x, cm.z, m));
+    let w10 = select(tm.x * (1.0 - tm.y), 0.0, is_solid_ink(cm.y, cm.z, m));
+    let w01 = select((1.0 - tm.x) * tm.y, 0.0, is_solid_ink(cm.x, cm.w, m));
+    let w11 = select(tm.x * tm.y, 0.0, is_solid_ink(cm.y, cm.w, m));
+    let wSum = w00 + w10 + w01 + w11;
+    var dVal: vec2<f32>;
+    if (wSum <= 1e-6) {
+      let im = min(u32(floor(uv.x * f32(m))), m - 1u);
+      let jm = min(u32(floor(uv.y * f32(m))), m - 1u);
+      dVal = psi_field[idx_cell(im, jm, m)];
+    } else {
+      dVal = (
+        psi_field[id00] * w00 +
+        psi_field[id10] * w10 +
+        psi_field[id01] * w01 +
+        psi_field[id11] * w11
+      ) / wSum;
+    }
     color = displacement_cmap(dVal, uv, params.gain);
   }
 

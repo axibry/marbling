@@ -402,4 +402,376 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  it('retains high energy & vorticity across lfmWindow = 1, 8, and 16 without clipping or blowup (C1)', async () => {
+    const res = await page.evaluate(async () => {
+      const runWindow = async (lfmWindow: number) => {
+        const m0 = await window.__marbling!.runRecipe([
+          {
+            type: 'config',
+            patch: {
+              simRes: 64,
+              inkRes: 64,
+              advectionMode: 'lfm',
+              lfmWindow,
+              damping: 0,
+              viscosity: 0,
+              buoyancy: 0,
+              dt: 1 / 60,
+            },
+          },
+          { type: 'preset', name: 'vortex-pair' },
+        ]);
+        const mEnd = await window.__marbling!.step(40);
+        const vort = await window.__marbling!.readField('vort');
+        const peakVort = Math.max(...vort.map(Math.abs));
+        return {
+          keRatio: mEnd.kineticEnergy / m0.kineticEnergy,
+          enstRatio: mEnd.enstrophy / m0.enstrophy,
+          peakVort,
+          maxDiv: mEnd.maxDivergence,
+          maxSpeed: mEnd.maxSpeed,
+          nanCount: mEnd.nanCount,
+        };
+      };
+
+      const w1 = await runWindow(1);
+      const w8 = await runWindow(8);
+      const w16 = await runWindow(16);
+      return { w1, w8, w16 };
+    });
+
+    for (const [label, r] of Object.entries(res)) {
+      const limit = defaultMaxDivergenceLimit(64, r.maxSpeed);
+      expect(r.nanCount, `${label} nanCount`).toBe(0);
+      expect(r.maxDiv, `${label} maxDivergence`).toBeLessThanOrEqual(limit);
+      expect(r.keRatio, `${label} keRatio`).toBeGreaterThan(0.91);
+      expect(r.keRatio, `${label} keRatio upper bound`).toBeLessThan(1.05);
+      expect(r.enstRatio, `${label} enstRatio`).toBeGreaterThan(0.79);
+      expect(r.peakVort, `${label} peakVort`).toBeGreaterThan(40);
+    }
+    // K=8 and K=16 must stay tightly competitive with K=1 (never degrade due to premature rotation clipping)
+    expect(res.w8.keRatio).toBeGreaterThanOrEqual(res.w1.keRatio - 0.04);
+    expect(res.w16.keRatio).toBeGreaterThanOrEqual(res.w1.keRatio - 0.04);
+
+    expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  it('handles sub-half-cell inflow, periodic tangential seams, physical psi, and suction clamping (C2/C3/C4/M2)', async () => {
+    const res = await page.evaluate(async () => {
+      const measureInflow = async (advectionMode: 'lfm' | 'semi-lagrangian') => {
+        await window.__marbling!.runRecipe([
+          {
+            type: 'config',
+            patch: {
+              simRes: 64,
+              inkRes: 64,
+              advectionMode,
+              lfmWindow: 8,
+              bcX: 'walled',
+              bcY: 'periodic',
+              damping: 1e6,
+              viscosity: 0,
+              buoyancy: 0,
+              dt: 1 / 60,
+            },
+          },
+          { type: 'preset', name: 'swirl', keepBoundaries: true },
+          { type: 'step', count: 1 }, // quiesce swirl cleanly so inflow channel starts strictly uniform
+          {
+            type: 'config',
+            patch: {
+              bcX: 'inflow',
+              bcY: 'periodic',
+              inflowSpeed: 0.45, // u*dt = 0.0075 < 0.5/64 = 0.0078125 (sub-half-cell!)
+              damping: 0,
+            },
+          },
+          // Uniform dark dye so injected amber/blue inflow bands are unmistakable
+          { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, color: [0.05, 0.05, 0.05] },
+        ]);
+        const m = await window.__marbling!.step(40);
+        const dye = await window.__marbling!.readField('dye');
+        const psi = await window.__marbling!.readField('psi');
+        const M = 64;
+        // Sample column i = 4 (x ~ 0.07, well behind inflow front at x = 0.45 * 40/60 = 0.30)
+        // Band A (fract(8y) < 0.5): blue (0.11, 0.30, 0.48) at y ~ 0.031 (j = 2)
+        // Band B (fract(8y) >= 0.5): amber (0.93, 0.67, 0.28) at y ~ 0.094 (j = 6)
+        const col = 4;
+        const idxBlue = (2 * M + col) * 4;
+        const idxAmber = (6 * M + col) * 4;
+        const blueR = dye[idxBlue];
+        const blueB = dye[idxBlue + 2];
+        const amberR = dye[idxAmber];
+        const amberB = dye[idxAmber + 2];
+
+        // Check physical psi on inflow region (i = 4, pos.x = 4.5/64)
+        let maxPsiXErr = 0;
+        let maxSeamJumpY = 0;
+        if (advectionMode === 'lfm') {
+          const posX = (col + 0.5) / M;
+          for (let j = 0; j < M; j++) {
+            const pIdx = (j * M + col) * 2;
+            maxPsiXErr = Math.max(maxPsiXErr, Math.abs(psi[pIdx] + posX));
+          }
+          // Check continuity across periodic Y seam (j = 0 vs j = M - 1) in inflow columns
+          for (let i = 0; i < 12; i++) {
+            const topDy = psi[((M - 1) * M + i) * 2 + 1];
+            const botDy = psi[(0 * M + i) * 2 + 1];
+            maxSeamJumpY = Math.max(maxSeamJumpY, Math.abs(topDy - botDy));
+          }
+        }
+        return { m, blueR, blueB, amberR, amberB, maxPsiXErr, maxSeamJumpY };
+      };
+
+      const lfmInflow = await measureInflow('lfm');
+      const slInflow = await measureInflow('semi-lagrangian');
+
+      // Also verify cross-seam vertical drift stays smooth across j=0 / j=M-1 under inflow + periodic Y
+      await window.__marbling!.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 64,
+            advectionMode: 'lfm',
+            bcX: 'inflow',
+            bcY: 'periodic',
+            inflowSpeed: 0.9,
+            damping: 0,
+            viscosity: 0,
+            buoyancy: 0,
+            dt: 1 / 60,
+          },
+        },
+        { type: 'preset', name: 'channel-obstacle', keepBoundaries: true },
+        { type: 'clear-obstacles' },
+        // Stir upward across the periodic Y seam near the inflow edge
+        { type: 'stir', x0: 0.15, y0: 0.9, x1: 0.15, y1: 1.1, radius: 0.12, strength: 1.8 },
+      ]);
+      const mSeam = await window.__marbling!.step(25);
+      const psiSeam = await window.__marbling!.readField('psi');
+      const M = 64;
+      let maxCrossSeamJump = 0;
+      for (let i = 1; i < 14; i++) {
+        const dyTop = psiSeam[((M - 1) * M + i) * 2 + 1];
+        const dyBot = psiSeam[(0 * M + i) * 2 + 1];
+        maxCrossSeamJump = Math.max(maxCrossSeamJump, Math.abs(dyTop - dyBot));
+      }
+
+      // M2: Verify outflow suction (inflowSpeed < 0) clamps x + psi.x <= 1.0
+      await window.__marbling!.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 64,
+            advectionMode: 'lfm',
+            bcX: 'inflow',
+            bcY: 'walled',
+            inflowSpeed: -0.6,
+            damping: 0,
+            viscosity: 0,
+            buoyancy: 0,
+            dt: 1 / 60,
+          },
+        },
+        { type: 'preset', name: 'channel-obstacle', keepBoundaries: true },
+        { type: 'clear-obstacles' },
+      ]);
+      const mSuction = await window.__marbling!.step(20);
+      const psiSuction = await window.__marbling!.readField('psi');
+      let maxSrcX = -Infinity;
+      let minSrcX = Infinity;
+      for (let j = 0; j < M; j++) {
+        for (let i = 0; i < M; i++) {
+          const x = (i + 0.5) / M;
+          const srcX = x + psiSuction[(j * M + i) * 2];
+          maxSrcX = Math.max(maxSrcX, srcX);
+          minSrcX = Math.min(minSrcX, srcX);
+        }
+      }
+
+      return { lfmInflow, slInflow, mSeam, maxCrossSeamJump, mSuction, maxSrcX, minSrcX };
+    });
+
+    // Both LFM and SL must inject crisp blue/amber bands even at sub-half-cell speed u*dt < 0.5/inkRes
+    expect(res.lfmInflow.m.nanCount).toBe(0);
+    expect(res.slInflow.m.nanCount).toBe(0);
+    expect(res.lfmInflow.amberR - res.lfmInflow.blueR).toBeGreaterThan(0.5);
+    expect(res.lfmInflow.blueB - res.lfmInflow.amberB).toBeGreaterThan(0.1);
+    expect(res.slInflow.amberR - res.slInflow.blueR).toBeGreaterThan(0.35);
+    expect(res.slInflow.blueB - res.slInflow.amberB).toBeGreaterThan(0.08);
+
+    // Unified displacement d_psi.x == -pos.x on inflow region (not overloaded [y, 0]) and seam-continuous
+    expect(res.lfmInflow.maxPsiXErr).toBeLessThan(1e-4);
+    expect(res.lfmInflow.maxSeamJumpY).toBeLessThan(0.02);
+    expect(res.mSeam.nanCount).toBe(0);
+    expect(res.maxCrossSeamJump).toBeLessThan(0.12);
+
+    // Outflow suction clamps source coordinates cleanly inside [0, 1]
+    expect(res.mSuction.nanCount).toBe(0);
+    expect(res.maxSrcX).toBeLessThanOrEqual(1.0 + 1e-4);
+    expect(res.minSrcX).toBeGreaterThanOrEqual(-1e-4);
+
+    expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  it('keeps ink maps consistent across obstacle edits, splats, advection toggles, and window shrinks (C5/M4/M5)', async () => {
+    const res = await page.evaluate(async () => {
+      await window.__marbling!.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 64,
+            advectionMode: 'lfm',
+            lfmWindow: 8,
+            reinitThreshold: 5.0,
+            damping: 0.01,
+            viscosity: 0,
+            buoyancy: 0,
+          },
+        },
+        { type: 'preset', name: 'swirl' },
+      ]);
+
+      await window.__marbling!.step(15);
+      // Paint obstacle mid-flow -> should bake ink maps cleanly (distortion == 0)
+      await window.__marbling!.applyOp({
+        type: 'set-obstacle',
+        x: 0.5,
+        y: 0.5,
+        radius: 0.14,
+        solid: true,
+      });
+      const mAfterPaint = await window.__marbling!.getMetrics();
+      await window.__marbling!.step(12);
+
+      // Clear obstacle mid-flow -> must bake ink maps so distortion does not spike
+      await window.__marbling!.applyOp({ type: 'clear-obstacles' });
+      const mAfterClear = await window.__marbling!.getMetrics();
+      const mAfterClearStep = await window.__marbling!.step(5);
+
+      // Splat dye after stepping -> immediately zeroes maxMapDistortion
+      await window.__marbling!.applyOp({
+        type: 'splat-dye',
+        x: 0.3,
+        y: 0.3,
+        radius: 0.08,
+        color: [0.9, 0.2, 0.1],
+      });
+      const mAfterSplat = await window.__marbling!.getMetrics();
+
+      // Advance so psi becomes non-zero, then switch to semi-lagrangian -> psi & distortion immediately zeroed
+      await window.__marbling!.step(8);
+      await window.__marbling!.setConfig({ advectionMode: 'semi-lagrangian' });
+      const mAfterSlSwitch = await window.__marbling!.getMetrics();
+      const psiAfterSlSwitch = await window.__marbling!.readField('psi');
+      let maxPsiAfterSl = 0;
+      for (let k = 0; k < psiAfterSlSwitch.length; k++) {
+        maxPsiAfterSl = Math.max(maxPsiAfterSl, Math.abs(psiAfterSlSwitch[k]));
+      }
+
+      // Switch back to lfm, step 4 frames with lfmWindow = 8, shrink lfmWindow to 4, step 4 more
+      await window.__marbling!.setConfig({ advectionMode: 'lfm', lfmWindow: 8 });
+      await window.__marbling!.step(4);
+      await window.__marbling!.setConfig({ lfmWindow: 4 });
+      const mAfterShrink = await window.__marbling!.step(4);
+
+      return {
+        mAfterPaint,
+        mAfterClear,
+        mAfterClearStep,
+        mAfterSplat,
+        mAfterSlSwitch,
+        maxPsiAfterSl,
+        mAfterShrink,
+      };
+    });
+
+    expect(res.mAfterPaint.maxMapDistortion).toBe(0);
+    expect(res.mAfterClear.maxMapDistortion).toBe(0);
+    expect(res.mAfterClearStep.nanCount).toBe(0);
+    expect(res.mAfterClearStep.maxMapDistortion).toBeLessThan(0.5);
+    expect(res.mAfterSplat.maxMapDistortion).toBe(0);
+    expect(res.mAfterSlSwitch.maxMapDistortion).toBe(0);
+    expect(res.maxPsiAfterSl).toBe(0);
+    expect(res.mAfterShrink.nanCount).toBe(0);
+    expect(res.mAfterShrink.maxDivergence).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(64, res.mAfterShrink.maxSpeed),
+    );
+
+    expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  it('matches walled no-slip viscous boundary layer closely between lfmWindow=1 and lfmWindow=8 (C6)', async () => {
+    const res = await page.evaluate(async () => {
+      const runVisc = async (lfmWindow: number) => {
+        await window.__marbling!.runRecipe([
+          {
+            type: 'config',
+            patch: {
+              simRes: 64,
+              inkRes: 64,
+              advectionMode: 'lfm',
+              lfmWindow,
+              bcX: 'walled',
+              bcY: 'walled',
+              wallSlip: 'no-slip',
+              viscosity: 0.01,
+              damping: 0,
+              buoyancy: 0,
+              dt: 1 / 60,
+            },
+          },
+          { type: 'preset', name: 'vortex-pair', keepBoundaries: true },
+        ]);
+        const m = await window.__marbling!.step(35);
+        const u = await window.__marbling!.readField('u');
+        const vort = await window.__marbling!.readField('vort');
+        const N = 64;
+        // Measure wall-adjacent row j = 0 speed & vorticity L2 norm
+        let wallUSq = 0;
+        let wallVortSq = 0;
+        for (let i = 0; i < N; i++) {
+          const ux = 0.5 * (u[0 * (N + 1) + i] + u[0 * (N + 1) + i + 1]);
+          wallUSq += ux * ux;
+          wallVortSq += vort[i] * vort[i];
+        }
+        return {
+          m,
+          wallURms: Math.sqrt(wallUSq / N),
+          wallVortRms: Math.sqrt(wallVortSq / N),
+        };
+      };
+
+      const w1 = await runVisc(1);
+      const w8 = await runVisc(8);
+      return { w1, w8 };
+    });
+
+    expect(res.w1.m.nanCount).toBe(0);
+    expect(res.w8.m.nanCount).toBe(0);
+    expect(res.w8.m.maxDivergence).toBeLessThanOrEqual(defaultMaxDivergenceLimit(64, res.w8.m.maxSpeed));
+
+    // Pre-viscosity projection prevents grad(q) boundary contamination; wall velocity & vorticity agree tightly
+    const uRelErr = Math.abs(res.w8.wallURms - res.w1.wallURms) / Math.max(res.w1.wallURms, 1e-6);
+    const vortRelErr = Math.abs(res.w8.wallVortRms - res.w1.wallVortRms) / Math.max(res.w1.wallVortRms, 1e-6);
+    const keRelErr =
+      Math.abs(res.w8.m.kineticEnergy - res.w1.m.kineticEnergy) / Math.max(res.w1.m.kineticEnergy, 1e-6);
+    expect(uRelErr).toBeLessThan(0.08);
+    expect(vortRelErr).toBeLessThan(0.08);
+    expect(keRelErr).toBeLessThan(0.08);
+
+    expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

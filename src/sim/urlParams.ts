@@ -56,7 +56,7 @@ export function parseUrlState(search: string): ParsedUrlState {
   }
 
   const reinitThreshold = parseNum(qs.get('reinitThreshold'));
-  if (reinitThreshold !== undefined && reinitThreshold > 0 && reinitThreshold <= 10) {
+  if (reinitThreshold !== undefined && reinitThreshold > 0) {
     configPatch.reinitThreshold = reinitThreshold;
   }
 
@@ -66,7 +66,7 @@ export function parseUrlState(search: string): ParsedUrlState {
   }
 
   const buoyancy = parseNum(qs.get('buoyancy'));
-  if (buoyancy !== undefined && buoyancy >= 0 && buoyancy <= 20) {
+  if (buoyancy !== undefined) {
     configPatch.buoyancy = buoyancy;
   }
 

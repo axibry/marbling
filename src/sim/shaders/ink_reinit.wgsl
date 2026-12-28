@@ -46,6 +46,7 @@ const INFLOW_EPOCH_BIT: u32 = 0x80000000u;
 var<workgroup> wg_maxErr: array<f32, 256>;
 var<workgroup> wg_nan: array<u32, 256>;
 var<workgroup> wg_dirtyTiles: array<u32, 256>;
+var<workgroup> wg_incomplete: array<u32, 256>;
 
 fn is_bad(val: f32) -> bool {
   return ((bitcast<u32>(val) >> 23u) & 0xffu) >= 190u;
@@ -187,8 +188,9 @@ fn measure_tile_distortion(
   }
 }
 
-// Pass 2 (run alternating passes: flags=0 (A->B), flags=1 (B->A), flags=0 (A->B), flags=3 (verify B->A)):
-// Propagates tile dirty bit across psi (including 4x4 Catmull-Rom 2-px halo) and phi references.
+// Pass 2 (run alternating passes: flags=0 (A->B), flags=1 (B->A), ..., flags=3 (verify B->A)):
+// Propagates tile dirty bit across exact point-to-tile psi and phi references; 4x4 Catmull-Rom
+// stencils in ink_reconstruct_dye are separately guarded against epoch mismatches via tileEpoch.
 // Alternating bit 0 and bit 1 ensures no workgroup ever reads a bit written by another workgroup
 // in the same dispatch (100% deterministic & mirror-symmetric across GPU schedules).
 // Bindings: 0, 2 (psi), 3 (phi), 4 (cellEpoch), 6 (tileReinit) (4 storage buffers)
@@ -268,8 +270,8 @@ fn finalize_tile_reinit(@builtin(local_invocation_id) lid: vec3<u32>) {
   }
 
   wg_maxErr[idx] = maxE;
-  // Pack dirtySum (low 16) and incomplete flag (bit 16) into wg_dirtyTiles
-  wg_dirtyTiles[idx] = dirtySum | (select(0u, 1u, incompleteSum > 0u) << 16u);
+  wg_dirtyTiles[idx] = dirtySum;
+  wg_incomplete[idx] = select(0u, 1u, incompleteSum > 0u);
   wg_nan[idx] = nanSum;
   workgroupBarrier();
 
@@ -277,11 +279,8 @@ fn finalize_tile_reinit(@builtin(local_invocation_id) lid: vec3<u32>) {
   while (stride > 0u) {
     if (idx < stride) {
       wg_maxErr[idx] = max(wg_maxErr[idx], wg_maxErr[idx + stride]);
-      let a = wg_dirtyTiles[idx];
-      let b = wg_dirtyTiles[idx + stride];
-      let dSum = (a & 0xffffu) + (b & 0xffffu);
-      let incFlag = (a | b) & 0x10000u;
-      wg_dirtyTiles[idx] = dSum | incFlag;
+      wg_dirtyTiles[idx] += wg_dirtyTiles[idx + stride];
+      wg_incomplete[idx] |= wg_incomplete[idx + stride];
       wg_nan[idx] += wg_nan[idx + stride];
     }
     workgroupBarrier();
@@ -298,8 +297,8 @@ fn finalize_tile_reinit(@builtin(local_invocation_id) lid: vec3<u32>) {
       mapStats.forceGlobal = 0u;
       return;
     }
-    let totalDirty = wg_dirtyTiles[0] & 0xffffu;
-    let closureIncomplete = (wg_dirtyTiles[0] & 0x10000u) != 0u;
+    let totalDirty = wg_dirtyTiles[0];
+    let closureIncomplete = wg_incomplete[0] != 0u;
     let forceGlob = select(
       0u,
       1u,

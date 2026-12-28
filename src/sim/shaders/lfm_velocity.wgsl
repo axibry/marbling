@@ -3,28 +3,42 @@
 // - Nabizadeh et al. (SIGGRAPH 2022), "Covector Fluids": m = T^T u_0(Psi) + Duhamel forcing
 // - Sun et al. (SIGGRAPH 2025), "Leapfrog Flow Maps": GPU velocity ring buffer + backward RK4
 
+const BASE_SLOT: u32 = 16u;
+
 struct LfmParams {
   n: u32,
   bcX: u32,
   bcY: u32,
   wallSlip: u32,
-  windowLen: u32,   // number of midpoint steps currently in ring [1..16] (or target slot for record_delta)
-  uStride: u32,     // (n + 1) * n
-  vStride: u32,     // n * (n + 1)
+  lfmWindow: u32,           // configured max window [1..16]
+  uStride: u32,             // (n + 1) * n
+  vStride: u32,             // n * (n + 1)
   inkRes: u32,
   damping: f32,
   inflowSpeed: f32,
   buoyancy: f32,
   stepDt: f32,
-  dts: array<vec4<f32>, 4>,       // chronological dt[0..15]
-  hasDelta: array<vec4<u32>, 4>,  // 1u if impulse delta duRing/dvRing[s] is non-zero
+  velStretchThreshold: f32, // adaptive max ||J||_F^2 window-reset threshold
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
+};
+
+struct RingMeta {
+  activeLen: u32,
+  maxFrob2Bits: atomic<u32>,
+  shouldReset: u32,
+  resetCount: u32,
+  dts: array<f32, 16>,
+  hasDelta: array<u32, 16>,
+  pad: array<u32, 4>,
 };
 
 @group(0) @binding(0) var<uniform> params: LfmParams;
-@group(0) @binding(1) var<storage, read> uRing: array<f32>;
-@group(0) @binding(2) var<storage, read> vRing: array<f32>;
-@group(0) @binding(3) var<storage, read> uBase: array<f32>;
-@group(0) @binding(4) var<storage, read> vBase: array<f32>;
+@group(0) @binding(1) var<storage, read> uRing: array<f32>;        // 17 slots: 0..15 midpoints, 16 = uBase
+@group(0) @binding(2) var<storage, read> vRing: array<f32>;        // 17 slots: 0..15 midpoints, 16 = vBase
+@group(0) @binding(3) var<storage, read_write> ringMeta: RingMeta;
+@group(0) @binding(4) var<storage, read> srcA: array<f32>;
 @group(0) @binding(5) var<storage, read> duRing: array<f32>;
 @group(0) @binding(6) var<storage, read> dvRing: array<f32>;
 @group(0) @binding(7) var<storage, read> solid: array<f32>;
@@ -60,18 +74,11 @@ fn idx_v(i: u32, j: u32, n: u32) -> u32 {
 }
 
 fn get_dt(k: u32) -> f32 {
-  return params.dts[k >> 2u][k & 3u];
+  return ringMeta.dts[k];
 }
 
 fn get_has_delta(k: u32) -> bool {
-  return params.hasDelta[k >> 2u][k & 3u] != 0u;
-}
-
-fn inflow_edge_index(p: f32, bc: u32, n: u32) -> u32 {
-  if (bc == 0u) {
-    return wrap_i(i32(floor(p)), i32(n));
-  }
-  return min(u32(max(floor(p), 0.0)), n - 1u);
+  return ringMeta.hasDelta[k] != 0u;
 }
 
 fn catmull_weights(t: f32) -> vec4<f32> {
@@ -317,6 +324,7 @@ fn sample_du_ring(slotBase: u32, px: f32, py: f32) -> f32 {
   var j0: u32;
   var j1: u32;
   var ty: f32;
+  var slipScale = 1.0;
   if (params.bcY == 0u) {
     fy = wrap_f(fy, nf);
     let fj = floor(fy);
@@ -324,6 +332,13 @@ fn sample_du_ring(slotBase: u32, px: f32, py: f32) -> f32 {
     j0 = wrap_i(i32(fj), ni);
     j1 = (j0 + 1u) % n;
   } else {
+    if (params.wallSlip == 1u && params.bcY == 1u) {
+      if (py < 0.5) {
+        slipScale = clamp(py * 2.0, 0.0, 1.0);
+      } else if (py > nf - 0.5) {
+        slipScale = clamp((nf - py) * 2.0, 0.0, 1.0);
+      }
+    }
     let fyc = clamp(fy, 0.0, nf - 1.0);
     let fj = min(floor(fyc), nf - 2.0);
     ty = fyc - fj;
@@ -332,7 +347,7 @@ fn sample_du_ring(slotBase: u32, px: f32, py: f32) -> f32 {
   }
   let a = mix(duRing[slotBase + idx_u(i0, j0, n)], duRing[slotBase + idx_u(i1, j0, n)], tx);
   let b = mix(duRing[slotBase + idx_u(i0, j1, n)], duRing[slotBase + idx_u(i1, j1, n)], tx);
-  return mix(a, b, ty);
+  return mix(a, b, ty) * slipScale;
 }
 
 fn sample_dv_ring(slotBase: u32, px: f32, py: f32) -> f32 {
@@ -343,6 +358,7 @@ fn sample_dv_ring(slotBase: u32, px: f32, py: f32) -> f32 {
   var i0: u32;
   var i1: u32;
   var tx: f32;
+  var slipScale = 1.0;
   if (params.bcX == 0u) {
     fx = wrap_f(fx, nf);
     let fi = floor(fx);
@@ -350,6 +366,13 @@ fn sample_dv_ring(slotBase: u32, px: f32, py: f32) -> f32 {
     i0 = wrap_i(i32(fi), ni);
     i1 = (i0 + 1u) % n;
   } else {
+    if (params.wallSlip == 1u && params.bcX == 1u) {
+      if (px < 0.5) {
+        slipScale = clamp(px * 2.0, 0.0, 1.0);
+      } else if (px > nf - 0.5) {
+        slipScale = clamp((nf - px) * 2.0, 0.0, 1.0);
+      }
+    }
     let fxc = clamp(fx, 0.0, nf - 1.0);
     let fi = min(floor(fxc), nf - 2.0);
     tx = fxc - fi;
@@ -374,14 +397,15 @@ fn sample_dv_ring(slotBase: u32, px: f32, py: f32) -> f32 {
   }
   let a = mix(dvRing[slotBase + idx_v(i0, j0, n)], dvRing[slotBase + idx_v(i1, j0, n)], tx);
   let b = mix(dvRing[slotBase + idx_v(i0, j1, n)], dvRing[slotBase + idx_v(i1, j1, n)], tx);
-  return mix(a, b, ty);
+  return mix(a, b, ty) * slipScale;
 }
 
-// Clamped Catmull-Rom bicubic sampling of uBase at grid coords (px, py)
+// Clamped Catmull-Rom bicubic sampling of uBase (uRing[BASE_SLOT]) at grid coords (px, py)
 fn sample_u_base_bicubic(px: f32, py: f32) -> f32 {
   let n = params.n;
   let nf = f32(n);
   let ni = i32(n);
+  let baseOff = BASE_SLOT * params.uStride;
 
   let perX = params.bcX == 0u;
   let perY = params.bcY == 0u;
@@ -414,31 +438,32 @@ fn sample_u_base_bicubic(px: f32, py: f32) -> f32 {
     iy[a] = resolve_i(j0 + a - 1, n, perY);
   }
 
-  let c00 = uBase[idx_u(ix[1], iy[1], n)];
-  let c10 = uBase[idx_u(ix[2], iy[1], n)];
-  let c01 = uBase[idx_u(ix[1], iy[2], n)];
-  let c11 = uBase[idx_u(ix[2], iy[2], n)];
+  let c00 = uRing[baseOff + idx_u(ix[1], iy[1], n)];
+  let c10 = uRing[baseOff + idx_u(ix[2], iy[1], n)];
+  let c01 = uRing[baseOff + idx_u(ix[1], iy[2], n)];
+  let c11 = uRing[baseOff + idx_u(ix[2], iy[2], n)];
   let cMin = min(min(c00, c10), min(c01, c11));
   let cMax = max(max(c00, c10), max(c01, c11));
 
   var val = 0.0;
   for (var b = 0; b < 4; b++) {
     let rowVal =
-      wx.x * uBase[idx_u(ix[0], iy[b], n)] +
-      wx.y * uBase[idx_u(ix[1], iy[b], n)] +
-      wx.z * uBase[idx_u(ix[2], iy[b], n)] +
-      wx.w * uBase[idx_u(ix[3], iy[b], n)];
+      wx.x * uRing[baseOff + idx_u(ix[0], iy[b], n)] +
+      wx.y * uRing[baseOff + idx_u(ix[1], iy[b], n)] +
+      wx.z * uRing[baseOff + idx_u(ix[2], iy[b], n)] +
+      wx.w * uRing[baseOff + idx_u(ix[3], iy[b], n)];
     val += wy[b] * rowVal;
   }
 
   return clamp(val, cMin, cMax) * slipScale;
 }
 
-// Clamped Catmull-Rom bicubic sampling of vBase at grid coords (px, py)
+// Clamped Catmull-Rom bicubic sampling of vBase (vRing[BASE_SLOT]) at grid coords (px, py)
 fn sample_v_base_bicubic(px: f32, py: f32) -> f32 {
   let n = params.n;
   let nf = f32(n);
   let ni = i32(n);
+  let baseOff = BASE_SLOT * params.vStride;
 
   let perX = params.bcX == 0u;
   let perY = params.bcY == 0u;
@@ -471,20 +496,20 @@ fn sample_v_base_bicubic(px: f32, py: f32) -> f32 {
     iy[a] = select(u32(clamp(yi, 0, ni)), wrap_i(yi, ni), perY);
   }
 
-  let c00 = vBase[idx_v(ix[1], iy[1], n)];
-  let c10 = vBase[idx_v(ix[2], iy[1], n)];
-  let c01 = vBase[idx_v(ix[1], iy[2], n)];
-  let c11 = vBase[idx_v(ix[2], iy[2], n)];
+  let c00 = vRing[baseOff + idx_v(ix[1], iy[1], n)];
+  let c10 = vRing[baseOff + idx_v(ix[2], iy[1], n)];
+  let c01 = vRing[baseOff + idx_v(ix[1], iy[2], n)];
+  let c11 = vRing[baseOff + idx_v(ix[2], iy[2], n)];
   let cMin = min(min(c00, c10), min(c01, c11));
   let cMax = max(max(c00, c10), max(c01, c11));
 
   var val = 0.0;
   for (var b = 0; b < 4; b++) {
     let rowVal =
-      wx.x * vBase[idx_v(ix[0], iy[b], n)] +
-      wx.y * vBase[idx_v(ix[1], iy[b], n)] +
-      wx.z * vBase[idx_v(ix[2], iy[b], n)] +
-      wx.w * vBase[idx_v(ix[3], iy[b], n)];
+      wx.x * vRing[baseOff + idx_v(ix[0], iy[b], n)] +
+      wx.y * vRing[baseOff + idx_v(ix[1], iy[b], n)] +
+      wx.z * vRing[baseOff + idx_v(ix[2], iy[b], n)] +
+      wx.w * vRing[baseOff + idx_v(ix[3], iy[b], n)];
     val += wy[b] * rowVal;
   }
 
@@ -500,33 +525,34 @@ fn mat2_mul_neg(G: vec4<f32>, J: vec4<f32>) -> vec4<f32> {
   );
 }
 
-fn safe_jacobian(J: vec4<f32>) -> vec4<f32> {
+fn project_sl2(J: vec4<f32>) -> vec4<f32> {
   let det = J.x * J.w - J.y * J.z;
-  // Exact closest pure rotation R in SO(2) via 2x2 polar decomposition:
-  // M = [[a+d, b-c], [c-b, a+d]], R = M / sqrt((a+d)^2 + (b-c)^2)
+  if (det > 0.25) {
+    return J * inverseSqrt(det);
+  }
   let cCos = J.x + J.w;
   let cSin = J.z - J.y;
   let rNorm = sqrt(max(cCos * cCos + cSin * cSin, 1e-8));
   let rc = cCos / rNorm;
   let rs = cSin / rNorm;
   let R = vec4<f32>(rc, -rs, rs, rc);
+  let blend = clamp(det * 4.0, 0.0, 1.0);
+  return mix(R, J * inverseSqrt(max(det, 0.25)), blend);
+}
 
-  // Smoothly project onto area-preserving SL(2) (det = 1)
-  var Jn: vec4<f32>;
-  if (det > 0.25) {
-    Jn = J * inverseSqrt(det);
-  } else {
-    let blend = clamp(det * 4.0, 0.0, 1.0);
-    Jn = mix(R, J * inverseSqrt(max(det, 0.25)), blend);
-  }
-
-  // Smoothly damp extreme sub-grid shear stretch (frob2 > 8.0, gamma > 2.45) toward closest pure rotation R
-  // while leaving all rotations (frob2 = 2) and physical moderate shear 100% exact in SL(2).
+fn safe_jacobian(J: vec4<f32>) -> vec4<f32> {
+  let Jn = project_sl2(J);
   let frob2 = dot(Jn, Jn);
-  if (frob2 <= 8.0) {
+  if (frob2 <= 16.0) {
     return Jn;
   }
-  let w = inverseSqrt(1.0 + (frob2 - 8.0) * 0.25);
+  let cCos = Jn.x + Jn.w;
+  let cSin = Jn.z - Jn.y;
+  let rNorm = sqrt(max(cCos * cCos + cSin * cSin, 1e-8));
+  let rc = cCos / rNorm;
+  let rs = cSin / rNorm;
+  let R = vec4<f32>(rc, -rs, rs, rc);
+  let w = inverseSqrt(1.0 + (frob2 - 16.0) * 0.125);
   let Jreg = mix(R, Jn, w);
   let detReg = Jreg.x * Jreg.w - Jreg.y * Jreg.z;
   return Jreg * inverseSqrt(max(detReg, 0.25));
@@ -552,18 +578,20 @@ fn clamp_domain(p: vec2<f32>) -> vec2<f32> {
   return out;
 }
 
-// Backward RK4 march through uRing/vRing[0..windowLen-1] with coupled Jacobian & Duhamel delta pullback.
-// Uses a 4-stage loop + analytic bilinear gradients (1 sampler call site instead of 40) to avoid SPIR-V
-// inlining blowup and reduce global memory bandwidth 5x.
-fn lfm_covector_pullback(pos: vec2<f32>) -> vec2<f32> {
+// Backward RK4 march through uRing/vRing[0..ringMeta.activeLen-1] with coupled SL(2) Jacobian & Duhamel pullback.
+// Returns vec3(m.x, m.y, peakFrob2) so workgroups can trigger adaptive velocity-window reinitialization
+// before ODE Jacobian stretch degrades discrete Kelvin circulation conservation.
+fn lfm_covector_pullback(pos: vec2<f32>) -> vec3<f32> {
   let nf = f32(params.n);
   let dampRate = max(params.damping, 0.0);
   var p = pos;
   var J = vec4<f32>(1.0, 0.0, 0.0, 1.0);
   var mAcc = vec2<f32>(0.0, 0.0);
   var elapsedT = 0.0;
+  var peakFrob2 = 2.0;
 
-  var s = i32(params.windowLen) - 1;
+  let activeLen = min(ringMeta.activeLen, BASE_SLOT);
+  var s = i32(activeLen) - 1;
   while (s >= 0) {
     let su = u32(s);
     let dt = get_dt(su);
@@ -582,7 +610,13 @@ fn lfm_covector_pullback(pos: vec2<f32>) -> vec2<f32> {
       let k = vec2<f32>(-uInfo.x, -vInfo.x);
       // Project centered velocity gradient onto exact trace-free (incompressible) part so det(J) stays 1
       let halfDiv = 0.5 * (uInfo.y + vInfo.z);
-      let G = vec4<f32>(uInfo.y - halfDiv, uInfo.z, vInfo.y, vInfo.z - halfDiv);
+      var G = vec4<f32>(uInfo.y - halfDiv, uInfo.z, vInfo.y, vInfo.z - halfDiv);
+      // Keep single-step Jacobian ODE strictly inside RK4's stability region (|G|*h <= 2.0 < 2.78)
+      // on stiff CFL > 1 obstacle corners without altering smooth flows (where |G|*h < 1.2).
+      let gStepNorm = length(G) * h;
+      if (gStepNorm > 2.0) {
+        G *= 2.0 / gStepNorm;
+      }
       let K = mat2_mul_neg(G, JStage);
       let rkW = select(2.0, 1.0, st == 0u || st == 3u);
       kSum += rkW * k;
@@ -597,22 +631,42 @@ fn lfm_covector_pullback(pos: vec2<f32>) -> vec2<f32> {
     let pRaw = p + (h / 6.0) * kSum;
     let JCand = J + (h / 6.0) * KSum;
 
-    let crossX = params.bcX == 2u && pRaw.x <= 0.0;
-    let crossY = params.bcY == 2u && pRaw.y <= 0.0;
-    if (crossX || crossY) {
-      let tx = select(2.0, clamp(p.x / max(p.x - pRaw.x, 1e-6), 0.0, 1.0), crossX);
-      let ty = select(2.0, clamp(p.y / max(p.y - pRaw.y, 1e-6), 0.0, 1.0), crossY);
-      let frac = min(tx, ty);
+    // Stop cleanly when backward trajectory crosses either the Dirichlet inflow plane (0)
+    // or the open ambient outflow plane (nf, under backflow/suction) at exact fractional time.
+    let crossInX = params.bcX == 2u && pRaw.x <= 0.0;
+    let crossInY = params.bcY == 2u && pRaw.y <= 0.0;
+    let crossOutX = params.bcX == 2u && pRaw.x >= nf;
+    let crossOutY = params.bcY == 2u && pRaw.y >= nf;
+    if (crossInX || crossInY || crossOutX || crossOutY) {
+      let txIn = select(2.0, clamp(p.x / max(p.x - pRaw.x, 1e-6), 0.0, 1.0), crossInX);
+      let tyIn = select(2.0, clamp(p.y / max(p.y - pRaw.y, 1e-6), 0.0, 1.0), crossInY);
+      let txOut = select(2.0, clamp((nf - p.x) / max(pRaw.x - p.x, 1e-6), 0.0, 1.0), crossOutX);
+      let tyOut = select(2.0, clamp((nf - p.y) / max(pRaw.y - p.y, 1e-6), 0.0, 1.0), crossOutY);
+      let tIn = min(txIn, tyIn);
+      let tOut = min(txOut, tyOut);
+      let frac = min(tIn, tOut);
       p = clamp_domain(mix(p, pRaw, frac));
-      J = safe_jacobian(mix(J, JCand, frac));
-      elapsedT += frac * dt;
+      J = project_sl2(mix(J, JCand, frac));
+      peakFrob2 = max(peakFrob2, dot(J, J));
+      if (tOut < tIn) {
+        // Open ambient outflow backflow has no Dirichlet pump, so apply full window damping
+        elapsedT += dt;
+        var rem = s - 1;
+        while (rem >= 0) {
+          elapsedT += get_dt(u32(rem));
+          rem -= 1;
+        }
+      } else {
+        elapsedT += frac * dt;
+      }
       break;
     }
 
     let pCand = clamp_domain(pRaw);
     if (!is_solid_at(pCand.x, pCand.y)) {
       p = pCand;
-      J = safe_jacobian(JCand);
+      J = project_sl2(JCand);
+      peakFrob2 = max(peakFrob2, dot(J, J));
     }
     elapsedT += dt;
 
@@ -634,11 +688,41 @@ fn lfm_covector_pullback(pos: vec2<f32>) -> vec2<f32> {
   let dampTotal = exp(-dampRate * elapsedT);
   let Js = safe_jacobian(J);
   let mBase = vec2<f32>(Js.x * u0 + Js.z * v0, Js.y * u0 + Js.w * v0);
-  return mAcc + mBase * dampTotal;
+  let mOut = mAcc + mBase * dampTotal;
+  return vec3<f32>(mOut.x, mOut.y, peakFrob2);
+}
+
+// Store midpoint velocity into uRing/vRing[ringMeta.activeLen]
+// Bindings: 0 (params), 3 (ringMeta), 4 (srcA = grid.u/v.read), 8 (outField = uRing/vRing)
+@compute @workgroup_size(256)
+fn lfm_store_midpoint_u(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let id = gid.x;
+  if (id >= params.uStride) { return; }
+  let slot = min(ringMeta.activeLen, BASE_SLOT - 1u);
+  outField[slot * params.uStride + id] = srcA[id];
+}
+
+@compute @workgroup_size(256)
+fn lfm_store_midpoint_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let id = gid.x;
+  if (id >= params.vStride) { return; }
+  let slot = min(ringMeta.activeLen, BASE_SLOT - 1u);
+  outField[slot * params.vStride + id] = srcA[id];
+}
+
+// Advance ringMeta.activeLen after storing midpoint velocity and clear maxFrob2Bits
+// Bindings: 0 (params), 3 (ringMeta)
+@compute @workgroup_size(1)
+fn lfm_advance_slot() {
+  let slot = min(ringMeta.activeLen, BASE_SLOT - 1u);
+  ringMeta.dts[slot] = params.stepDt;
+  ringMeta.hasDelta[slot] = 0u;
+  ringMeta.activeLen = slot + 1u;
+  atomicStore(&ringMeta.maxFrob2Bits, 0u);
 }
 
 // Covector/LFM advection for horizontal u faces: (N + 1) x N
-// Bindings: 0..8
+// Bindings: 0, 1 (uRing), 2 (vRing), 3 (ringMeta), 5 (duRing), 6 (dvRing), 7 (solid), 8 (outField) (7 storage buffers)
 @compute @workgroup_size(8, 8)
 fn lfm_advect_u(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n = params.n;
@@ -648,14 +732,23 @@ fn lfm_advect_u(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let uid = idx_u(i, j, n);
   if (i == 0u) {
-    if (params.bcX == 1u) { outField[uid] = 0.0; return; }
-    if (params.bcX == 2u) { outField[uid] = uBase[uid]; return; }
+    if (params.bcX == 1u) {
+      outField[uid] = 0.0;
+      return;
+    }
+    if (params.bcX == 2u) {
+      outField[uid] = uRing[BASE_SLOT * params.uStride + uid];
+      return;
+    }
     if (solid[idx_cell(n - 1u, j, n)] > 0.5 || solid[idx_cell(0u, j, n)] > 0.5) {
       outField[uid] = 0.0;
       return;
     }
   } else if (i == n) {
-    if (params.bcX == 1u) { outField[uid] = 0.0; return; }
+    if (params.bcX == 1u) {
+      outField[uid] = 0.0;
+      return;
+    }
     if (params.bcX == 0u) {
       if (solid[idx_cell(n - 1u, j, n)] > 0.5 || solid[idx_cell(0u, j, n)] > 0.5) {
         outField[uid] = 0.0;
@@ -673,12 +766,15 @@ fn lfm_advect_u(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let pos = vec2<f32>(f32(i), f32(j) + 0.5);
-  let m = lfm_covector_pullback(pos);
-  outField[uid] = m.x;
+  let res = lfm_covector_pullback(pos);
+  outField[uid] = res.x;
+  if (res.z > params.velStretchThreshold) {
+    atomicMax(&ringMeta.maxFrob2Bits, bitcast<u32>(res.z));
+  }
 }
 
 // Covector/LFM advection for vertical v faces: N x (N + 1)
-// Bindings: 0..8
+// Bindings: 0, 1 (uRing), 2 (vRing), 3 (ringMeta), 5 (duRing), 6 (dvRing), 7 (solid), 8 (outField) (7 storage buffers)
 @compute @workgroup_size(8, 8)
 fn lfm_advect_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n = params.n;
@@ -688,14 +784,23 @@ fn lfm_advect_v(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let vid = idx_v(i, j, n);
   if (j == 0u) {
-    if (params.bcY == 1u) { outField[vid] = 0.0; return; }
-    if (params.bcY == 2u) { outField[vid] = vBase[vid]; return; }
+    if (params.bcY == 1u) {
+      outField[vid] = 0.0;
+      return;
+    }
+    if (params.bcY == 2u) {
+      outField[vid] = vRing[BASE_SLOT * params.vStride + vid];
+      return;
+    }
     if (solid[idx_cell(i, n - 1u, n)] > 0.5 || solid[idx_cell(i, 0u, n)] > 0.5) {
       outField[vid] = 0.0;
       return;
     }
   } else if (j == n) {
-    if (params.bcY == 1u) { outField[vid] = 0.0; return; }
+    if (params.bcY == 1u) {
+      outField[vid] = 0.0;
+      return;
+    }
     if (params.bcY == 0u) {
       if (solid[idx_cell(i, n - 1u, n)] > 0.5 || solid[idx_cell(i, 0u, n)] > 0.5) {
         outField[vid] = 0.0;
@@ -713,8 +818,11 @@ fn lfm_advect_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let pos = vec2<f32>(f32(i) + 0.5, f32(j));
-  let m = lfm_covector_pullback(pos);
-  outField[vid] = m.y;
+  let res = lfm_covector_pullback(pos);
+  outField[vid] = res.y;
+  if (res.z > params.velStretchThreshold) {
+    atomicMax(&ringMeta.maxFrob2Bits, bitcast<u32>(res.z));
+  }
 }
 
 fn sample_density_at(uCoord: f32, vCoord: f32) -> f32 {
@@ -742,10 +850,17 @@ fn apply_buoyancy_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   let j = gid.y;
   if (i >= n || j > n) { return; }
 
-  // Skip domain wall/inflow boundary faces
-  if (j == 0u || j == n) {
+  // Skip walled / Dirichlet-inflow boundary faces while allowing periodic and free outflow faces (j == n, bcY == 2u)
+  if (j == 0u) {
     if (params.bcY != 0u) { return; }
     if (solid[idx_cell(i, n - 1u, n)] > 0.5 || solid[idx_cell(i, 0u, n)] > 0.5) { return; }
+  } else if (j == n) {
+    if (params.bcY == 1u) { return; }
+    if (params.bcY == 0u) {
+      if (solid[idx_cell(i, n - 1u, n)] > 0.5 || solid[idx_cell(i, 0u, n)] > 0.5) { return; }
+    } else if (solid[idx_cell(i, n - 1u, n)] > 0.5) {
+      return;
+    }
   } else {
     if (solid[idx_cell(i, j - 1u, n)] > 0.5 || solid[idx_cell(i, j, n)] > 0.5) { return; }
   }
@@ -771,20 +886,55 @@ fn apply_buoyancy_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   outField[vid] -= params.buoyancy * (rho - 0.5) * params.stepDt;
 }
 
-// Record impulse delta outField[slot * stride + id] = after[id] - before[id]
-// Bindings: 0 (params), 3 (uBase = after), 4 (vBase = before), 8 (outField = duRing or dvRing)
+// Record impulse delta outField[slot * stride + id] = after[id] - before[id] for current slot (activeLen - 1)
+// Bindings: 0 (params), 3 (ringMeta), 4 (srcA = after), 5 (duRing = before), 8 (outField = duRing or dvRing)
 @compute @workgroup_size(256)
 fn record_delta_u(@builtin(global_invocation_id) gid: vec3<u32>) {
   let id = gid.x;
   if (id >= params.uStride) { return; }
-  let slotBase = params.windowLen * params.uStride;
-  outField[slotBase + id] = uBase[id] - vBase[id];
+  let slot = min(max(ringMeta.activeLen, 1u) - 1u, BASE_SLOT - 1u);
+  outField[slot * params.uStride + id] = srcA[id] - duRing[id];
+  if (id == 0u) {
+    ringMeta.hasDelta[slot] = 1u;
+  }
 }
 
 @compute @workgroup_size(256)
 fn record_delta_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   let id = gid.x;
   if (id >= params.vStride) { return; }
-  let slotBase = params.windowLen * params.vStride;
-  outField[slotBase + id] = uBase[id] - vBase[id];
+  let slot = min(max(ringMeta.activeLen, 1u) - 1u, BASE_SLOT - 1u);
+  outField[slot * params.vStride + id] = srcA[id] - duRing[id];
+}
+
+// Adaptive velocity-window reset check: resets when activeLen >= lfmWindow or peak ||J||_F^2 > velStretchThreshold
+// Bindings: 0 (params), 3 (ringMeta)
+@compute @workgroup_size(1)
+fn lfm_check_vel_reset() {
+  let maxFrob2 = bitcast<f32>(atomicLoad(&ringMeta.maxFrob2Bits));
+  let maxWin = clamp(params.lfmWindow, 1u, BASE_SLOT);
+  let needReset = (ringMeta.activeLen >= maxWin) || (maxFrob2 > params.velStretchThreshold);
+  ringMeta.shouldReset = select(0u, 1u, needReset);
+  if (needReset) {
+    ringMeta.activeLen = 0u;
+    ringMeta.resetCount += 1u;
+  }
+}
+
+// Conditionally copy projected grid velocity into uRing/vRing[BASE_SLOT] when ringMeta.shouldReset == 1u
+// Bindings: 0 (params), 3 (ringMeta), 4 (srcA = grid.u/v.read), 8 (outField = uRing/vRing)
+@compute @workgroup_size(256)
+fn lfm_maybe_copy_base_u(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (ringMeta.shouldReset == 0u) { return; }
+  let id = gid.x;
+  if (id >= params.uStride) { return; }
+  outField[BASE_SLOT * params.uStride + id] = srcA[id];
+}
+
+@compute @workgroup_size(256)
+fn lfm_maybe_copy_base_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (ringMeta.shouldReset == 0u) { return; }
+  let id = gid.x;
+  if (id >= params.vStride) { return; }
+  outField[BASE_SLOT * params.vStride + id] = srcA[id];
 }
