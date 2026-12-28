@@ -561,6 +561,54 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
       // Old code held the exclusive lock across GPU completion during drags and ran 0 steps
       expect(during.step - stepStart).toBeGreaterThanOrEqual(4);
 
+      // 2. Sustained live Obstacle wall drag on a running scene must also keep stepping smoothly
+      //    (no GPU solid readback inside finalizeObstacleUnlocked)
+      await sharedPage.evaluate(async () => {
+        await window.__marbling!.setConfig({
+          simRes: 64,
+          inkRes: 128,
+          mgpcgIters: 4,
+          brushRadius: 0.04,
+        });
+        await window.__marbling!.loadPreset('swirl');
+        window.__marbling!.resume();
+      });
+      await sharedPage.click('[data-tool-id="obstacle"]');
+      await sharedPage.mouse.move(...pt(0.22, 0.3));
+      await sharedPage.mouse.down();
+      await sharedPage.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
+      const wallStepStart = await sharedPage.evaluate(async () => (await window.__marbling!.getMetrics()).step);
+
+      for (let k = 1; k <= 32; k++) {
+        const u = 0.22 + (k / 32) * 0.56;
+        const v = 0.3 + 0.22 * Math.sin((k / 32) * Math.PI * 2);
+        await sharedPage.mouse.move(...pt(u, v));
+        await sharedPage.evaluate(
+          () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+        );
+      }
+
+      const wallDuring = await sharedPage.evaluate(async () => {
+        const m = await window.__marbling!.getMetrics();
+        const solid = await window.__marbling!.readField('solid');
+        const solidCells = solid.reduce((acc, v) => acc + (v > 0.5 ? 1 : 0), 0);
+        const recipe = window.__marbling!.exportRecipe();
+        return {
+          step: m.step,
+          nanCount: m.nanCount,
+          obstacleCount: recipe.filter((op) => op.type === 'set-obstacle').length,
+          solidCells,
+          paused: window.__marbling!.isPaused(),
+        };
+      });
+      await sharedPage.mouse.up();
+
+      expect(wallDuring.paused).toBe(false);
+      expect(wallDuring.nanCount).toBe(0);
+      expect(wallDuring.obstacleCount).toBeGreaterThan(0);
+      expect(wallDuring.solidCells).toBeGreaterThan(0);
+      expect(wallDuring.step - wallStepStart).toBeGreaterThanOrEqual(4);
+
       expect(await sharedPage.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
       expect(sharedConsoleErrors).toEqual([]);
       expect(sharedPageErrors).toEqual([]);

@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { computeFluidRegions, computeInflowMask, findDropFluidRegion } from '../sim/inflowMask';
+import {
+  computeFluidRegions,
+  computeInflowMask,
+  findDropFluidRegion,
+  initPresetSolidCpu,
+  makeOpenFluidRegions,
+  paintObstacleCpu,
+} from '../sim/inflowMask';
 
 function idx(i: number, j: number, n: number): number {
   return j * n + i;
@@ -219,3 +226,93 @@ describe('computeFluidRegions and findDropFluidRegion', () => {
     expect(edge.isClosed).toBe(true);
   });
 });
+
+describe('CPU solid helpers (makeOpenFluidRegions, initPresetSolidCpu, paintObstacleCpu)', () => {
+  it('constructs open fluid regions with accurate outflow flags', () => {
+    const n = 16;
+    const walled = makeOpenFluidRegions(n, 'walled', 'walled');
+    expect(walled.numRegions).toBe(1);
+    expect(walled.hasObstacles).toBe(false);
+    expect(walled.regionHasOutflow[1]).toBe(false);
+    expect(walled.regionCellCounts[1]).toBe(n * n);
+    expect(walled.activeXInflow).toBe(0);
+    expect(walled.activeYInflow).toBe(0);
+
+    const inflowX = makeOpenFluidRegions(n, 'inflow', 'walled');
+    expect(inflowX.regionHasOutflow[1]).toBe(true);
+    expect(inflowX.activeXInflow).toBe(n);
+    expect(inflowX.activeYInflow).toBe(0);
+  });
+
+  it('initializes channel-obstacle cylinder symmetrically and leaves other presets empty', () => {
+    const n = 32;
+    const solid = new Float32Array(n * n);
+    expect(initPresetSolidCpu(solid, n, 'swirl')).toBe(0);
+    expect(initPresetSolidCpu(solid, n, 'stone')).toBe(0);
+
+    const count = initPresetSolidCpu(solid, n, 'channel-obstacle');
+    expect(count).toBeGreaterThan(0);
+    let verified = 0;
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const v = solid[idx(i, j, n)];
+        if (v > 0.5) verified++;
+        // Exact Y-mirror symmetry around y = 0.5
+        expect(v).toBe(solid[idx(i, n - 1 - j, n)]);
+      }
+    }
+    expect(verified).toBe(count);
+  });
+
+  it('tracks deltaSolid accurately across paint/erase, periodic wrapping, and off-tray no-ops', () => {
+    const n = 32;
+    const solid = new Float32Array(n * n);
+
+    // Off-canvas segment on walled tray is a no-op
+    const noop = paintObstacleCpu(solid, n, -0.5, 0.5, -0.4, 0.5, 0.04, 1.0, 'walled', 'walled');
+    expect(noop.deltaSolid).toBe(0);
+    expect(noop.minRow).toBeGreaterThan(noop.maxRow);
+
+    // Paint a diagonal capsule, then erase the exact same capsule back to 0
+    const painted = paintObstacleCpu(solid, n, 0.25, 0.3, 0.72, 0.68, 0.05, 1.0, 'walled', 'walled');
+    expect(painted.deltaSolid).toBeGreaterThan(0);
+    expect(painted.minRow).toBeLessThanOrEqual(painted.maxRow);
+    const sumAfterPaint = solid.reduce((acc, v) => acc + (v > 0.5 ? 1 : 0), 0);
+    expect(sumAfterPaint).toBe(painted.deltaSolid);
+
+    // Re-painting identical capsule produces deltaSolid = 0
+    const repainted = paintObstacleCpu(solid, n, 0.25, 0.3, 0.72, 0.68, 0.05, 1.0, 'walled', 'walled');
+    expect(repainted.deltaSolid).toBe(0);
+
+    const erased = paintObstacleCpu(solid, n, 0.25, 0.3, 0.72, 0.68, 0.05, 0.0, 'walled', 'walled');
+    expect(erased.deltaSolid).toBe(-painted.deltaSolid);
+    expect(solid.every((v) => v === 0)).toBe(true);
+
+    // Periodic X wrapping across x = 0 / 1 seam paints both i = 0 and i = n - 1
+    const per = new Float32Array(n * n);
+    const wrapped = paintObstacleCpu(per, n, 0.98, 0.5, 1.02, 0.5, 0.04, 1.0, 'periodic', 'walled');
+    expect(wrapped.deltaSolid).toBeGreaterThan(0);
+    expect(per[idx(0, 16, n)]).toBe(1);
+    expect(per[idx(n - 1, 16, n)]).toBe(1);
+  });
+
+  it('preserves exact X-mirror and X<->Y transpose symmetry under periodic and walled BCs', () => {
+    const n = 32;
+    for (const bc of ['periodic', 'walled'] as const) {
+      const a = new Float32Array(n * n);
+      const bMirror = new Float32Array(n * n);
+      const cTrans = new Float32Array(n * n);
+      paintObstacleCpu(a, n, 0.2, 0.25, 0.45, 0.7, 0.06, 1.0, bc, bc);
+      paintObstacleCpu(bMirror, n, 0.8, 0.25, 0.55, 0.7, 1.0 * 0.06, 1.0, bc, bc);
+      paintObstacleCpu(cTrans, n, 0.25, 0.2, 0.7, 0.45, 0.06, 1.0, bc, bc);
+
+      for (let j = 0; j < n; j++) {
+        for (let i = 0; i < n; i++) {
+          expect(a[idx(i, j, n)], `mirror (${bc}) at (${i},${j})`).toBe(bMirror[idx(n - 1 - i, j, n)]);
+          expect(a[idx(i, j, n)], `transpose (${bc}) at (${i},${j})`).toBe(cTrans[idx(j, i, n)]);
+        }
+      }
+    }
+  });
+});
+

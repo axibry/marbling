@@ -17,6 +17,7 @@ export interface InkMapStats {
   lastReinitTiles: number;
   inkNanCount: number;
   totalInkVolume: number;
+  occupiedMask: number;
 }
 
 /**
@@ -930,6 +931,7 @@ export class FlowMapSystem {
       lastReinitTiles: raw[2],
       inkNanCount: raw[4],
       totalInkVolume: volView[0],
+      occupiedMask: raw[7] & 0xff,
     };
   }
 

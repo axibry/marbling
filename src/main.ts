@@ -113,6 +113,33 @@ async function bootstrap(): Promise<void> {
     updateHud();
   });
 
+  const statusNotice = document.getElementById('status-notice');
+  let noticeTimer: number | null = null;
+  const showNotice = (msg: string) => {
+    if (!statusNotice) return;
+    if (noticeTimer !== null) {
+      window.clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    if (!msg) {
+      statusNotice.hidden = true;
+      statusNotice.textContent = '';
+      return;
+    }
+    statusNotice.textContent = msg;
+    statusNotice.hidden = false;
+    noticeTimer = window.setTimeout(() => {
+      statusNotice.hidden = true;
+      statusNotice.textContent = '';
+      noticeTimer = null;
+    }, 4500);
+  };
+
+  engine.onNotice((msg) => {
+    showNotice(msg);
+    viewport.syncCursorRing();
+  });
+
   attachDebugApi(engine, syncAllUi);
   updateHud();
   viewport.resize();

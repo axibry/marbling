@@ -26,7 +26,7 @@ struct MapStats {
   inkNanCount: u32,      // IEEE-754 exponent >= 190u count across ink h0..h7, psi, phi
   hasDirty: u32,         // 1u when at least one tile exceeded reinitThreshold this step
   totalVolBits: u32,     // bitcast<f32> tray-integrated total ink volume (1/M^2) * sum h_k
-  pad2: u32,
+  occupiedMask: u32,     // bit k (0..7) = 1 iff any ink cell holds thickness h_k > 1e-4
 };
 
 const INFLOW_EPOCH_BIT: u32 = 0x80000000u;
@@ -47,6 +47,7 @@ const SOLID_EPOCH_BIT: u32 = 0x40000000u;
 var<workgroup> wg_maxErr: array<f32, 256>;
 var<workgroup> wg_vol: array<f32, 256>;
 var<workgroup> wg_nan: array<u32, 256>;
+var<workgroup> wg_occ: array<u32, 256>;
 var<workgroup> wg_dirtyTiles: array<u32, 256>;
 var<workgroup> wg_incomplete: array<u32, 256>;
 
@@ -56,6 +57,20 @@ fn is_bad(val: f32) -> bool {
 
 fn is_bad_vec4(v: vec4<f32>) -> bool {
   return is_bad(v.x) || is_bad(v.y) || is_bad(v.z) || is_bad(v.w);
+}
+
+fn ink_occ_mask(h0: vec4<f32>, h1: vec4<f32>) -> u32 {
+  let eps = 1e-4;
+  var mask = 0u;
+  mask |= select(0u, 1u, h0.x > eps);
+  mask |= select(0u, 2u, h0.y > eps);
+  mask |= select(0u, 4u, h0.z > eps);
+  mask |= select(0u, 8u, h0.w > eps);
+  mask |= select(0u, 16u, h1.x > eps);
+  mask |= select(0u, 32u, h1.y > eps);
+  mask |= select(0u, 64u, h1.z > eps);
+  mask |= select(0u, 128u, h1.w > eps);
+  return mask;
 }
 
 fn wrap_f(x: f32, n: f32) -> f32 {
@@ -103,6 +118,7 @@ fn measure_tile_distortion(
   var errCells = 0.0;
   var volCell = 0.0;
   var bad = 0u;
+  var occ = 0u;
 
   if (i < m && j < m) {
     let cid = j * m + i;
@@ -122,6 +138,7 @@ fn measure_tile_distortion(
     } else {
       let ep = cellEpoch[cid];
       volCell = dot(max(h0, vec4<f32>(0.0)), vec4<f32>(1.0)) + dot(max(h1, vec4<f32>(0.0)), vec4<f32>(1.0));
+      occ = ink_occ_mask(h0, h1);
       if ((ep & (INFLOW_EPOCH_BIT | SOLID_EPOCH_BIT)) == 0u) {
         if (dPsi.x == 0.0 && dPsi.y == 0.0) {
           let myTile = wid.y * tps + wid.x;
@@ -211,6 +228,7 @@ fn measure_tile_distortion(
   wg_maxErr[lidx] = errCells;
   wg_vol[lidx] = volCell;
   wg_nan[lidx] = bad;
+  wg_occ[lidx] = occ;
   workgroupBarrier();
 
   var stride = 128u;
@@ -219,6 +237,7 @@ fn measure_tile_distortion(
       wg_maxErr[lidx] = max(wg_maxErr[lidx], wg_maxErr[lidx + stride]);
       wg_vol[lidx] += wg_vol[lidx + stride];
       wg_nan[lidx] += wg_nan[lidx + stride];
+      wg_occ[lidx] |= wg_occ[lidx + stride];
     }
     workgroupBarrier();
     stride >>= 1u;
@@ -230,7 +249,7 @@ fn measure_tile_distortion(
     tileDist[tileId] = vec2<f32>(maxE, wg_vol[0]);
     let hardDirty = select(0u, 1u, maxE > params.reinitThreshold);
     let softDirty = select(0u, 8u, maxE > params.reinitThreshold * 0.5);
-    atomicStore(&tileReinit[tileId], hardDirty | softDirty | (wg_nan[0] << 8u));
+    atomicStore(&tileReinit[tileId], hardDirty | softDirty | (wg_nan[0] << 8u) | (wg_occ[0] << 24u));
   }
 }
 
@@ -353,6 +372,7 @@ fn finalize_tile_reinit(@builtin(local_invocation_id) lid: vec3<u32>) {
   var dirtySum = 0u;
   var incompleteSum = 0u;
   var nanSum = 0u;
+  var occMask = 0u;
 
   var t = idx;
   while (t < numTiles) {
@@ -362,7 +382,8 @@ fn finalize_tile_reinit(@builtin(local_invocation_id) lid: vec3<u32>) {
     let packed = atomicLoad(&tileReinit[t]);
     dirtySum += (packed & 1u);
     incompleteSum += ((packed >> 2u) & 1u);
-    nanSum += (packed >> 8u);
+    nanSum += ((packed >> 8u) & 0x1ffu);
+    occMask |= (packed >> 24u);
     t += 256u;
   }
 
@@ -371,6 +392,7 @@ fn finalize_tile_reinit(@builtin(local_invocation_id) lid: vec3<u32>) {
   wg_dirtyTiles[idx] = dirtySum;
   wg_incomplete[idx] = select(0u, 1u, incompleteSum > 0u);
   wg_nan[idx] = nanSum;
+  wg_occ[idx] = occMask;
   workgroupBarrier();
 
   var stride = 128u;
@@ -381,6 +403,7 @@ fn finalize_tile_reinit(@builtin(local_invocation_id) lid: vec3<u32>) {
       wg_dirtyTiles[idx] += wg_dirtyTiles[idx + stride];
       wg_incomplete[idx] |= wg_incomplete[idx + stride];
       wg_nan[idx] += wg_nan[idx + stride];
+      wg_occ[idx] |= wg_occ[idx + stride];
     }
     workgroupBarrier();
     stride >>= 1u;
@@ -391,6 +414,7 @@ fn finalize_tile_reinit(@builtin(local_invocation_id) lid: vec3<u32>) {
     let totalVol = wg_vol[0] / max(totalCells, 1.0);
     mapStats.inkNanCount = wg_nan[0];
     mapStats.totalVolBits = bitcast<u32>(totalVol);
+    mapStats.occupiedMask = wg_occ[0];
     if (params.flags == 1u) {
       return;
     }
@@ -472,7 +496,7 @@ fn sync_global_dye_base(@builtin(global_invocation_id) gid: vec3<u32>) {
   phiBase[cid] = vec2<f32>(0.0, 0.0);
 }
 
-// Standalone ink-only NaN & totalInkVolume scan for Semi-Lagrangian mode or out-of-step metrics/drop refresh.
+// Standalone ink-only NaN, totalInkVolume & occupiedMask scan for Semi-Lagrangian mode or out-of-step metrics/drop refresh.
 // Bindings: 0, 5 (tileDist), 6 (tileReinit), 8 (dyeCur) (3 storage buffers)
 @compute @workgroup_size(16, 16)
 fn measure_ink_nan_sl(
@@ -486,6 +510,7 @@ fn measure_ink_nan_sl(
   let lidx = lid.y * 16u + lid.x;
 
   var bad = 0u;
+  var occ = 0u;
   var volCell = 0.0;
   if (i < m && j < m) {
     let b = (j * m + i) * 2u;
@@ -495,10 +520,12 @@ fn measure_ink_nan_sl(
       bad = 1u;
     } else {
       volCell = dot(max(h0, vec4<f32>(0.0)), vec4<f32>(1.0)) + dot(max(h1, vec4<f32>(0.0)), vec4<f32>(1.0));
+      occ = ink_occ_mask(h0, h1);
     }
   }
   wg_vol[lidx] = volCell;
   wg_nan[lidx] = bad;
+  wg_occ[lidx] = occ;
   workgroupBarrier();
 
   var stride = 128u;
@@ -506,6 +533,7 @@ fn measure_ink_nan_sl(
     if (lidx < stride) {
       wg_vol[lidx] += wg_vol[lidx + stride];
       wg_nan[lidx] += wg_nan[lidx + stride];
+      wg_occ[lidx] |= wg_occ[lidx + stride];
     }
     workgroupBarrier();
     stride >>= 1u;
@@ -514,6 +542,6 @@ fn measure_ink_nan_sl(
   if (lidx == 0u) {
     let tileId = wid.y * params.tilesPerSide + wid.x;
     tileDist[tileId] = vec2<f32>(0.0, wg_vol[0]);
-    atomicStore(&tileReinit[tileId], wg_nan[0] << 8u);
+    atomicStore(&tileReinit[tileId], (wg_nan[0] << 8u) | (wg_occ[0] << 24u));
   }
 }

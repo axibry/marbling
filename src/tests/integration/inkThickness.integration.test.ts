@@ -1217,4 +1217,193 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
     expect(res.obsStoneVol).toBeGreaterThan(0.02);
     expect(res.maxObsCenterInk).toBeLessThan(1e-6);
   });
+
+  it('protects inflow pigment slots after clear-ink, reclaims painted-over splat channels via GPU occupancy, and shows Dye fallback cursor/notice UX', async () => {
+    // 1. Inflow slots 0 & 1 remain protected after clear-ink even when 7 distinct splat colors are painted
+    const inflowRes = await page.evaluate(async () => {
+      await window.__marbling!.setConfig({ simRes: 64, inkRes: 128 });
+      await window.__marbling!.loadPreset('channel-obstacle');
+      const before = window.__marbling!.getConfig().pigments.slice(0, 2).map((p) => ({
+        color: p.color,
+        opacity: p.opacity,
+      }));
+      await window.__marbling!.applyOp({ type: 'clear-ink' });
+      await window.__marbling!.setConfig({ inflowSpeed: 1.5 });
+      await window.__marbling!.step(40);
+
+      // Verify inflow ink actually streamed into slots 0 & 1 near the left edge
+      const inflowStrip = await window.__marbling!.readField('thickness', { x: 0, y: 0, width: 6, height: 128 });
+      let maxSlot0 = 0;
+      let maxSlot1 = 0;
+      for (let i = 0; i < inflowStrip.length; i += 8) {
+        if (inflowStrip[i] > maxSlot0) maxSlot0 = inflowStrip[i];
+        if (inflowStrip[i + 1] > maxSlot1) maxSlot1 = inflowStrip[i + 1];
+      }
+
+      const sevenColors: Array<[number, number, number]> = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0],
+        [0.95, 0.45, 0.1],
+      ];
+      for (let k = 0; k < sevenColors.length; k++) {
+        await window.__marbling!.applyOp({
+          type: 'splat-dye',
+          x: 0.42 + (k % 4) * 0.14,
+          y: 0.25 + Math.floor(k / 4) * 0.5,
+          radius: 0.035,
+          color: sevenColors[k],
+        });
+      }
+
+      const after = window.__marbling!.getConfig().pigments.slice(0, 2).map((p) => ({
+        color: p.color,
+        opacity: p.opacity,
+        hasRgb: p.rgb !== undefined,
+      }));
+
+      // Switching bcX off 'inflow' after streaming must still protect the live streamed ink in slots 0 & 1
+      await window.__marbling!.loadPreset('channel-obstacle');
+      await window.__marbling!.applyOp({ type: 'clear-ink' });
+      await window.__marbling!.setConfig({ inflowSpeed: 1.5 });
+      await window.__marbling!.step(40);
+      await window.__marbling!.setConfig({ bcX: 'walled' });
+      for (let k = 0; k < sevenColors.length; k++) {
+        await window.__marbling!.applyOp({
+          type: 'splat-dye',
+          x: 0.42 + (k % 4) * 0.14,
+          y: 0.25 + Math.floor(k / 4) * 0.5,
+          radius: 0.035,
+          color: sevenColors[k],
+        });
+      }
+      const afterSwitchOff = window.__marbling!.getConfig().pigments.slice(0, 2).map((p) => ({
+        color: p.color,
+        opacity: p.opacity,
+        hasRgb: p.rgb !== undefined,
+      }));
+
+      return { before, after, afterSwitchOff, maxSlot0, maxSlot1, errors: window.__marbling!.getErrors() };
+    });
+
+    expect(inflowRes.errors).toEqual([]);
+    expect(inflowRes.maxSlot0).toBeGreaterThan(0.2);
+    expect(inflowRes.maxSlot1).toBeGreaterThan(0.2);
+    expect(inflowRes.after[0]).toEqual({ ...inflowRes.before[0], hasRgb: false });
+    expect(inflowRes.after[1]).toEqual({ ...inflowRes.before[1], hasRgb: false });
+    expect(inflowRes.afterSwitchOff[0]).toEqual({ ...inflowRes.before[0], hasRgb: false });
+    expect(inflowRes.afterSwitchOff[1]).toEqual({ ...inflowRes.before[1], hasRgb: false });
+
+    // 2. Painted-over splat channel is reclaimed deterministically via GPU occupiedMask
+    const reclaimRes = await page.evaluate(async () => {
+      await window.__marbling!.setConfig({ simRes: 64, inkRes: 128 });
+      await window.__marbling!.loadPreset('swirl'); // uses 5 active slots (0..4)
+      const colA: [number, number, number] = [0.1, 0.9, 0.2];
+      const colB: [number, number, number] = [0.9, 0.1, 0.8];
+      const colC: [number, number, number] = [0.1, 0.2, 0.95];
+      const colD: [number, number, number] = [0.95, 0.92, 0.08];
+
+      // Fill the 3 spare slots (7, 6, 5)
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.2, y: 0.2, radius: 0.03, color: colA });
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.8, y: 0.2, radius: 0.04, color: colB });
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.8, y: 0.8, radius: 0.04, color: colC });
+
+      // Completely paint over colA (slot 7) with a larger disc of colB (slot 6)
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.2, y: 0.2, radius: 0.08, color: colB });
+
+      // A 4th distinct splat color (colD) should reclaim now-empty slot 7 rather than snapping
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.2, y: 0.8, radius: 0.04, color: colD });
+
+      const slot7 = window.__marbling!.getConfig().pigments[7];
+      const m = 128;
+      const sample = await window.__marbling!.readField('thickness', {
+        x: Math.floor(0.2 * m),
+        y: Math.floor(0.8 * m),
+        width: 1,
+        height: 1,
+      });
+      await window.__marbling!.getMetrics(); // sync UI preview occupiedMask = 0xff (all 8 channels live)
+      return { slot7Rgb: slot7.rgb, sampleSlot7: sample[7], errors: window.__marbling!.getErrors() };
+    });
+
+    expect(reclaimRes.errors).toEqual([]);
+    expect(reclaimRes.slot7Rgb).toBeDefined();
+    expect(reclaimRes.slot7Rgb![0]).toBeCloseTo(0.95, 4);
+    expect(reclaimRes.slot7Rgb![1]).toBeCloseTo(0.92, 4);
+    expect(reclaimRes.slot7Rgb![2]).toBeCloseTo(0.08, 4);
+    expect(reclaimRes.sampleSlot7).toBeGreaterThan(0.5);
+
+    // 3. When all 8 channels truly hold live ink, Dye cursor previews snapped color (dashed)
+    //    and painting shows #status-notice; clear-ink hides the notice and unsnaps the cursor.
+    await page.click('[data-tool-id="dye"]');
+    await page.evaluate(async () => {
+      await window.__marbling!.setConfig({ dyeColor: '#00ffaa' });
+    });
+
+    const rect = await page.evaluate(() => {
+      const r = document.getElementById('marbling-canvas')!.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    });
+    const cx = rect.left + 0.5 * rect.width;
+    const cy = rect.top + 0.5 * rect.height;
+
+    await page.mouse.move(cx, cy);
+    await page.waitForFunction(() => {
+      const ring = document.getElementById('cursor-ring');
+      return ring && ring.style.display === 'block' && ring.dataset.snapped === 'true';
+    });
+    const snappedCursor = await page.evaluate(() => {
+      const ring = document.getElementById('cursor-ring')!;
+      const cs = getComputedStyle(ring);
+      return {
+        snapped: ring.dataset.snapped,
+        borderStyle: ring.style.borderStyle,
+        borderColor: cs.borderTopColor,
+      };
+    });
+    expect(snappedCursor.snapped).toBe('true');
+    expect(snappedCursor.borderStyle).toBe('dashed');
+    expect(snappedCursor.borderColor).not.toBe('rgb(0, 255, 170)');
+
+    // Click to paint with the 9th color -> triggers non-intrusive #status-notice
+    await page.mouse.click(cx, cy);
+    await page.waitForFunction(() => {
+      const notice = document.getElementById('status-notice');
+      return Boolean(notice && !notice.hidden && notice.textContent && notice.textContent.includes('8 pigment channels'));
+    });
+    const noticeText = await page.evaluate(() => document.getElementById('status-notice')!.textContent ?? '');
+    expect(noticeText).toContain('nearest');
+    await page.evaluate(() => window.__marbling!.getMetrics());
+
+    // Clearing ink hides the notice and unsnaps the Dye cursor back to exact #00ffaa
+    await page.evaluate(async () => {
+      await window.__marbling!.applyOp({ type: 'clear-ink' });
+    });
+    await page.waitForFunction(() => {
+      const notice = document.getElementById('status-notice');
+      const ring = document.getElementById('cursor-ring');
+      return Boolean(notice?.hidden && ring?.dataset.snapped === 'false');
+    });
+    const unsnappedCursor = await page.evaluate(() => {
+      const ring = document.getElementById('cursor-ring')!;
+      const cs = getComputedStyle(ring);
+      return {
+        snapped: ring.dataset.snapped,
+        borderStyle: ring.style.borderStyle,
+        borderColor: cs.borderTopColor,
+        noticeHidden: document.getElementById('status-notice')!.hidden,
+      };
+    });
+    expect(unsnappedCursor.noticeHidden).toBe(true);
+    expect(unsnappedCursor.snapped).toBe('false');
+    expect(unsnappedCursor.borderStyle).toBe('solid');
+    expect(unsnappedCursor.borderColor).toBe('rgb(0, 255, 170)');
+    expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });
+

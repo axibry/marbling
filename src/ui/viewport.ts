@@ -262,11 +262,19 @@ export class CanvasViewport {
       trayRadius = this.tool === 'suminagashi' ? eff.radius * 1.45 : eff.radius;
       this.cursorRing.style.borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.85)';
       this.cursorRing.style.borderStyle = this.tool === 'suminagashi' ? 'dashed' : 'solid';
+      delete this.cursorRing.dataset.snapped;
+    } else if (this.tool === 'dye') {
+      const preview = this.engine.previewDyeColor(cfg.dyeColor);
+      trayRadius = cfg.brushRadius;
+      this.cursorRing.style.borderColor = preview.color;
+      this.cursorRing.style.borderStyle = preview.snapped ? 'dashed' : 'solid';
+      this.cursorRing.dataset.snapped = preview.snapped ? 'true' : 'false';
     } else {
       const radiusScale = this.tool === 'obstacle' ? 0.75 : 1.0;
       trayRadius = cfg.brushRadius * radiusScale;
       this.cursorRing.style.borderColor = 'rgba(255, 255, 255, 0.72)';
       this.cursorRing.style.borderStyle = 'solid';
+      delete this.cursorRing.dataset.snapped;
     }
 
     const radiusPx = (trayRadius / tileScale) * rect.width;

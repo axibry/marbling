@@ -1,4 +1,4 @@
-import type { BoundaryMode } from './types';
+import type { BoundaryMode, PresetName } from './types';
 
 export interface InflowMaskResult {
   /** Length 2 * n: [0..n-1] for X-inflow edge (i=0), [n..2n-1] for Y-inflow edge (j=0). */
@@ -243,4 +243,167 @@ export function computeInflowMask(
     activeXInflow: res.activeXInflow,
     activeYInflow: res.activeYInflow,
   };
+}
+
+/**
+ * Fast-path FluidRegionsResult for an obstacle-free N x N tray (single connected fluid component id = 1).
+ */
+export function makeOpenFluidRegions(
+  n: number,
+  bcX: BoundaryMode,
+  bcY: BoundaryMode,
+): FluidRegionsResult {
+  const cellCount = n * n;
+  const regionId = new Uint32Array(cellCount);
+  regionId.fill(1);
+  const mask = new Float32Array(2 * n);
+  mask.fill(1.0);
+  const xInflow = bcX === 'inflow';
+  const yInflow = bcY === 'inflow';
+  return {
+    mask,
+    hasObstacles: false,
+    activeXInflow: xInflow ? n : 0,
+    activeYInflow: yInflow ? n : 0,
+    regionId,
+    regionHasOutflow: [false, xInflow || yInflow],
+    regionCellCounts: [0, cellCount],
+    numRegions: 1,
+  };
+}
+
+/**
+ * Initializes the CPU-authoritative solid mask for a preset (matching `init_preset_solid` in interact.wgsl).
+ * Returns the exact count of solid cells.
+ */
+export function initPresetSolidCpu(solid: Float32Array, n: number, preset: PresetName): number {
+  solid.fill(0);
+  if (preset !== 'channel-obstacle') {
+    return 0;
+  }
+  const r2 = 0.075 * 0.075;
+  let count = 0;
+  for (let j = 0; j < n; j++) {
+    const dy = (j + 0.5) / n - 0.5;
+    const dy2 = dy * dy;
+    const row = j * n;
+    for (let i = 0; i < n; i++) {
+      const dx = (i + 0.5) / n - 0.28;
+      if (dx * dx + dy2 <= r2) {
+        solid[row + i] = 1.0;
+        count++;
+      }
+    }
+  }
+  return count;
+}
+
+// Round-to-nearest-even matching WGSL round() so shortestDelta(-d) === -shortestDelta(d) at half-integers
+function roundEven(d: number): number {
+  const fl = Math.floor(d);
+  const frac = d - fl;
+  if (frac > 0.5) return fl + 1;
+  if (frac < 0.5) return fl;
+  return (fl & 1) === 0 ? fl : fl + 1;
+}
+
+function shortestDelta(d: number, periodic: boolean): number {
+  return periodic ? d - roundEven(d) : d;
+}
+
+function segDistSqCpu(
+  px: number,
+  py: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  perX: boolean,
+  perY: boolean,
+): number {
+  const segX = x1 - x0;
+  const segY = y1 - y0;
+  const midX = 0.5 * (x0 + x1);
+  const midY = 0.5 * (y0 + y1);
+  const pNearX = midX + shortestDelta(px - midX, perX);
+  const pNearY = midY + shortestDelta(py - midY, perY);
+  const relX = pNearX - x0;
+  const relY = pNearY - y0;
+  const len2 = segX * segX + segY * segY;
+  let t = 0;
+  if (len2 > 1e-10) {
+    t = Math.max(0, Math.min(1, (relX * segX + relY * segY) / len2));
+  }
+  const diffX = relX - segX * t;
+  const diffY = relY - segY * t;
+  return diffX * diffX + diffY * diffY;
+}
+
+/**
+ * Paints or erases a capsule segment onto the CPU-authoritative solid mask in O(bbox) time,
+ * matching `paint_obstacle` in interact.wgsl with exact periodic wrapping and mirror/transpose symmetry.
+ * Returns the touched row range [minRow, maxRow] (minRow > maxRow when no cell changed) and net deltaSolid.
+ */
+export function paintObstacleCpu(
+  solid: Float32Array,
+  n: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  radius: number,
+  solidVal: number,
+  bcX: BoundaryMode,
+  bcY: BoundaryMode,
+): { minRow: number; maxRow: number; deltaSolid: number } {
+  const perX = bcX === 'periodic';
+  const perY = bcY === 'periodic';
+  const r = Math.max(0, radius);
+  const r2 = r * r;
+  const targetVal = solidVal > 0.5 ? 1.0 : 0.0;
+  const targetBit = targetVal > 0.5 ? 1 : 0;
+
+  const wrapIdx = (v: number) => {
+    const m = v % n;
+    return m < 0 ? m + n : m;
+  };
+
+  const minX = Math.min(x0, x1) - r;
+  const maxX = Math.max(x0, x1) + r;
+  const minY = Math.min(y0, y1) - r;
+  const maxY = Math.max(y0, y1) + r;
+
+  const fullX = perX && maxX - minX >= 1.0 - 2 / n;
+  const fullY = perY && maxY - minY >= 1.0 - 2 / n;
+
+  const iStart = fullX ? 0 : perX ? Math.floor(minX * n) - 1 : Math.max(0, Math.floor(minX * n) - 1);
+  const iEnd = fullX ? n - 1 : perX ? Math.ceil(maxX * n) + 1 : Math.min(n - 1, Math.ceil(maxX * n) + 1);
+  const jStart = fullY ? 0 : perY ? Math.floor(minY * n) - 1 : Math.max(0, Math.floor(minY * n) - 1);
+  const jEnd = fullY ? n - 1 : perY ? Math.ceil(maxY * n) + 1 : Math.min(n - 1, Math.ceil(maxY * n) + 1);
+
+  let minRow = n;
+  let maxRow = -1;
+  let deltaSolid = 0;
+
+  for (let jRaw = jStart; jRaw <= jEnd; jRaw++) {
+    const j = perY ? wrapIdx(jRaw) : jRaw;
+    const py = (j + 0.5) / n;
+    const rowOffset = j * n;
+    for (let iRaw = iStart; iRaw <= iEnd; iRaw++) {
+      const i = perX ? wrapIdx(iRaw) : iRaw;
+      const px = (i + 0.5) / n;
+      if (segDistSqCpu(px, py, x0, y0, x1, y1, perX, perY) <= r2) {
+        const idx = rowOffset + i;
+        const prevBit = solid[idx] > 0.5 ? 1 : 0;
+        if (prevBit !== targetBit) {
+          solid[idx] = targetVal;
+          deltaSolid += targetBit - prevBit;
+          if (j < minRow) minRow = j;
+          if (j > maxRow) maxRow = j;
+        }
+      }
+    }
+  }
+
+  return { minRow, maxRow, deltaSolid };
 }
