@@ -424,6 +424,18 @@ describe('WebGPU Digital Marbling integration suite', () => {
             strength: Number.NaN,
           }),
         );
+        const badProjectFlagThrew = await rejects(() =>
+          window.__marbling!.applyOp({
+            type: 'stir',
+            x0: 0.2,
+            y0: 0.2,
+            x1: 0.5,
+            y1: 0.5,
+            radius: 0.08,
+            strength: 1.0,
+            project: 'yes' as never,
+          }),
+        );
         const mAfter = await window.__marbling!.step(1);
         const cfgAfter = window.__marbling!.getConfig() as unknown as Record<string, unknown>;
         return {
@@ -436,6 +448,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
           badOpThrew,
           missingStrengthThrew,
           nanStrengthThrew,
+          badProjectFlagThrew,
           nanCountAfter: mAfter.nanCount,
           resAfter: cfgAfter.simRes,
           dtAfter: cfgAfter.dt,
@@ -451,6 +464,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(validationRes.badOpThrew).toBe(true);
       expect(validationRes.missingStrengthThrew).toBe(true);
       expect(validationRes.nanStrengthThrew).toBe(true);
+      expect(validationRes.badProjectFlagThrew).toBe(true);
       expect(validationRes.nanCountAfter).toBe(0);
       expect(validationRes.resAfter).toBe(64);
       expect(validationRes.dtAfter).toBeCloseTo(0.05, 6);

@@ -566,4 +566,287 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
       await page.close();
     }
   });
+
+  it('keeps advancing simulation steps during a sustained live mouse drag', async () => {
+    const { page, consoleErrors, pageErrors } = await harness.openPage(
+      'preset=swirl&simRes=64&paused=0',
+      { viewport: { width: 1280, height: 800 } },
+    );
+    try {
+      await page.evaluate(async () => {
+        await window.__marbling!.setConfig({ mgpcgIters: 4, brushRadius: 0.06, stirStrength: 1.8 });
+      });
+      await page.click('[data-tool-id="stir"]');
+      const rect = await page.evaluate(() => {
+        const r = document.getElementById('marbling-canvas')!.getBoundingClientRect();
+        return { left: r.left, top: r.top, width: r.width, height: r.height };
+      });
+      const pt = (u: number, v: number): [number, number] => [
+        rect.left + u * rect.width,
+        rect.top + (1 - v) * rect.height,
+      ];
+
+      await page.mouse.move(...pt(0.25, 0.5));
+      await page.mouse.down();
+      // Give the loop one tick after pointerdown, then measure strictly during sustained dragging
+      await page.waitForTimeout(40);
+      const stepStart = await page.evaluate(async () => (await window.__marbling!.getMetrics()).step);
+
+      for (let k = 1; k <= 24; k++) {
+        const angle = (k / 24) * Math.PI * 2;
+        const u = 0.5 + 0.22 * Math.cos(angle);
+        const v = 0.5 + 0.22 * Math.sin(angle);
+        await page.mouse.move(...pt(u, v));
+        await page.waitForTimeout(30);
+      }
+
+      const during = await page.evaluate(async () => {
+        const m = await window.__marbling!.getMetrics();
+        const recipe = window.__marbling!.exportRecipe();
+        return {
+          step: m.step,
+          nanCount: m.nanCount,
+          stirCount: recipe.filter((op) => op.type === 'stir').length,
+          paused: window.__marbling!.isPaused(),
+        };
+      });
+      await page.mouse.up();
+      await page.evaluate(() => window.__marbling!.pause());
+
+      expect(during.paused).toBe(false);
+      expect(during.nanCount).toBe(0);
+      expect(during.stirCount).toBeGreaterThan(0);
+      // Old code held the exclusive lock across GPU completion during drags and ran 0 steps
+      expect(during.step - stepStart).toBeGreaterThanOrEqual(4);
+
+      expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('replays a 128x128 multi-wall multi-stir channel identically for both separate and coalesced solve groups', async () => {
+    const { page, consoleErrors, pageErrors } = await harness.openPage('simRes=128&paused=1', {
+      viewport: { width: 1280, height: 800 },
+    });
+    try {
+      // 1. Separate applyOp solves: 3 overlapping walls + 8 consecutive stirs + 10 steps
+      const separateCheck = await page.evaluate(async () => {
+        await window.__marbling!.setConfig({ simRes: 128, damping: 0.02, viscosity: 0, mgpcgIters: 10 });
+        await window.__marbling!.loadPreset('channel-obstacle');
+        await window.__marbling!.applyOp({ type: 'clear-obstacles' });
+        await window.__marbling!.applyOp({
+          type: 'set-obstacle',
+          x: 0.3,
+          y: 0.0,
+          x1: 0.3,
+          y1: 0.65,
+          radius: 0.025,
+          solid: true,
+        });
+        await window.__marbling!.applyOp({
+          type: 'set-obstacle',
+          x: 0.5,
+          y: 0.35,
+          x1: 0.5,
+          y1: 1.0,
+          radius: 0.025,
+          solid: true,
+        });
+        await window.__marbling!.applyOp({
+          type: 'set-obstacle',
+          x: 0.7,
+          y: 0.0,
+          x1: 0.7,
+          y1: 0.65,
+          radius: 0.025,
+          solid: true,
+        });
+        for (let k = 0; k < 8; k++) {
+          const x0 = 0.16 + k * 0.085;
+          const y0 = k % 2 === 0 ? 0.25 : 0.75;
+          const y1 = k % 2 === 0 ? 0.78 : 0.22;
+          await window.__marbling!.applyOp({
+            type: 'stir',
+            x0,
+            y0,
+            x1: x0 + 0.05,
+            y1,
+            radius: 0.06,
+            strength: 2.2,
+          });
+        }
+        const m1 = await window.__marbling!.step(10);
+        const u1 = await window.__marbling!.readField('u');
+        const v1 = await window.__marbling!.readField('v');
+        const s1 = await window.__marbling!.readField('solid');
+        const d1 = await window.__marbling!.readField('dye');
+        const exported = window.__marbling!.exportRecipe();
+
+        // Scramble state before replaying
+        await window.__marbling!.setConfig({ simRes: 64, preset: 'swirl', damping: 1.5, seed: 777 });
+        const m2 = await window.__marbling!.runRecipe(exported);
+        const u2 = await window.__marbling!.readField('u');
+        const v2 = await window.__marbling!.readField('v');
+        const s2 = await window.__marbling!.readField('solid');
+        const d2 = await window.__marbling!.readField('dye');
+        const reExported = window.__marbling!.exportRecipe();
+
+        const maxDiff = (a: number[], b: number[]) => {
+          let max = 0;
+          for (let i = 0; i < a.length; i++) {
+            max = Math.max(max, Math.abs(a[i] - b[i]));
+          }
+          return max;
+        };
+
+        return {
+          m1,
+          m2,
+          uDiff: maxDiff(u1, u2),
+          vDiff: maxDiff(v1, v2),
+          solidDiff: maxDiff(s1, s2),
+          dyeDiff: maxDiff(d1, d2),
+          exported,
+          reExported,
+        };
+      });
+
+      expect(separateCheck.m1.nanCount).toBe(0);
+      expect(separateCheck.m2.nanCount).toBe(0);
+      expect(separateCheck.solidDiff).toBe(0);
+      expect(separateCheck.uDiff).toBeLessThan(1e-5);
+      expect(separateCheck.vDiff).toBeLessThan(1e-5);
+      expect(separateCheck.dyeDiff).toBeLessThan(1e-5);
+      expect(separateCheck.reExported).toEqual(separateCheck.exported);
+
+      // 2. Coalesced interactive bursts (synchronous pointer drags that record project:false markers)
+      await page.evaluate(async () => {
+        await window.__marbling!.setConfig({
+          simRes: 128,
+          damping: 0.02,
+          viscosity: 0,
+          mgpcgIters: 10,
+          brushRadius: 0.05,
+          stirStrength: 2.0,
+        });
+        await window.__marbling!.loadPreset('channel-obstacle');
+        await window.__marbling!.applyOp({ type: 'clear-obstacles' });
+      });
+
+      // Coalesced wall burst (pointerdown + 4 pointermoves in one tick -> single solve with project:false markers)
+      await page.click('[data-tool-id="obstacle"]');
+      await page.evaluate(() => {
+        const canvas = document.getElementById('marbling-canvas')!;
+        const r = canvas.getBoundingClientRect();
+        const fire = (type: string, u: number, v: number) => {
+          canvas.dispatchEvent(
+            new PointerEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              pointerId: 11,
+              pointerType: 'mouse',
+              button: 0,
+              clientX: r.left + u * r.width,
+              clientY: r.top + (1 - v) * r.height,
+            }),
+          );
+        };
+        fire('pointerdown', 0.4, 0.1);
+        for (let k = 1; k <= 4; k++) {
+          fire('pointermove', 0.4, 0.1 + k * 0.14);
+        }
+        fire('pointerup', 0.4, 0.66);
+      });
+      await page.evaluate(() => window.__marbling!.getMetrics());
+
+      // Second separate wall + coalesced stir burst + second separate stir burst
+      await page.evaluate(async () => {
+        await window.__marbling!.applyOp({
+          type: 'set-obstacle',
+          x: 0.62,
+          y: 0.35,
+          x1: 0.62,
+          y1: 0.95,
+          radius: 0.025,
+          solid: true,
+        });
+      });
+      await page.click('[data-tool-id="stir"]');
+      await page.evaluate(() => {
+        const canvas = document.getElementById('marbling-canvas')!;
+        const r = canvas.getBoundingClientRect();
+        const fire = (type: string, u: number, v: number) => {
+          canvas.dispatchEvent(
+            new PointerEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              pointerId: 12,
+              pointerType: 'mouse',
+              button: 0,
+              clientX: r.left + u * r.width,
+              clientY: r.top + (1 - v) * r.height,
+            }),
+          );
+        };
+        fire('pointerdown', 0.2, 0.3);
+        for (let k = 1; k <= 5; k++) {
+          fire('pointermove', 0.2 + k * 0.12, 0.3 + (k % 2 === 0 ? 0.35 : 0.05));
+        }
+        fire('pointerup', 0.8, 0.35);
+      });
+
+      const coalescedCheck = await page.evaluate(async () => {
+        const m1 = await window.__marbling!.step(8);
+        const u1 = await window.__marbling!.readField('u');
+        const v1 = await window.__marbling!.readField('v');
+        const s1 = await window.__marbling!.readField('solid');
+        const exported = window.__marbling!.exportRecipe();
+        const unprojectedMarkers = exported.filter(
+          (op) => (op.type === 'stir' || op.type === 'set-obstacle') && op.project === false,
+        ).length;
+
+        await window.__marbling!.setConfig({ simRes: 64, preset: 'swirl', seed: 555 });
+        const m2 = await window.__marbling!.runRecipe(exported);
+        const u2 = await window.__marbling!.readField('u');
+        const v2 = await window.__marbling!.readField('v');
+        const s2 = await window.__marbling!.readField('solid');
+        const reExported = window.__marbling!.exportRecipe();
+
+        const maxDiff = (a: number[], b: number[]) => {
+          let max = 0;
+          for (let i = 0; i < a.length; i++) {
+            max = Math.max(max, Math.abs(a[i] - b[i]));
+          }
+          return max;
+        };
+
+        return {
+          m1,
+          m2,
+          unprojectedMarkers,
+          uDiff: maxDiff(u1, u2),
+          vDiff: maxDiff(v1, v2),
+          solidDiff: maxDiff(s1, s2),
+          exported,
+          reExported,
+        };
+      });
+
+      expect(coalescedCheck.unprojectedMarkers).toBeGreaterThan(0);
+      expect(coalescedCheck.m2.nanCount).toBe(0);
+      expect(coalescedCheck.solidDiff).toBe(0);
+      expect(coalescedCheck.uDiff).toBeLessThan(1e-5);
+      expect(coalescedCheck.vDiff).toBeLessThan(1e-5);
+      expect(coalescedCheck.reExported).toEqual(coalescedCheck.exported);
+
+      expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
 });

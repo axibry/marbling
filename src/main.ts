@@ -143,13 +143,11 @@ async function bootstrap(): Promise<void> {
     const elapsedSec = Math.min(0.05, Math.max(0, (now - lastFrameTime) / 1000));
     lastFrameTime = now;
 
-    if (engine.isPaused() || engine.isBusy()) {
+    if (engine.isPaused()) {
       simAccumSec = 0;
-      if (engine.isPaused()) {
-        smoothSimFps = 0;
-        engine.setFps(0);
-      }
-    } else {
+      smoothSimFps = 0;
+      engine.setFps(0);
+    } else if (!engine.isBusy()) {
       const dt = engine.getConfig().dt;
       simAccumSec = Math.min(simAccumSec + elapsedSec, dt * 1.5);
       if (!stepInFlight && simAccumSec >= dt) {

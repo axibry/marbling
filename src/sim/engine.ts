@@ -180,6 +180,9 @@ function validateRecipeOp(op: RecipeOp): void {
       const r = assertFiniteNumber(op.radius, 'stir.radius');
       if (r <= 0) throw new Error(`Invalid stir.radius "${r}". Expected a positive number.`);
       assertFiniteNumber(op.strength, 'stir.strength');
+      if (op.project !== undefined && typeof op.project !== 'boolean') {
+        throw new Error(`Invalid stir.project "${String(op.project)}". Expected a boolean.`);
+      }
       return;
     }
     case 'splat-dye': {
@@ -207,6 +210,9 @@ function validateRecipeOp(op: RecipeOp): void {
       if (r <= 0) throw new Error(`Invalid set-obstacle.radius "${r}". Expected a positive number.`);
       if (typeof op.solid !== 'boolean') {
         throw new Error(`Invalid set-obstacle.solid "${String(op.solid)}". Expected a boolean.`);
+      }
+      if (op.project !== undefined && typeof op.project !== 'boolean') {
+        throw new Error(`Invalid set-obstacle.project "${String(op.project)}". Expected a boolean.`);
       }
       return;
     }
@@ -286,8 +292,10 @@ export class SimulationEngine {
   private exclusiveChain: Promise<void> = Promise.resolve();
   private busyCount = 0;
   private pendingInteractiveOps: RecipeOp[] = [];
-  private interactiveFlushScheduled = false;
+  private interactiveFlushActive = false;
   private interactiveRenderDirty = false;
+  private pendingObstacleFinalize = false;
+  private destroyed = false;
 
   private constructor(
     gpu: GpuContext,
@@ -396,10 +404,10 @@ export class SimulationEngine {
 
   /**
    * True while an async simulation mutation (step, runRecipe, setConfig, loadPreset, reset, applyOp)
-   * or queued interactive stroke is active; used by the rAF loop to avoid interleaving steps.
+   * holds the exclusive lock; used by the rAF loop to avoid interleaving mutations.
    */
   isBusy(): boolean {
-    return this.busyCount > 0 || this.pendingInteractiveOps.length > 0;
+    return this.busyCount > 0;
   }
 
   private async runExclusive<T>(fn: () => Promise<T>, drainInteractive = true): Promise<T> {
@@ -434,24 +442,45 @@ export class SimulationEngine {
   /**
    * Queues interactive pointer ops to be coalesced and flushed in strict FIFO order.
    * Subsequent serialized engine calls automatically drain queued interactive ops first
-   * so reads, steps, or resets never cut in line ahead of a stroke.
+   * so reads, steps, or resets never cut in line ahead of a stroke, while GPU backpressure
+   * waits outside the lock so interactive stepping never freezes during a drag.
    */
   enqueueInteractiveOps(ops: RecipeOp[]): void {
-    if (ops.length === 0) return;
+    if (ops.length === 0 || this.destroyed) return;
     this.pendingInteractiveOps.push(...ops);
-    if (this.interactiveFlushScheduled) return;
-    this.interactiveFlushScheduled = true;
+    if (this.interactiveFlushActive) return;
+    this.interactiveFlushActive = true;
     queueMicrotask(() => {
-      void this.runExclusive(async () => {
-        this.interactiveFlushScheduled = false;
-        const hadOps = await this.drainInteractiveOpsUnlocked();
-        if (hadOps || this.interactiveRenderDirty) {
-          this.interactiveRenderDirty = false;
-          await this.gpu.device.queue.onSubmittedWorkDone();
+      void this.runInteractiveFlushLoop();
+    });
+  }
+
+  private async runInteractiveFlushLoop(): Promise<void> {
+    try {
+      while (!this.destroyed && (this.pendingInteractiveOps.length > 0 || this.interactiveRenderDirty)) {
+        const shouldWaitGpu = await this.runExclusive(async () => {
+          const hadOps = await this.drainInteractiveOpsUnlocked();
+          if (hadOps || this.interactiveRenderDirty) {
+            this.interactiveRenderDirty = false;
+            return true;
+          }
+          return false;
+        }, false);
+        if (!shouldWaitGpu || this.destroyed) break;
+        await this.gpu.device.queue.onSubmittedWorkDone();
+        if (!this.destroyed && !this.isBusy()) {
           this.render();
         }
-      }, false);
-    });
+      }
+    } finally {
+      this.interactiveFlushActive = false;
+      if (!this.destroyed && this.pendingInteractiveOps.length > 0) {
+        this.interactiveFlushActive = true;
+        queueMicrotask(() => {
+          void this.runInteractiveFlushLoop();
+        });
+      }
+    }
   }
 
   onConfigChange(listener: (cfg: SimConfig) => void): () => void {
@@ -737,6 +766,7 @@ export class SimulationEngine {
     }
 
     this.config.preset = name;
+    this.pendingObstacleFinalize = false;
 
     if (applyDefaults) {
       const defaults = getDefaultBoundaryModes(name);
@@ -1025,6 +1055,9 @@ export class SimulationEngine {
     if (typeof dt !== 'number' || !Number.isFinite(dt) || dt <= 0) {
       throw new Error(`Invalid step dt "${String(dt)}". Expected a positive finite number.`);
     }
+    if (this.pendingObstacleFinalize) {
+      await this.finalizeObstacleUnlocked();
+    }
     const t0 = performance.now();
     const steps = Math.floor(count);
     await this.gpu.runChecked('engine:step', async () => {
@@ -1139,6 +1172,15 @@ export class SimulationEngine {
     this.gpu.device.queue.submit([encoder.finish()]);
   }
 
+  private async finalizeObstacleUnlocked(): Promise<void> {
+    this.pendingObstacleFinalize = false;
+    await this.refreshInflowMask(true);
+    const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacle-project' });
+    this.solver.markSolidDirty();
+    this.encodeBoundaryAndProject(encoder);
+    this.gpu.device.queue.submit([encoder.finish()]);
+  }
+
   async applyOp(op: RecipeOp, record = true): Promise<void> {
     return this.runExclusive(() => this.applyOpUnlocked(op, record));
   }
@@ -1146,6 +1188,8 @@ export class SimulationEngine {
   /**
    * Executes a batch of ops while coalescing consecutive same-mode interactive stamps
    * (`stir`, `splat-dye`, `set-obstacle`) into a single inflow-mask refresh + MGPCG solve.
+   * Non-final ops in a coalesced group are recorded with `project: false` so `runRecipe`
+   * replays the exact same solve boundaries bit-for-bit.
    */
   async applyOpBatch(ops: RecipeOp[], record = true): Promise<void> {
     return this.runExclusive(async () => {
@@ -1166,11 +1210,26 @@ export class SimulationEngine {
     while (i < ops.length) {
       const op = ops[i];
       if (op.type === 'stir') {
+        if (this.pendingObstacleFinalize) {
+          await this.finalizeObstacleUnlocked();
+        }
+        const runStart = i;
         while (i < ops.length && ops[i].type === 'stir') {
-          const cur = ops[i] as Extract<RecipeOp, { type: 'stir' }>;
-          this.submitStirDispatch(cur);
-          if (record) this.recipeLog.push(structuredClone(cur));
           i++;
+        }
+        for (let k = runStart; k < i; k++) {
+          const cur = ops[k] as Extract<RecipeOp, { type: 'stir' }>;
+          const isLast = k === i - 1;
+          this.submitStirDispatch(cur);
+          if (record) {
+            const logged = structuredClone(cur);
+            if (!isLast) {
+              logged.project = false;
+            } else {
+              delete logged.project;
+            }
+            this.recipeLog.push(logged);
+          }
         }
         const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stir-project' });
         this.encodeBoundaryAndProject(encoder);
@@ -1179,6 +1238,9 @@ export class SimulationEngine {
       }
 
       if (op.type === 'splat-dye') {
+        if (this.pendingObstacleFinalize) {
+          await this.finalizeObstacleUnlocked();
+        }
         while (i < ops.length && ops[i].type === 'splat-dye') {
           const cur = ops[i] as Extract<RecipeOp, { type: 'splat-dye' }>;
           this.submitSplatDyeDispatch(cur);
@@ -1190,21 +1252,29 @@ export class SimulationEngine {
 
       if (op.type === 'set-obstacle') {
         const targetSolid = op.solid;
+        const runStart = i;
         while (
           i < ops.length &&
           ops[i].type === 'set-obstacle' &&
           (ops[i] as Extract<RecipeOp, { type: 'set-obstacle' }>).solid === targetSolid
         ) {
-          const cur = ops[i] as Extract<RecipeOp, { type: 'set-obstacle' }>;
-          this.submitPaintObstacleDispatch(cur);
-          if (record) this.recipeLog.push(structuredClone(cur));
           i++;
         }
-        await this.refreshInflowMask(true);
-        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacle-project' });
-        this.solver.markSolidDirty();
-        this.encodeBoundaryAndProject(encoder);
-        this.gpu.device.queue.submit([encoder.finish()]);
+        for (let k = runStart; k < i; k++) {
+          const cur = ops[k] as Extract<RecipeOp, { type: 'set-obstacle' }>;
+          const isLast = k === i - 1;
+          this.submitPaintObstacleDispatch(cur);
+          if (record) {
+            const logged = structuredClone(cur);
+            if (!isLast) {
+              logged.project = false;
+            } else {
+              delete logged.project;
+            }
+            this.recipeLog.push(logged);
+          }
+        }
+        await this.finalizeObstacleUnlocked();
         continue;
       }
 
@@ -1216,12 +1286,23 @@ export class SimulationEngine {
   private async applyOpUnlocked(op: RecipeOp, record: boolean): Promise<void> {
     validateRecipeOp(op);
 
+    if (
+      this.pendingObstacleFinalize &&
+      op.type !== 'set-obstacle' &&
+      op.type !== 'clear-obstacles' &&
+      op.type !== 'preset'
+    ) {
+      await this.finalizeObstacleUnlocked();
+    }
+
     switch (op.type) {
       case 'stir': {
         this.submitStirDispatch(op);
-        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stir-project' });
-        this.encodeBoundaryAndProject(encoder);
-        this.gpu.device.queue.submit([encoder.finish()]);
+        if (op.project !== false) {
+          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stir-project' });
+          this.encodeBoundaryAndProject(encoder);
+          this.gpu.device.queue.submit([encoder.finish()]);
+        }
         break;
       }
 
@@ -1232,17 +1313,16 @@ export class SimulationEngine {
 
       case 'set-obstacle': {
         this.submitPaintObstacleDispatch(op);
-        await this.refreshInflowMask(true);
-        {
-          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacle-project' });
-          this.solver.markSolidDirty();
-          this.encodeBoundaryAndProject(encoder);
-          this.gpu.device.queue.submit([encoder.finish()]);
+        if (op.project === false) {
+          this.pendingObstacleFinalize = true;
+        } else {
+          await this.finalizeObstacleUnlocked();
         }
         break;
       }
 
       case 'clear-obstacles': {
+        this.pendingObstacleFinalize = false;
         {
           const encoder = this.gpu.device.createCommandEncoder({ label: 'op:clear-obstacles' });
           this.grid.solid.clear(encoder);
@@ -1279,14 +1359,29 @@ export class SimulationEngine {
       if (op.type === 'step') {
         this.recordStep(Math.floor(op.count), op.dt ?? this.config.dt);
       } else {
-        this.recipeLog.push(structuredClone(op));
+        const logged = structuredClone(op);
+        if ((logged.type === 'stir' || logged.type === 'set-obstacle') && logged.project === true) {
+          delete logged.project;
+        }
+        this.recipeLog.push(logged);
       }
     }
   }
 
   async runRecipe(ops: RecipeOp[]): Promise<SimMetrics> {
     return this.runExclusive(async () => {
-      await this.applyOpBatchUnlocked(ops, true);
+      if (!Array.isArray(ops)) {
+        throw new Error('Recipe ops must be an array.');
+      }
+      for (const op of ops) {
+        validateRecipeOp(op);
+      }
+      for (const op of ops) {
+        await this.applyOpUnlocked(op, true);
+      }
+      if (this.pendingObstacleFinalize) {
+        await this.finalizeObstacleUnlocked();
+      }
       await this.gpu.device.queue.onSubmittedWorkDone();
       return this.getMetricsUnlocked();
     });
@@ -1418,6 +1513,8 @@ export class SimulationEngine {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.pendingInteractiveOps.length = 0;
     this.metricsCollector.destroy();
     this.solver.destroy();
     this.grid.destroy();

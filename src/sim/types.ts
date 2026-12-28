@@ -131,6 +131,8 @@ export type RecipeOp =
       y1: number;
       radius: number;
       strength: number;
+      /** When false, applies velocity impulse without running pressure projection (part of a coalesced batch). Defaults to true. */
+      project?: boolean;
     }
   | {
       type: 'splat-dye';
@@ -149,6 +151,8 @@ export type RecipeOp =
       y1?: number;
       radius: number;
       solid: boolean;
+      /** When false, stamps obstacle cells without refreshing inflow mask / projecting (part of a coalesced batch). Defaults to true. */
+      project?: boolean;
     }
   | {
       type: 'clear-obstacles';
