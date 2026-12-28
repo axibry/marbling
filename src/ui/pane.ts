@@ -15,7 +15,7 @@ export function createControlPane(
   const pane = new Pane({
     container,
     title: 'Controls',
-    expanded: typeof window === 'undefined' ? true : window.innerWidth > 768,
+    expanded: typeof window === 'undefined' ? true : window.innerWidth > 720,
   });
 
   const state: SimConfig = engine.getConfig();

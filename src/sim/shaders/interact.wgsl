@@ -42,10 +42,15 @@ fn shortest_delta(d: f32, periodic: bool) -> f32 {
   return d - round(d);
 }
 
-// Distance squared from point p in [0, 1]^2 to segment (p0 -> p1), periodic-aware.
+// Distance squared from point p in [0, 1]^2 to unwrapped segment (p0 -> p1), periodic-aware.
 fn seg_dist_sq(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, perX: bool, perY: bool) -> f32 {
-  let seg = vec2<f32>(shortest_delta(p1.x - p0.x, perX), shortest_delta(p1.y - p0.y, perY));
-  let rel = vec2<f32>(shortest_delta(p.x - p0.x, perX), shortest_delta(p.y - p0.y, perY));
+  let seg = p1 - p0;
+  let mid = 0.5 * (p0 + p1);
+  let pNear = mid + vec2<f32>(
+    shortest_delta(p.x - mid.x, perX),
+    shortest_delta(p.y - mid.y, perY),
+  );
+  let rel = pNear - p0;
   let len2 = dot(seg, seg);
   var t = 0.0;
   if (len2 > 1e-10) {

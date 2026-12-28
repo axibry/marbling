@@ -37,6 +37,13 @@ fn idx_cell(i: u32, j: u32, n: u32) -> u32 {
   return j * n + i;
 }
 
+fn inflow_edge_index(p: f32, bc: u32, n: u32) -> u32 {
+  if (bc == 0u) {
+    return wrap_i(i32(floor(p)), i32(n));
+  }
+  return min(u32(max(floor(p), 0.0)), n - 1u);
+}
+
 // Sample horizontal velocity u at grid coordinates (px, py) in [0, N]^2.
 // u[i, j] lives at (i, j + 0.5).
 fn sample_u(px_in: f32, py_in: f32) -> f32 {
@@ -48,7 +55,7 @@ fn sample_u(px_in: f32, py_in: f32) -> f32 {
   var py = py_in;
 
   if (params.bcX == 2u && px <= 0.0) {
-    let jRow = min(u32(max(floor(py), 0.0)), n - 1u);
+    let jRow = inflow_edge_index(py, params.bcY, n);
     let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5 && inflowMask[jRow] > 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
@@ -122,7 +129,7 @@ fn sample_v(px_in: f32, py_in: f32) -> f32 {
   var py = py_in;
 
   if (params.bcY == 2u && py <= 0.0) {
-    let iCol = min(u32(max(floor(px), 0.0)), n - 1u);
+    let iCol = inflow_edge_index(px, params.bcX, n);
     let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5 && inflowMask[n + iCol] > 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }

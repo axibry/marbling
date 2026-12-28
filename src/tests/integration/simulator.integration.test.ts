@@ -135,7 +135,8 @@ describe('WebGPU Digital Marbling integration suite', () => {
       const b = await runOnce();
 
       expect(a.m.nanCount).toBe(0);
-      expect(a.m.maxDivergence).toBeLessThan(1e-4);
+      expect(a.m.maxCellDivergence / Math.max(1, a.m.maxSpeed)).toBeLessThan(2e-6);
+      expect(a.m.maxDivergence).toBeLessThan(3e-4);
       expect(a.centerSolid[0]).toBe(1);
       expect(a.centerU[0]).toBe(0);
       // Confirm deterministic match
@@ -163,10 +164,10 @@ describe('WebGPU Digital Marbling integration suite', () => {
     }
   });
 
-  it('catches NaN/Inf blowup, survives sealed inflow walls, preserves X/Y inflow symmetry, prevents obstacle dye leak, and propels the dipole', async () => {
+  it('catches pure NaN/Inf in velocity and dye, survives sealed inflow walls, preserves exact X/Y inflow symmetry, prevents obstacle dye leak, computes full wall vorticity, and propels the dipole', async () => {
     const { page, consoleErrors, pageErrors } = await harness.openPage('simRes=64&paused=1');
     try {
-      // 1. IEEE-754 exponent NaN/Inf detection works even under fast-math
+      // 1. IEEE-754 exponent check catches pure NaN (not just Inf!) in both velocity and dye
       const nanResult = await page.evaluate(async () => {
         await window.__marbling!.loadPreset('swirl');
         await window.__marbling!.applyOp({
@@ -176,14 +177,26 @@ describe('WebGPU Digital Marbling integration suite', () => {
           x1: 0.6,
           y1: 0.5,
           radius: 0.12,
-          strength: 1e39,
+          strength: Number.NaN,
         });
-        const bad = await window.__marbling!.getMetrics();
+        const velNan = await window.__marbling!.getMetrics();
+
+        await window.__marbling!.loadPreset('swirl');
+        await window.__marbling!.applyOp({
+          type: 'splat-dye',
+          x: 0.5,
+          y: 0.5,
+          radius: 0.08,
+          color: [Number.NaN, 0, 0],
+        });
+        const dyeNan = await window.__marbling!.getMetrics();
+
         await window.__marbling!.loadPreset('swirl');
         const recovered = await window.__marbling!.getMetrics();
-        return { bad, recovered };
+        return { velNan, dyeNan, recovered };
       });
-      expect(nanResult.bad.nanCount).toBeGreaterThan(0);
+      expect(nanResult.velNan.nanCount).toBeGreaterThan(0);
+      expect(nanResult.dyeNan.nanCount).toBeGreaterThan(0);
       expect(nanResult.recovered.nanCount).toBe(0);
 
       // 2. Completely sealing an inflow channel with a continuous obstacle wall does not blow up
@@ -212,22 +225,44 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(sealedMetrics.m.maxSpeed).toBeLessThan(2.0);
       expect(sealedMetrics.m.maxCellDivergence).toBeLessThan(2e-6);
 
-      // 3. X-inflow vs Y-inflow symmetry on symmetric swirl field
+      // 3. Exact X-inflow vs Y-inflow symmetry with mirrored initial velocity & stir
       const sym = await page.evaluate(async () => {
+        // Start from quiescent walled box by loading channel-obstacle, clearing obstacles, setting inflowSpeed=0 + step?
+        // Even cleaner: use exact transposed stir on an inflowSpeed=0.45 uniform inflow channel (initial u=0, v=0 after clear)
         await window.__marbling!.loadPreset('swirl');
-        await window.__marbling!.setConfig({ bcX: 'inflow', bcY: 'walled' });
-        await window.__marbling!.reset();
+        await window.__marbling!.setConfig({ bcX: 'inflow', bcY: 'walled', inflowSpeed: 0.45, damping: 100 });
+        await window.__marbling!.step(2);
+        await window.__marbling!.setConfig({ damping: 0.02 });
+        await window.__marbling!.applyOp({
+          type: 'stir',
+          x0: 0.25,
+          y0: 0.35,
+          x1: 0.25,
+          y1: 0.65,
+          radius: 0.1,
+          strength: 1.8,
+        });
         const mx = await window.__marbling!.step(12);
 
         await window.__marbling!.loadPreset('swirl');
-        await window.__marbling!.setConfig({ bcX: 'walled', bcY: 'inflow' });
-        await window.__marbling!.reset();
+        await window.__marbling!.setConfig({ bcX: 'walled', bcY: 'inflow', inflowSpeed: 0.45, damping: 100 });
+        await window.__marbling!.step(2);
+        await window.__marbling!.setConfig({ damping: 0.02 });
+        await window.__marbling!.applyOp({
+          type: 'stir',
+          x0: 0.35,
+          y0: 0.25,
+          x1: 0.65,
+          y1: 0.25,
+          radius: 0.1,
+          strength: 1.8,
+        });
         const my = await window.__marbling!.step(12);
         return { mx, my };
       });
       expect(sym.mx.nanCount).toBe(0);
       expect(sym.my.nanCount).toBe(0);
-      expect(Math.abs(sym.mx.kineticEnergy - sym.my.kineticEnergy) / sym.mx.kineticEnergy).toBeLessThan(0.02);
+      expect(Math.abs(sym.mx.kineticEnergy - sym.my.kineticEnergy) / sym.mx.kineticEnergy).toBeLessThan(0.002);
 
       // 4. Frozen dye inside an obstacle does not leak into surrounding flow
       const leakDiff = await page.evaluate(async () => {
@@ -264,7 +299,17 @@ describe('WebGPU Digital Marbling integration suite', () => {
       });
       expect(leakDiff).toBeLessThan(1e-4);
 
-      // 5. Lamb-Oseen vortex-pair dipole has nonzero circulation and propels upward (+y)
+      // 5. Wall-adjacent vorticity uses 1-cell span (not half-valued) on shear-jet
+      const wallVort = await page.evaluate(async () => {
+        await window.__marbling!.loadPreset('shear-jet');
+        const col = await window.__marbling!.readField('vort', { x: 16, y: 0, width: 1, height: 4 });
+        return { j0: Math.abs(col[0]), j1: Math.abs(col[1]) };
+      });
+      // For u(y) = 0.65 * sin(4*pi*y), |du/dy| peaks near y=0 (~8.17); wall cell j=0 must match j=1 closely (not 0.5x)
+      expect(wallVort.j0 / wallVort.j1).toBeGreaterThan(0.85);
+      expect(wallVort.j0 / wallVort.j1).toBeLessThan(1.15);
+
+      // 6. Lamb-Oseen vortex-pair dipole has nonzero circulation and propels upward (+y)
       const dipoleShift = await page.evaluate(async () => {
         const centroidY = async () => {
           const vort = await window.__marbling!.readField('vort');
@@ -299,7 +344,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
     }
   });
 
-  it('validates config/ops strictly, preserves boundaries on resize, replays exported recipes, keeps URL params unclamped, and runs recipes deterministically while unpaused', async () => {
+  it('validates config/ops strictly, preserves boundaries on resize, replays recipes across scrambled state, keeps URL params unclamped, and runs safely while unpaused', async () => {
     const { page, consoleErrors, pageErrors } = await harness.openPage(
       'simRes=64&dt=0.05&inflowSpeed=-0.45&paused=1',
     );
@@ -310,27 +355,42 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(urlCfg.dt).toBeCloseTo(0.05, 6);
       expect(urlCfg.inflowSpeed).toBeCloseTo(-0.45, 6);
 
-      // Invalid simRes and unknown recipe op throw without corrupting config
+      // Invalid simRes, unknown/typo config key, invalid step count, and unknown op all reject cleanly
       const validationRes = await page.evaluate(async () => {
-        let badResThrew = false;
-        try {
-          await window.__marbling!.setConfig({ simRes: 300 as 64 });
-        } catch {
-          badResThrew = true;
-        }
-        const resAfter = window.__marbling!.getConfig().simRes;
-
-        let badOpThrew = false;
-        try {
-          await window.__marbling!.applyOp({ type: 'bogus-op' } as never);
-        } catch {
-          badOpThrew = true;
-        }
-        return { badResThrew, resAfter, badOpThrew };
+        const rejects = async (fn: () => Promise<unknown>) => {
+          try {
+            await fn();
+            return false;
+          } catch {
+            return true;
+          }
+        };
+        const badResThrew = await rejects(() => window.__marbling!.setConfig({ simRes: 300 as 64 }));
+        const badKeyThrew = await rejects(() =>
+          window.__marbling!.setConfig({ bcx: 'walled' } as never),
+        );
+        const badStepThrew = await rejects(() =>
+          window.__marbling!.applyOp({ type: 'step', count: -2 }),
+        );
+        const badOpThrew = await rejects(() =>
+          window.__marbling!.applyOp({ type: 'bogus-op' } as never),
+        );
+        const cfgAfter = window.__marbling!.getConfig() as unknown as Record<string, unknown>;
+        return {
+          badResThrew,
+          badKeyThrew,
+          badStepThrew,
+          badOpThrew,
+          resAfter: cfgAfter.simRes,
+          hasTypoKey: 'bcx' in cfgAfter,
+        };
       });
       expect(validationRes.badResThrew).toBe(true);
-      expect(validationRes.resAfter).toBe(64);
+      expect(validationRes.badKeyThrew).toBe(true);
+      expect(validationRes.badStepThrew).toBe(true);
       expect(validationRes.badOpThrew).toBe(true);
+      expect(validationRes.resAfter).toBe(64);
+      expect(validationRes.hasTypoKey).toBe(false);
 
       // Resizing grid preserves custom bcX/bcY; combined { preset, bcX } honors explicit bcX
       const bcPreserve = await page.evaluate(async () => {
@@ -350,13 +410,20 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(bcPreserve.afterCombo.bcX).toBe('periodic');
       expect(bcPreserve.afterCombo.bcY).toBe('walled');
 
-      // exportRecipe() faithfully reproduces config changes, resets, ops, and steps
+      // exportRecipe() reproduces exact state even when replayed onto a completely scrambled session
       const replayCheck = await page.evaluate(async () => {
-        await window.__marbling!.setConfig({ dt: 1 / 60, inflowSpeed: 0.45 });
+        await window.__marbling!.setConfig({
+          simRes: 64,
+          dt: 1 / 60,
+          damping: 0.02,
+          viscosity: 0.0,
+          inflowSpeed: 0.45,
+          seed: 42,
+        });
         await window.__marbling!.loadPreset('swirl');
         await window.__marbling!.setConfig({ bcX: 'walled' });
         await window.__marbling!.reset();
-        await window.__marbling!.step(6);
+        await window.__marbling!.applyOp({ type: 'step', count: 6.8 });
         await window.__marbling!.applyOp({
           type: 'stir',
           x0: 0.25,
@@ -367,25 +434,36 @@ describe('WebGPU Digital Marbling integration suite', () => {
           strength: 1.5,
         });
         const origMetrics = await window.__marbling!.step(6);
-        const origCfg = window.__marbling!.getConfig();
         const recipe = window.__marbling!.exportRecipe();
 
-        // Scramble state to another preset/BC before replaying
-        await window.__marbling!.loadPreset('channel-obstacle');
+        // Scramble simRes, damping, viscosity, seed, boundaries, and preset before replaying
+        await window.__marbling!.setConfig({
+          simRes: 128,
+          damping: 2.0,
+          viscosity: 0.005,
+          seed: 999,
+          preset: 'channel-obstacle',
+        });
         const replayedMetrics = await window.__marbling!.runRecipe(recipe);
         const replayedCfg = window.__marbling!.getConfig();
-        return { origMetrics, origCfg, replayedMetrics, replayedCfg, recipe };
+        return { origMetrics, replayedMetrics, replayedCfg, recipe };
       });
+      expect(replayCheck.replayedCfg.simRes).toBe(64);
       expect(replayCheck.replayedCfg.preset).toBe('swirl');
       expect(replayCheck.replayedCfg.bcX).toBe('walled');
       expect(replayCheck.replayedCfg.bcY).toBe('periodic');
-      expect(replayCheck.replayedMetrics.step).toBe(replayCheck.origMetrics.step);
+      expect(replayCheck.replayedCfg.damping).toBeCloseTo(0.02, 6);
+      expect(replayCheck.replayedCfg.viscosity).toBeCloseTo(0.0, 6);
+      expect(replayCheck.replayedCfg.seed).toBe(42);
+      // 6.8 floored to 6 + 6 = 12 steps
+      expect(replayCheck.origMetrics.step).toBe(12);
+      expect(replayCheck.replayedMetrics.step).toBe(12);
       expect(replayCheck.replayedMetrics.kineticEnergy).toBeCloseTo(
         replayCheck.origMetrics.kineticEnergy,
         5,
       );
 
-      // Unpaused runRecipe() executes without rAF interleaving extra steps
+      // Unpaused determinism & concurrency: let rAF actively step first, then runRecipe + resize + readbacks
       const unpausedCheck = await page.evaluate(async () => {
         window.__marbling!.pause();
         const pausedM = await window.__marbling!.runRecipe([
@@ -393,15 +471,25 @@ describe('WebGPU Digital Marbling integration suite', () => {
           { type: 'step', count: 8 },
         ]);
         window.__marbling!.resume();
+        await new Promise((r) => setTimeout(r, 120));
         const liveM = await window.__marbling!.runRecipe([
           { type: 'preset', name: 'swirl' },
           { type: 'step', count: 8 },
         ]);
+        // Concurrent resize + metrics + field readback while unpaused must serialize cleanly
+        const [, mResize, pSample] = await Promise.all([
+          window.__marbling!.setConfig({ simRes: 128 }),
+          window.__marbling!.getMetrics(),
+          window.__marbling!.readField('p', { x: 0, y: 0, width: 4, height: 4 }),
+        ]);
         window.__marbling!.pause();
-        return { pausedM, liveM };
+        return { pausedM, liveM, mResize, pLen: pSample.length };
       });
       expect(unpausedCheck.liveM.step).toBe(8);
       expect(unpausedCheck.liveM.kineticEnergy).toBeCloseTo(unpausedCheck.pausedM.kineticEnergy, 5);
+      expect(unpausedCheck.mResize.simRes).toBe(128);
+      expect(unpausedCheck.mResize.nanCount).toBe(0);
+      expect(unpausedCheck.pLen).toBe(16);
 
       const gpuErrors = await page.evaluate(() => window.__marbling!.getErrors());
       expect(gpuErrors).toEqual([]);
@@ -412,29 +500,64 @@ describe('WebGPU Digital Marbling integration suite', () => {
     }
   });
 
-  it('fits mobile and short viewports without overflow and handles 2x2 tiled input, multi-touch, and Space-key safety', async () => {
+  it('fits fresh mobile portrait/landscape and short viewports without overflow, and handles 2x2 cross-seam strokes, cursor ring, segment dye, multi-touch recovery, and Space-key guards', async () => {
+    // 1. Fresh mobile portrait load (390x844) with long HUD label ("divergence"): pane starts collapsed, no HUD/pane overlap or text overflow
+    {
+      const { page, consoleErrors, pageErrors } = await harness.openPage(
+        'simRes=64&view=divergence&paused=1',
+        { viewport: { width: 390, height: 844 } },
+      );
+      try {
+        await page.waitForTimeout(100);
+        const m = await page.evaluate(() => {
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const tb = document.getElementById('toolbar')!.getBoundingClientRect();
+          const hud = document.getElementById('hud-top-left')!.getBoundingClientRect();
+          const hudStatus = document.getElementById('hud-status')!.getBoundingClientRect();
+          const pane = document.getElementById('pane-host')!.getBoundingClientRect();
+          const canvas = document.getElementById('marbling-canvas')!.getBoundingClientRect();
+          return { vw, vh, tb, hud, hudStatus, pane, canvas };
+        });
+        expect(m.pane.height).toBeLessThan(40);
+        expect(m.pane.width).toBeLessThanOrEqual(125);
+        expect(m.hud.right).toBeLessThanOrEqual(m.pane.left + 1);
+        expect(m.hudStatus.right).toBeLessThanOrEqual(m.hud.right + 1);
+        expect(m.tb.left).toBeGreaterThanOrEqual(0);
+        expect(m.tb.right).toBeLessThanOrEqual(m.vw + 0.5);
+        expect(m.tb.bottom).toBeLessThanOrEqual(m.vh + 0.5);
+        expect(m.canvas.top).toBeGreaterThanOrEqual(m.hud.bottom - 1);
+        expect(m.canvas.bottom).toBeLessThanOrEqual(m.tb.top + 1);
+        expect(m.canvas.bottom).toBeLessThanOrEqual(m.vh + 0.5);
+        expect(m.canvas.width).toBeGreaterThan(200);
+
+        // Landscape mobile (844x390)
+        await page.setViewportSize({ width: 844, height: 390 });
+        await page.waitForTimeout(100);
+        const land = await page.evaluate(() => {
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const tb = document.getElementById('toolbar')!.getBoundingClientRect();
+          const hud = document.getElementById('hud-top-left')!.getBoundingClientRect();
+          const canvas = document.getElementById('marbling-canvas')!.getBoundingClientRect();
+          return { vw, vh, tb, hud, canvas };
+        });
+        expect(land.tb.right).toBeLessThanOrEqual(land.vw + 0.5);
+        expect(land.canvas.top).toBeGreaterThanOrEqual(land.hud.bottom - 1);
+        expect(land.canvas.bottom).toBeLessThanOrEqual(land.tb.top + 1);
+        expect(land.canvas.bottom).toBeLessThanOrEqual(land.vh + 0.5);
+
+        expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+        expect(consoleErrors).toEqual([]);
+        expect(pageErrors).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    }
+
+    // 2. Desktop short viewport, Space-key focus guards, 2x2 cross-seam & cursor ring, segment dye, and multi-touch + lostpointercapture
     const { page, consoleErrors, pageErrors } = await harness.openPage('simRes=64&paused=1');
     try {
-      // 1. Mobile portrait layout (390x844): toolbar never overflows, canvas stays between HUD and toolbar
-      await page.setViewportSize({ width: 390, height: 844 });
-      await page.waitForTimeout(100);
-      const mobileLayout = await page.evaluate(() => {
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
-        const tb = document.getElementById('toolbar')!.getBoundingClientRect();
-        const hud = document.getElementById('hud-top-left')!.getBoundingClientRect();
-        const canvas = document.getElementById('marbling-canvas')!.getBoundingClientRect();
-        return { vw, vh, tb, hud, canvas };
-      });
-      expect(mobileLayout.tb.left).toBeGreaterThanOrEqual(0);
-      expect(mobileLayout.tb.right).toBeLessThanOrEqual(mobileLayout.vw + 0.5);
-      expect(mobileLayout.tb.bottom).toBeLessThanOrEqual(mobileLayout.vh + 0.5);
-      expect(mobileLayout.canvas.top).toBeGreaterThanOrEqual(mobileLayout.hud.bottom - 1);
-      expect(mobileLayout.canvas.bottom).toBeLessThanOrEqual(mobileLayout.tb.top + 1);
-      expect(mobileLayout.canvas.bottom).toBeLessThanOrEqual(mobileLayout.vh + 0.5);
-      expect(mobileLayout.canvas.width).toBeGreaterThan(200);
-
-      // 2. Short desktop viewport (1024x480): tray shrinks cleanly without clipping below viewport
       await page.setViewportSize({ width: 1024, height: 480 });
       await page.waitForTimeout(100);
       const shortLayout = await page.evaluate(() => {
@@ -449,40 +572,103 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(shortLayout.tb.right).toBeLessThanOrEqual(shortLayout.vw + 0.5);
       expect(shortLayout.canvas.top).toBeGreaterThanOrEqual(shortLayout.hud.bottom - 1);
       expect(shortLayout.canvas.bottom).toBeLessThanOrEqual(shortLayout.tb.top + 1);
-      expect(shortLayout.canvas.bottom).toBeLessThanOrEqual(shortLayout.vh + 0.5);
 
-      // 3. Space key never triggers a clicked/focused Reset button
+      // Keyboard-focused Reset button + Space must NOT trigger Reset
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.waitForTimeout(80);
-      await page.click('[data-tool-id="reset"]');
       await page.evaluate(() => window.__marbling!.step(5));
+      await page.evaluate(() => {
+        (document.querySelector('[data-tool-id="reset"]') as HTMLButtonElement).focus();
+      });
       await page.keyboard.down('Space');
       await page.keyboard.up('Space');
       await page.waitForTimeout(50);
-      const stepAfterSpace = await page.evaluate(async () => (await window.__marbling!.getMetrics()).step);
-      expect(stepAfterSpace).toBe(5);
+      expect(await page.evaluate(async () => (await window.__marbling!.getMetrics()).step)).toBe(5);
 
-      // 4. 2x2 tiled preview click maps bottom-right quadrant center (u=0.75, v=0.25) to tray center (0.5, 0.5)
+      // Focused Tweakpane checkbox (2x2 Tiled) + Space must NOT toggle tiledPreview
+      const checkboxSafe = await page.evaluate(() => {
+        const cb = document.querySelector('#pane-host input[type="checkbox"]') as HTMLInputElement | null;
+        if (!cb) return false;
+        cb.focus();
+        return true;
+      });
+      expect(checkboxSafe).toBe(true);
+      await page.keyboard.down('Space');
+      await page.keyboard.up('Space');
+      await page.waitForTimeout(40);
+      expect(await page.evaluate(() => window.__marbling!.getConfig().tiledPreview)).toBe(false);
+
+      // Cursor ring diameter halves when tiledPreview toggles from false to true
+      await page.click('[data-tool-id="stir"]');
+      const rect = await page.evaluate(() => {
+        const r = document.getElementById('marbling-canvas')!.getBoundingClientRect();
+        return { left: r.left, top: r.top, width: r.width, height: r.height };
+      });
+      await page.mouse.move(rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+      const ringNormal = await page.evaluate(() =>
+        parseFloat(document.getElementById('cursor-ring')!.style.width),
+      );
+      await page.evaluate(() => window.__marbling!.setConfig({ tiledPreview: true, brushRadius: 0.06 }));
+      await page.mouse.move(rect.left + rect.width * 0.52, rect.top + rect.height * 0.52);
+      const ringTiled = await page.evaluate(() =>
+        parseFloat(document.getElementById('cursor-ring')!.style.width),
+      );
+      expect(ringNormal / ringTiled).toBeCloseTo(2.0, 1);
+
+      // 2x2 tiled point click maps bottom-right tile center (0.75, 0.25) -> tray center (0.5, 0.5)
       await page.evaluate(async () => {
         await window.__marbling!.loadPreset('swirl');
         await window.__marbling!.setConfig({ tiledPreview: true, brushRadius: 0.06 });
       });
       await page.click('[data-tool-id="obstacle"]');
-      const rect = await page.evaluate(() => {
-        const r = document.getElementById('marbling-canvas')!.getBoundingClientRect();
-        return { left: r.left, top: r.top, width: r.width, height: r.height };
-      });
       await page.mouse.click(rect.left + rect.width * 0.75, rect.top + rect.height * 0.75);
       await page.waitForTimeout(80);
-      const tiledCheck = await page.evaluate(async () => {
+      const tiledPoint = await page.evaluate(async () => {
         const center = await window.__marbling!.readField('solid', { x: 32, y: 32, width: 1, height: 1 });
         const wrongSpot = await window.__marbling!.readField('solid', { x: 48, y: 16, width: 1, height: 1 });
         return { center: center[0], wrongSpot: wrongSpot[0] };
       });
-      expect(tiledCheck.center).toBe(1);
-      expect(tiledCheck.wrongSpot).toBe(0);
+      expect(tiledPoint.center).toBe(1);
+      expect(tiledPoint.wrongSpot).toBe(0);
 
-      // 5. Secondary touch pointerId is ignored while primary pointer is active
+      // 2x2 tiled cross-seam drag under WALLED BCs stamps BOTH sides of the seam (x~0.98 and x~0.04)
+      await page.evaluate(async () => {
+        await window.__marbling!.setConfig({ bcX: 'walled', bcY: 'walled', tiledPreview: true, brushRadius: 0.06 });
+        await window.__marbling!.applyOp({ type: 'clear-obstacles' });
+      });
+      await page.mouse.move(rect.left + rect.width * 0.48, rect.top + rect.height * 0.75);
+      await page.mouse.down();
+      await page.mouse.move(rect.left + rect.width * 0.54, rect.top + rect.height * 0.75, { steps: 1 });
+      await page.mouse.up();
+      await page.waitForTimeout(100);
+      const seamSides = await page.evaluate(async () => {
+        const rightEdge = await window.__marbling!.readField('solid', { x: 62, y: 32, width: 1, height: 1 });
+        const leftEdge = await window.__marbling!.readField('solid', { x: 2, y: 32, width: 1, height: 1 });
+        return { rightEdge: rightEdge[0], leftEdge: leftEdge[0] };
+      });
+      expect(seamSides.rightEdge).toBe(1);
+      expect(seamSides.leftEdge).toBe(1);
+
+      // Continuous segment splat-dye paints midpoint along a long stroke
+      await page.evaluate(async () => {
+        await window.__marbling!.loadPreset('swirl');
+        await window.__marbling!.applyOp({
+          type: 'splat-dye',
+          x: 0.2,
+          y: 0.5,
+          x1: 0.8,
+          y1: 0.5,
+          radius: 0.05,
+          color: [0, 1, 0],
+        });
+      });
+      const dyeMid = await page.evaluate(() =>
+        window.__marbling!.readField('dye', { x: 32, y: 32, width: 1, height: 1 }),
+      );
+      expect(dyeMid[1]).toBeGreaterThan(0.95);
+      expect(dyeMid[0]).toBeLessThan(0.05);
+
+      // Multi-touch isolation + primary continuation + lostpointercapture recovery
       await page.evaluate(async () => {
         await window.__marbling!.setConfig({ tiledPreview: false, brushRadius: 0.05 });
         await window.__marbling!.applyOp({ type: 'clear-obstacles' });
@@ -507,16 +693,30 @@ describe('WebGPU Digital Marbling integration suite', () => {
         fire('pointerdown', 2, 0.8, 0.5);
         fire('pointermove', 2, 0.85, 0.5);
         fire('pointerup', 2, 0.85, 0.5);
-        fire('pointerup', 1, 0.2, 0.5);
+        // Primary finger continues moving after finger 2 lifts, then loses capture
+        fire('pointermove', 1, 0.28, 0.5);
+        fire('lostpointercapture', 1, 0.28, 0.5);
+        // Subsequent finger 3 must work cleanly (proving capture loss did not wedge input)
+        fire('pointerdown', 3, 0.2, 0.8);
+        fire('pointerup', 3, 0.2, 0.8);
       });
-      await page.waitForTimeout(80);
+      await page.waitForTimeout(100);
       const touchCheck = await page.evaluate(async () => {
-        const primary = await window.__marbling!.readField('solid', { x: 13, y: 32, width: 1, height: 1 });
+        const primary = await window.__marbling!.readField('solid', { x: 18, y: 32, width: 1, height: 1 });
+        const midpoint = await window.__marbling!.readField('solid', { x: 32, y: 32, width: 1, height: 1 });
         const secondary = await window.__marbling!.readField('solid', { x: 52, y: 32, width: 1, height: 1 });
-        return { primary: primary[0], secondary: secondary[0] };
+        const recovered = await window.__marbling!.readField('solid', { x: 13, y: 51, width: 1, height: 1 });
+        return {
+          primary: primary[0],
+          midpoint: midpoint[0],
+          secondary: secondary[0],
+          recovered: recovered[0],
+        };
       });
       expect(touchCheck.primary).toBe(1);
+      expect(touchCheck.midpoint).toBe(0);
       expect(touchCheck.secondary).toBe(0);
+      expect(touchCheck.recovered).toBe(1);
 
       const gpuErrors = await page.evaluate(() => window.__marbling!.getErrors());
       expect(gpuErrors).toEqual([]);

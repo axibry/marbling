@@ -63,6 +63,7 @@ export class MetricsCollector {
         this.grid.vort,
         this.grid.solid,
         this.partialsBuf,
+        this.grid.dye.read,
       ],
       this.grid.n,
       this.grid.n,

@@ -1,5 +1,15 @@
 import type { SimulationEngine } from '../sim/engine';
-import { hexToRgbNormalized, type ToolMode } from '../sim/types';
+import { hexToRgbNormalized, type BoundaryMode, type ToolMode } from '../sim/types';
+
+export interface TraySegment {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+const MOBILE_BREAKPOINT_PX = 720;
+const MAX_STROKE_SEG_LEN = 0.25;
 
 export function wrapUnit(v: number): number {
   return v - Math.floor(v);
@@ -10,21 +20,97 @@ export function mapCanvasPointToTray(u: number, v: number, tiled: boolean): [num
   return [wrapUnit(u * 2.0), wrapUnit(v * 2.0)];
 }
 
+function splitAtIntegerSeam(seg: TraySegment, axis: 'x' | 'y'): TraySegment[] {
+  const a0 = axis === 'x' ? seg.x0 : seg.y0;
+  const a1 = axis === 'x' ? seg.x1 : seg.y1;
+  if (a0 === a1) return [seg];
+
+  const seam = a1 > a0 ? Math.floor(a0) + 1 : Math.ceil(a0) - 1;
+  const crosses = a1 > a0 ? a0 < seam && a1 > seam : a0 > seam && a1 < seam;
+  if (!crosses) return [seg];
+
+  const t = (seam - a0) / (a1 - a0);
+  const mx = axis === 'x' ? seam : seg.x0 + t * (seg.x1 - seg.x0);
+  const my = axis === 'y' ? seam : seg.y0 + t * (seg.y1 - seg.y0);
+  return [
+    { x0: seg.x0, y0: seg.y0, x1: mx, y1: my },
+    { x0: mx, y0: my, x1: seg.x1, y1: seg.y1 },
+  ];
+}
+
+/**
+ * Maps a canvas-space stroke (u0,v0)->(u1,v1) into one or more tray-space segments.
+ * - Subdivides strokes longer than 0.25 tray units so periodic shortest_delta never wraps backwards.
+ * - In 2x2 tiled preview, splits segments that cross a tile seam along non-periodic axes so both
+ *   sides of the seam receive stamps cleanly.
+ */
+export function mapCanvasStrokeToTraySegments(
+  u0: number,
+  v0: number,
+  u1: number,
+  v1: number,
+  tiled: boolean,
+  bcX: BoundaryMode = 'periodic',
+  bcY: BoundaryMode = 'periodic',
+): TraySegment[] {
+  const scale = tiled ? 2.0 : 1.0;
+  const rawX0 = u0 * scale;
+  const rawY0 = v0 * scale;
+  const rawX1 = u1 * scale;
+  const rawY1 = v1 * scale;
+
+  const dx = rawX1 - rawX0;
+  const dy = rawY1 - rawY0;
+  const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / MAX_STROKE_SEG_LEN));
+
+  const pieces: TraySegment[] = [];
+  for (let s = 0; s < steps; s++) {
+    const t0 = s / steps;
+    const t1 = (s + 1) / steps;
+    let chunk: TraySegment[] = [
+      {
+        x0: rawX0 + dx * t0,
+        y0: rawY0 + dy * t0,
+        x1: rawX0 + dx * t1,
+        y1: rawY0 + dy * t1,
+      },
+    ];
+
+    if (tiled && bcX !== 'periodic') {
+      chunk = chunk.flatMap((c) => splitAtIntegerSeam(c, 'x'));
+    }
+    if (tiled && bcY !== 'periodic') {
+      chunk = chunk.flatMap((c) => splitAtIntegerSeam(c, 'y'));
+    }
+
+    for (const c of chunk) {
+      if (!tiled) {
+        pieces.push(c);
+        continue;
+      }
+      const tileX = bcX === 'periodic' ? Math.floor(c.x0) : Math.floor(0.5 * (c.x0 + c.x1));
+      const tileY = bcY === 'periodic' ? Math.floor(c.y0) : Math.floor(0.5 * (c.y0 + c.y1));
+      pieces.push({
+        x0: c.x0 - tileX,
+        y0: c.y0 - tileY,
+        x1: c.x1 - tileX,
+        y1: c.y1 - tileY,
+      });
+    }
+  }
+
+  return pieces;
+}
+
 export function mapCanvasStrokeToTray(
   u0: number,
   v0: number,
   u1: number,
   v1: number,
   tiled: boolean,
-): { x0: number; y0: number; x1: number; y1: number } {
-  if (!tiled) {
-    return { x0: u0, y0: v0, x1: u1, y1: v1 };
-  }
-  const x0 = wrapUnit(u0 * 2.0);
-  const y0 = wrapUnit(v0 * 2.0);
-  const dx = (u1 - u0) * 2.0;
-  const dy = (v1 - v0) * 2.0;
-  return { x0, y0, x1: x0 + dx, y1: y0 + dy };
+): TraySegment {
+  const segs = mapCanvasStrokeToTraySegments(u0, v0, u1, v1, tiled, 'periodic', 'periodic');
+  return segs[0];
 }
 
 export class CanvasViewport {
@@ -98,10 +184,11 @@ export class CanvasViewport {
     const hudRect = document.getElementById('hud-top-left')?.getBoundingClientRect();
     const tbRect = document.getElementById('toolbar')?.getBoundingClientRect();
 
-    const gap = vw < 640 ? 10 : 14;
+    const isMobile = vw <= MOBILE_BREAKPOINT_PX;
+    const gap = isMobile ? 10 : 14;
     const topInset = hudRect && hudRect.height > 0 ? Math.ceil(hudRect.bottom) + gap : 56;
     const bottomInset = tbRect && tbRect.height > 0 ? Math.ceil(vh - tbRect.top) + gap : 76;
-    const sidePad = vw < 640 ? 10 : 28;
+    const sidePad = isMobile ? 10 : 28;
 
     const availW = Math.max(80, vw - sidePad * 2);
     const availH = Math.max(80, vh - topInset - bottomInset);
@@ -146,10 +233,19 @@ export class CanvasViewport {
     this.cursorRing.style.height = `${Math.max(8, radiusPx * 2)}px`;
   }
 
+  private resetInputState(): void {
+    this.activePointerId = null;
+    this.isPanning = false;
+    this.isDrawing = false;
+    this.spaceHeld = false;
+    this.viewportEl.classList.remove('panning');
+    this.cursorRing.style.display = 'none';
+  }
+
   private bindEvents(): void {
     window.addEventListener('keydown', (e) => {
       if (e.code === 'Space' && !isTypingTarget(e.target)) {
-        // Prevent Space from activating a previously focused toolbar button (e.g. Reset)
+        // Prevent Space from activating a focused toolbar button or Tweakpane checkbox
         e.preventDefault();
         this.spaceHeld = true;
         this.viewportEl.classList.add('panning');
@@ -163,6 +259,7 @@ export class CanvasViewport {
         }
       }
     });
+    window.addEventListener('blur', () => this.resetInputState());
 
     this.viewportEl.addEventListener(
       'wheel',
@@ -181,8 +278,12 @@ export class CanvasViewport {
     this.canvas.addEventListener('pointerdown', (e) => {
       // Ignore secondary touch/pen pointers while a primary stroke or pan is active
       if (this.activePointerId !== null) return;
+      try {
+        this.canvas.setPointerCapture(e.pointerId);
+      } catch {
+        // Synthetic or already-ended pointers may reject capture; continue safely
+      }
       this.activePointerId = e.pointerId;
-      this.canvas.setPointerCapture(e.pointerId);
       this.lastClientX = e.clientX;
       this.lastClientY = e.clientY;
 
@@ -220,23 +321,30 @@ export class CanvasViewport {
       }
 
       if (!this.isDrawing) return;
+      const cfg = this.engine.getConfig();
       const [u1, v1] = this.clientToCanvasUV(e.clientX, e.clientY);
-      const seg = mapCanvasStrokeToTray(
+      const segments = mapCanvasStrokeToTraySegments(
         this.lastCanvasU,
         this.lastCanvasV,
         u1,
         v1,
-        this.engine.getConfig().tiledPreview,
+        cfg.tiledPreview,
+        cfg.bcX,
+        cfg.bcY,
       );
       this.lastCanvasU = u1;
       this.lastCanvasV = v1;
-      void this.applyDragAction(seg.x0, seg.y0, seg.x1, seg.y1);
+      void this.applyDragSegments(segments);
     });
 
     const endPointer = (e: PointerEvent) => {
       if (e.pointerId !== this.activePointerId) return;
-      if (this.canvas.hasPointerCapture(e.pointerId)) {
-        this.canvas.releasePointerCapture(e.pointerId);
+      try {
+        if (this.canvas.hasPointerCapture(e.pointerId)) {
+          this.canvas.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore if capture was already lost
       }
       this.activePointerId = null;
       this.isPanning = false;
@@ -248,6 +356,7 @@ export class CanvasViewport {
 
     this.canvas.addEventListener('pointerup', endPointer);
     this.canvas.addEventListener('pointercancel', endPointer);
+    this.canvas.addEventListener('lostpointercapture', endPointer);
     this.canvas.addEventListener('pointerleave', () => {
       this.cursorRing.style.display = 'none';
     });
@@ -276,6 +385,13 @@ export class CanvasViewport {
     }
   }
 
+  private async applyDragSegments(segments: TraySegment[]): Promise<void> {
+    for (const seg of segments) {
+      await this.applyDragAction(seg.x0, seg.y0, seg.x1, seg.y1);
+    }
+    this.engine.render();
+  }
+
   private async applyDragAction(x0: number, y0: number, x1: number, y1: number): Promise<void> {
     const cfg = this.engine.getConfig();
     if (this.tool === 'stir') {
@@ -289,7 +405,6 @@ export class CanvasViewport {
         radius: cfg.brushRadius,
         strength: cfg.stirStrength,
       });
-      this.engine.render();
     } else if (this.tool === 'dye') {
       await this.engine.applyOp({
         type: 'splat-dye',
@@ -300,7 +415,6 @@ export class CanvasViewport {
         radius: cfg.brushRadius,
         color: hexToRgbNormalized(cfg.dyeColor),
       });
-      this.engine.render();
     } else if (this.tool === 'obstacle') {
       await this.engine.applyOp({
         type: 'set-obstacle',
@@ -311,13 +425,28 @@ export class CanvasViewport {
         radius: cfg.brushRadius * 0.75,
         solid: !this.eraseMode,
       });
-      this.engine.render();
     }
   }
 }
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  'checkbox',
+  'radio',
+  'button',
+  'submit',
+  'reset',
+  'range',
+  'color',
+  'file',
+]);
+
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+  if (target.isContentEditable) return true;
+  if (target.tagName === 'TEXTAREA') return true;
+  if (target.tagName === 'INPUT') {
+    const type = ((target as HTMLInputElement).type || 'text').toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
+  return false;
 }

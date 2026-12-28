@@ -108,4 +108,26 @@ describe('computeInflowMask BFS reachability', () => {
     expect(res.activeYInflow).toBe(n - 1);
     expect(res.mask[n + 8]).toBe(0);
   });
+
+  it('zeros all X inflow faces when the outflow edge column is completely solid', () => {
+    const n = 16;
+    const solid = new Float32Array(n * n);
+    for (let j = 0; j < n; j++) {
+      solid[idx(n - 1, j, n)] = 1;
+    }
+    const res = computeInflowMask(solid, n, 'inflow', 'walled');
+    expect(res.activeXInflow).toBe(0);
+    for (let j = 0; j < n; j++) expect(res.mask[j]).toBe(0);
+  });
+
+  it('treats a 1-cell diagonal solid wall as sealing under 4-connectivity', () => {
+    const n = 16;
+    const solid = new Float32Array(n * n);
+    for (let k = 0; k < n; k++) {
+      solid[idx(k, k, n)] = 1;
+    }
+    // Cell (0, 0) is solid; fluid cells (0, 1..n-1) lie above the diagonal and cannot cross to (n-1, 0..n-2)
+    const res = computeInflowMask(solid, n, 'inflow', 'walled');
+    expect(res.activeXInflow).toBe(0);
+  });
 });

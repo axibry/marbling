@@ -136,7 +136,7 @@ Open the app with query params to jump straight to a reproducible state:
 ## Numerical Acceptance Targets (Milestone 1 — Verified)
 
 - `errors.length === 0` (zero WGSL or WebGPU validation errors)
-- `metrics.nanCount === 0` (detected via IEEE-754 exponent bitcast `>= 193u` so WGSL fast-math cannot elide `val != val`)
+- `metrics.nanCount === 0` (detected via IEEE-754 exponent bitcast `>= 190u` across velocity, pressure, divergence, vorticity, and dye so WGSL fast-math cannot elide `val != val`)
 - `metrics.maxCellDivergence < 2e-6` — equivalently `metrics.maxDivergence < max(1e-4, simRes * 2e-6)` (`f32` cell flux residual hits an `O(1e-6)` floor, so physical `|∇·u| = |d_cell| * N` scales linearly with `N`: `< 1e-4` at `64²`, `~1.5e-4` at `256²` swirl, `~2–3e-4` at `256²` channel-obstacle with 10-iter MGPCG)
 - Smooth kinetic energy decay under viscosity/damping with no checkerboard pressure blowup, including when obstacles completely seal an inflow channel (handled by `inflowMask` BFS reachability).
 
@@ -152,7 +152,7 @@ Open the app with query params to jump straight to a reproducible state:
 
 - **Headless Linux Chrome + SwiftShader swapchain quirk:** On headless Linux (Chrome 158) without a hardware Vulkan display, WebGPU compute shaders and offscreen `rgba8unorm` render passes work cleanly under `--enable-unsafe-webgpu --enable-unsafe-swiftshader --ignore-gpu-blocklist --no-sandbox`, **but** calling `canvas.getContext('webgpu').getCurrentTexture()` crashes the headless SwiftShader GPU process (`A valid external Instance reference no longer exists`). `GpuContext.init` therefore automatically switches to `presentMode: 'offscreen'` (offscreen `rgba8unorm` render target + 2D canvas blit) on software fallback adapters or when `?present=offscreen` is passed, while keeping zero-copy WebGPU swapchain on hardware GPUs.
 - **WGSL reserved words:** Avoid WGSL reserved identifiers such as `active`, `unorm`, `snorm`, `target`, `ref`, `filter`, `null` in shaders.
-- **WGSL NaN checks:** Never rely on `val != val` in WGSL (compilers may assume finite floats and fold it to `false`); inspect IEEE-754 exponent bits via `((bitcast<u32>(val) >> 23u) & 0xffu) >= 193u`.
+- **WGSL NaN checks:** Never rely on `val != val` in WGSL (compilers may assume finite floats and fold it to `false`); inspect IEEE-754 exponent bits via `((bitcast<u32>(val) >> 23u) & 0xffu) >= 190u`.
 - **1D workgroup dispatch limit (65,535):** Use `@workgroup_size(256)` on 1D kernels (such as `cg_ops.wgsl`) so even `2048 × 2048` grids dispatch at most 16,384 workgroups per dimension.
 - **Uniform writes inside a single command encoder:** Never overwrite the same `UniformBuffer` multiple times within one `GPUCommandEncoder`; pre-allocate static per-level/per-parity uniform buffers (as in `src/sim/multigrid.ts` and `viscosity`).
 - **`layout: 'auto'` sparse bindings:** Entry points that omit unused `@binding(i)` drop those slots from `getBindGroupLayout(0)`. Pass `null` in unused array positions to `ComputeKernel.dispatch*` so binding indices match exactly.

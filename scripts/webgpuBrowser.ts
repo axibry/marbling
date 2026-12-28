@@ -2,11 +2,18 @@ import fs from 'node:fs';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { createServer, type ViteDevServer } from 'vite';
 
+export interface OpenPageOptions {
+  viewport?: { width: number; height: number };
+}
+
 export interface HeadlessWebGpuHarness {
   server: ViteDevServer;
   browser: Browser;
   baseUrl: string;
-  openPage(query?: string): Promise<{ page: Page; consoleErrors: string[]; pageErrors: string[] }>;
+  openPage(
+    query?: string,
+    opts?: OpenPageOptions,
+  ): Promise<{ page: Page; consoleErrors: string[]; pageErrors: string[] }>;
   close(): Promise<void>;
 }
 
@@ -25,8 +32,12 @@ export function findChromeExecutable(): string {
       return candidate;
     }
   }
+  const bundled = chromium.executablePath();
+  if (bundled && fs.existsSync(bundled)) {
+    return bundled;
+  }
   throw new Error(
-    `Could not find Chrome/Chromium executable. Set PLAYWRIGHT_CHROME_PATH or install Google Chrome. Checked: ${CHROME_CANDIDATES.join(', ')}`,
+    `Could not find Chrome/Chromium executable. Set PLAYWRIGHT_CHROME_PATH, install Google Chrome, or run "npx playwright-core install chromium". Checked: ${CHROME_CANDIDATES.join(', ')}`,
   );
 }
 
@@ -74,8 +85,10 @@ export async function launchHeadlessWebGpu(rootDir: string): Promise<HeadlessWeb
     server,
     browser,
     baseUrl,
-    async openPage(query = '') {
-      const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
+    async openPage(query = '', opts: OpenPageOptions = {}) {
+      const page = await browser.newPage({
+        viewport: opts.viewport ?? { width: 1280, height: 840 },
+      });
       const consoleErrors: string[] = [];
       const pageErrors: string[] = [];
 

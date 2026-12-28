@@ -34,7 +34,7 @@ interface CliArgs {
   size: number;
 }
 
-function parseCli(argv: string[]): CliArgs {
+export function parseCli(argv: string[]): CliArgs {
   const args: CliArgs = {
     preset: 'swirl',
     simRes: 256,
@@ -240,7 +240,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isDirectRun =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

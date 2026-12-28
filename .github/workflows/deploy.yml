@@ -33,6 +33,17 @@ jobs:
       - name: Run unit tests
         run: npm test
 
+      - name: Ensure Chromium available for WebGPU integration tests
+        run: |
+          if command -v google-chrome >/dev/null 2>&1; then
+            google-chrome --version
+          else
+            npx playwright-core install chromium
+          fi
+
+      - name: Run WebGPU integration tests
+        run: npm run test:integration
+
       - name: Build production bundle
         run: npm run build
 

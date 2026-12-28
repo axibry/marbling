@@ -76,6 +76,7 @@ body,
   flex-wrap: wrap;
   gap: 8px;
   max-width: calc(100vw - 320px);
+  overflow: hidden;
   padding: 7px 12px;
   border-radius: 8px;
   background: var(--surface);
@@ -96,6 +97,9 @@ body,
   font-family: var(--font-mono);
   color: var(--text-muted);
   font-size: 11px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

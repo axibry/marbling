@@ -143,12 +143,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let hatch = 0.5 + 0.5 * sin((uv.x + uv.y) * 140.0);
     color = mix(vec3<f32>(0.16, 0.18, 0.22), vec3<f32>(0.24, 0.27, 0.32), hatch * 0.35);
   } else if (params.viewMode == 0u) {
-    // Dye view
-    let d00 = dye[idx_cell(c.x, c.z, n)].rgb;
-    let d10 = dye[idx_cell(c.y, c.z, n)].rgb;
-    let d01 = dye[idx_cell(c.x, c.w, n)].rgb;
-    let d11 = dye[idx_cell(c.y, c.w, n)].rgb;
-    color = mix(mix(d00, d10, t.x), mix(d01, d11, t.x), t.y);
+    // Dye view (zero-weight solid neighbors to prevent frozen-dye halo around obstacles)
+    let id00 = idx_cell(c.x, c.z, n);
+    let id10 = idx_cell(c.y, c.z, n);
+    let id01 = idx_cell(c.x, c.w, n);
+    let id11 = idx_cell(c.y, c.w, n);
+    let w00 = select((1.0 - t.x) * (1.0 - t.y), 0.0, solid[id00] > 0.5);
+    let w10 = select(t.x * (1.0 - t.y), 0.0, solid[id10] > 0.5);
+    let w01 = select((1.0 - t.x) * t.y, 0.0, solid[id01] > 0.5);
+    let w11 = select(t.x * t.y, 0.0, solid[id11] > 0.5);
+    let wSum = w00 + w10 + w01 + w11;
+    if (wSum <= 1e-6) {
+      color = dye[idx_cell(iNear, jNear, n)].rgb;
+    } else {
+      color = (
+        dye[id00].rgb * w00 +
+        dye[id10].rgb * w10 +
+        dye[id01].rgb * w01 +
+        dye[id11].rgb * w11
+      ) / wSum;
+    }
   } else if (params.viewMode == 1u) {
     // Velocity field: speed magnitude + subtle direction hue
     let ux = 0.5 * (u_field[jNear * (n + 1u) + iNear] + u_field[jNear * (n + 1u) + iNear + 1u]);

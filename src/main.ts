@@ -138,7 +138,7 @@ async function bootstrap(): Promise<void> {
       engine.render();
     }
 
-    if (!metricsPending && !engine.isBusy() && now - lastMetricsTime > 250) {
+    if (!metricsPending && !engine.isBusy() && !stepInFlight && now - lastMetricsTime > 250) {
       metricsPending = true;
       lastMetricsTime = now;
       void engine

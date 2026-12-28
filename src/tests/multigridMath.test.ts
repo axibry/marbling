@@ -499,7 +499,7 @@ describe('MAC Multigrid & MGPCG mathematical invariants', () => {
         }
       }
 
-      const p = solveMgpcg(rhs, solid, n, bcX, bcY, 8);
+      const p = solveMgpcg(rhs, solid, n, bcX, bcY, 10);
 
       // Project velocities and measure physical max divergence
       for (let j = 0; j < n; j++) {
@@ -554,4 +554,56 @@ describe('MAC Multigrid & MGPCG mathematical invariants', () => {
       expect(maxPhysDiv).toBeLessThan(5e-4);
     });
   }
+
+  it('converges on a mixed sealed-pocket + open-outlet inflow channel when sealed inflow faces are zeroed', () => {
+    const n = 32;
+    const bcX = 2; // inflow
+    const bcY = 1; // walled
+    const solid = new Uint8Array(n * n);
+    // Solid vertical wall splitting channel into sealed left chamber + Dirichlet-outlet right chamber
+    for (let j = 0; j < n; j++) solid[idx(16, j, n)] = 1;
+
+    const rng = new SeededRng(99);
+    const u = new Float64Array((n + 1) * n);
+    const v = new Float64Array(n * (n + 1));
+    for (let j = 0; j < n; j++) {
+      for (let i = 1; i < n; i++) {
+        if (!solid[idx(i - 1, j, n)] && !solid[idx(i, j, n)]) {
+          u[j * (n + 1) + i] = rng.range(-0.4, 0.4);
+        }
+      }
+      // Left inflow face zeroed by inflowMask because wall seals it from outlet
+      u[j * (n + 1) + 0] = 0;
+      u[j * (n + 1) + n] = rng.range(-0.4, 0.4);
+    }
+    for (let j = 1; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        if (!solid[idx(i, j - 1, n)] && !solid[idx(i, j, n)]) {
+          v[j * n + i] = rng.range(-0.4, 0.4);
+        }
+      }
+    }
+
+    const rhs = new Float64Array(n * n);
+    let initMaxPhysDiv = 0;
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const cid = idx(i, j, n);
+        if (solid[cid]) continue;
+        const d =
+          u[j * (n + 1) + i + 1] - u[j * (n + 1) + i] + (v[(j + 1) * n + i] - v[j * n + i]);
+        rhs[cid] = -d;
+        initMaxPhysDiv = Math.max(initMaxPhysDiv, Math.abs(d) * n);
+      }
+    }
+
+    const p = solveMgpcg(rhs, solid, n, bcX, bcY, 10);
+    let maxRes = 0;
+    const Ap = applyA(p, solid, n, bcX, bcY);
+    for (let k = 0; k < rhs.length; k++) {
+      if (!solid[k]) maxRes = Math.max(maxRes, Math.abs(rhs[k] - Ap[k]) * n);
+    }
+    expect(maxRes / Math.max(initMaxPhysDiv, 1)).toBeLessThan(1e-5);
+    expect(maxRes).toBeLessThan(5e-4);
+  });
 });

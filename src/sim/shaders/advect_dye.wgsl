@@ -38,12 +38,19 @@ fn idx_cell(i: u32, j: u32, n: u32) -> u32 {
   return j * n + i;
 }
 
+fn inflow_edge_index(p: f32, bc: u32, n: u32) -> u32 {
+  if (bc == 0u) {
+    return wrap_i(i32(floor(p)), i32(n));
+  }
+  return min(u32(max(floor(p), 0.0)), n - 1u);
+}
+
 fn sample_u(px: f32, py: f32) -> f32 {
   let n = params.n;
   let nf = f32(n);
   let ni = i32(n);
   if (params.bcX == 2u && px <= 0.0) {
-    let jRow = min(u32(max(floor(py), 0.0)), n - 1u);
+    let jRow = inflow_edge_index(py, params.bcY, n);
     let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5 && inflowMask[jRow] > 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
@@ -96,7 +103,7 @@ fn sample_v(px: f32, py: f32) -> f32 {
   let nf = f32(n);
   let ni = i32(n);
   if (params.bcY == 2u && py <= 0.0) {
-    let iCol = min(u32(max(floor(px), 0.0)), n - 1u);
+    let iCol = inflow_edge_index(px, params.bcX, n);
     let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5 && inflowMask[n + iCol] > 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
@@ -151,9 +158,9 @@ fn sample_dye(px: f32, py: f32, fallback: vec4<f32>) -> vec4<f32> {
 
   // At active inflow boundary, inject banded stream so channel-obstacle flows stay visible
   if (params.bcX == 2u && px < 0.0) {
-    let jRow = min(u32(max(floor(py), 0.0)), n - 1u);
+    let jRow = inflow_edge_index(py, params.bcY, n);
     if (inflowMask[jRow] > 0.5) {
-      let vNorm = clamp(py / nf, 0.0, 1.0);
+      let vNorm = select(clamp(py / nf, 0.0, 1.0), fract(py / nf), params.bcY == 0u);
       let band = step(0.5, fract(vNorm * 8.0));
       let cA = vec3<f32>(0.11, 0.30, 0.48);
       let cB = vec3<f32>(0.93, 0.67, 0.28);
@@ -161,9 +168,9 @@ fn sample_dye(px: f32, py: f32, fallback: vec4<f32>) -> vec4<f32> {
     }
   }
   if (params.bcY == 2u && py < 0.0) {
-    let iCol = min(u32(max(floor(px), 0.0)), n - 1u);
+    let iCol = inflow_edge_index(px, params.bcX, n);
     if (inflowMask[n + iCol] > 0.5) {
-      let uNorm = clamp(px / nf, 0.0, 1.0);
+      let uNorm = select(clamp(px / nf, 0.0, 1.0), fract(px / nf), params.bcX == 0u);
       let band = step(0.5, fract(uNorm * 8.0));
       let cA = vec3<f32>(0.11, 0.30, 0.48);
       let cB = vec3<f32>(0.93, 0.67, 0.28);

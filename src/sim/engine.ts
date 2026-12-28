@@ -58,7 +58,17 @@ const RECIPE_STATE_KEYS = [
   'mgCoarseIters',
 ] as const;
 
+const KNOWN_CONFIG_KEYS = new Set<string>(Object.keys(DEFAULT_SIM_CONFIG));
+
 function validateConfigPatch(patch: Partial<SimConfig>): void {
+  if (!patch || typeof patch !== 'object') {
+    throw new Error('Config patch must be a plain object.');
+  }
+  for (const key of Object.keys(patch)) {
+    if (!KNOWN_CONFIG_KEYS.has(key)) {
+      throw new Error(`Unknown config key "${key}".`);
+    }
+  }
   if (patch.simRes !== undefined && !isValidSimRes(patch.simRes)) {
     throw new Error(
       `Invalid simRes "${String(patch.simRes)}". Expected one of: ${VALID_SIM_RES.join(', ')}`,
@@ -101,8 +111,35 @@ function validateConfigPatch(patch: Partial<SimConfig>): void {
   if (patch.inflowSpeed !== undefined && !Number.isFinite(patch.inflowSpeed)) {
     throw new Error(`Invalid inflowSpeed "${String(patch.inflowSpeed)}". Expected a finite number.`);
   }
-  if (patch.mgpcgIters !== undefined && (!Number.isFinite(patch.mgpcgIters) || patch.mgpcgIters < 0)) {
-    throw new Error(`Invalid mgpcgIters "${String(patch.mgpcgIters)}". Expected a non-negative finite number.`);
+  if (patch.mgpcgIters !== undefined && (!Number.isInteger(patch.mgpcgIters) || patch.mgpcgIters < 0)) {
+    throw new Error(`Invalid mgpcgIters "${String(patch.mgpcgIters)}". Expected a non-negative integer.`);
+  }
+  if (patch.mgPreSmooth !== undefined && (!Number.isInteger(patch.mgPreSmooth) || patch.mgPreSmooth < 1)) {
+    throw new Error(`Invalid mgPreSmooth "${String(patch.mgPreSmooth)}". Expected an integer >= 1.`);
+  }
+  if (patch.mgPostSmooth !== undefined && (!Number.isInteger(patch.mgPostSmooth) || patch.mgPostSmooth < 1)) {
+    throw new Error(`Invalid mgPostSmooth "${String(patch.mgPostSmooth)}". Expected an integer >= 1.`);
+  }
+  if (patch.mgCoarseIters !== undefined && (!Number.isInteger(patch.mgCoarseIters) || patch.mgCoarseIters < 2)) {
+    throw new Error(`Invalid mgCoarseIters "${String(patch.mgCoarseIters)}". Expected an integer >= 2.`);
+  }
+  if (patch.seed !== undefined && !Number.isFinite(patch.seed)) {
+    throw new Error(`Invalid seed "${String(patch.seed)}". Expected a finite number.`);
+  }
+  if (patch.brushRadius !== undefined && (!Number.isFinite(patch.brushRadius) || patch.brushRadius <= 0)) {
+    throw new Error(`Invalid brushRadius "${String(patch.brushRadius)}". Expected a positive finite number.`);
+  }
+  if (patch.stirStrength !== undefined && (!Number.isFinite(patch.stirStrength) || patch.stirStrength < 0)) {
+    throw new Error(`Invalid stirStrength "${String(patch.stirStrength)}". Expected a non-negative finite number.`);
+  }
+  if (patch.viewGain !== undefined && (!Number.isFinite(patch.viewGain) || patch.viewGain <= 0)) {
+    throw new Error(`Invalid viewGain "${String(patch.viewGain)}". Expected a positive finite number.`);
+  }
+  if (patch.tiledPreview !== undefined && typeof patch.tiledPreview !== 'boolean') {
+    throw new Error(`Invalid tiledPreview "${String(patch.tiledPreview)}". Expected a boolean.`);
+  }
+  if (patch.dyeColor !== undefined && typeof patch.dyeColor !== 'string') {
+    throw new Error(`Invalid dyeColor "${String(patch.dyeColor)}". Expected a hex color string.`);
   }
 }
 
@@ -314,6 +351,9 @@ export class SimulationEngine {
   }
 
   setSeed(seed: number): void {
+    if (!Number.isFinite(seed)) {
+      throw new Error(`Invalid seed "${String(seed)}". Expected a finite number.`);
+    }
     this.config.seed = seed >>> 0;
     this.rng.reseed(this.config.seed);
     this.recipeLog.push({ type: 'config', patch: { seed: this.config.seed } });
@@ -335,41 +375,28 @@ export class SimulationEngine {
   }
 
   private recordStep(count: number, dt: number): void {
-    if (count <= 0) return;
+    const steps = Math.floor(count);
+    if (steps <= 0) return;
     const last = this.recipeLog[this.recipeLog.length - 1];
     if (last && last.type === 'step' && Math.abs((last.dt ?? this.config.dt) - dt) < 1e-9) {
-      last.count += count;
+      last.count += steps;
     } else {
-      this.recipeLog.push({ type: 'step', count, dt });
+      this.recipeLog.push({ type: 'step', count: steps, dt });
     }
   }
 
-  private buildInitialRecipe(name: PresetName, keepBoundaries: boolean): RecipeOp[] {
-    const defaultBcs = getDefaultBoundaryModes(name);
-    const patch: Partial<SimConfig> = {};
-    let hasPatch = false;
-
+  private buildInitialRecipe(name: PresetName): RecipeOp[] {
+    const patch: Partial<SimConfig> = {
+      bcX: this.config.bcX,
+      bcY: this.config.bcY,
+    };
     for (const key of RECIPE_STATE_KEYS) {
-      if (this.config[key] !== DEFAULT_SIM_CONFIG[key]) {
-        (patch as Record<string, unknown>)[key] = this.config[key];
-        hasPatch = true;
-      }
+      (patch as Record<string, unknown>)[key] = this.config[key];
     }
-
-    let customBc = false;
-    if (keepBoundaries && (this.config.bcX !== defaultBcs.bcX || this.config.bcY !== defaultBcs.bcY)) {
-      patch.bcX = this.config.bcX;
-      patch.bcY = this.config.bcY;
-      hasPatch = true;
-      customBc = true;
-    }
-
-    const ops: RecipeOp[] = [];
-    if (hasPatch) {
-      ops.push({ type: 'config', patch });
-    }
-    ops.push(customBc ? { type: 'preset', name, keepBoundaries: true } : { type: 'preset', name });
-    return ops;
+    return [
+      { type: 'config', patch },
+      { type: 'preset', name, keepBoundaries: true },
+    ];
   }
 
   async setConfig(patch: Partial<SimConfig>, record = true): Promise<void> {
@@ -383,6 +410,7 @@ export class SimulationEngine {
     const prevPreset = this.config.preset;
     const prevBcX = this.config.bcX;
     const prevBcY = this.config.bcY;
+    const prevInflowSpeed = this.config.inflowSpeed;
 
     if (patch.preset !== undefined && patch.preset !== prevPreset) {
       const defaults = getDefaultBoundaryModes(patch.preset);
@@ -397,15 +425,24 @@ export class SimulationEngine {
       this.rng.reseed(this.config.seed);
     }
 
+    let didResetGrid = false;
     if (this.config.simRes !== prevRes) {
       await this.reallocateGrid(this.config.simRes);
+      didResetGrid = true;
     } else if (patch.preset !== undefined && patch.preset !== prevPreset) {
       await this.loadPresetUnlocked(this.config.preset, false, false);
+      didResetGrid = true;
     } else {
       this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
       this.writeSimParams(this.config.dt);
-      if (this.config.bcX !== prevBcX || this.config.bcY !== prevBcY) {
-        await this.refreshInflowMask(true);
+      const bcChanged = this.config.bcX !== prevBcX || this.config.bcY !== prevBcY;
+      const inflowChanged =
+        this.config.inflowSpeed !== prevInflowSpeed &&
+        (this.config.bcX === 'inflow' || this.config.bcY === 'inflow');
+      if (bcChanged || inflowChanged) {
+        if (bcChanged) {
+          await this.refreshInflowMask(true);
+        }
         const encoder = this.gpu.device.createCommandEncoder({ label: 'config:bc-reproject' });
         this.encodeBoundaryAndProject(encoder);
         this.gpu.device.queue.submit([encoder.finish()]);
@@ -414,12 +451,20 @@ export class SimulationEngine {
     }
 
     if (record) {
-      this.recipeLog.push({ type: 'config', patch: structuredClone(patch) });
+      if (didResetGrid) {
+        // Resizing or switching preset resets the tray to step 0; start a clean self-contained recipe
+        this.recipeLog = this.buildInitialRecipe(this.config.preset);
+      } else {
+        this.recipeLog.push({ type: 'config', patch: structuredClone(patch) });
+      }
     }
     this.emitConfig();
   }
 
   private async reallocateGrid(newRes: SimConfig['simRes']): Promise<void> {
+    // Wait for any already-submitted interactive frame to finish using old buffers before destroying them
+    await this.gpu.device.queue.onSubmittedWorkDone();
+
     const oldGrid = this.grid;
     const oldSolver = this.solver;
     const oldMetrics = this.metricsCollector;
@@ -608,7 +653,7 @@ export class SimulationEngine {
     this.stepCount = 0;
     this.simTime = 0;
     if (record) {
-      this.recipeLog = this.buildInitialRecipe(name, !applyDefaults);
+      this.recipeLog = this.buildInitialRecipe(name);
     }
     this.emitConfig();
   }
@@ -981,7 +1026,14 @@ export class SimulationEngine {
       }
 
       case 'step': {
-        await this.stepUnlocked(op.count, op.dt ?? this.config.dt, false);
+        if (!Number.isFinite(op.count) || op.count < 0) {
+          throw new Error(`Invalid step count "${String(op.count)}". Expected a non-negative finite number.`);
+        }
+        const dt = op.dt ?? this.config.dt;
+        if (!Number.isFinite(dt) || dt <= 0) {
+          throw new Error(`Invalid step dt "${String(dt)}". Expected a positive finite number.`);
+        }
+        await this.stepUnlocked(Math.floor(op.count), dt, false);
         break;
       }
 
@@ -1003,7 +1055,7 @@ export class SimulationEngine {
 
     if (record) {
       if (op.type === 'step') {
-        this.recordStep(op.count, op.dt ?? this.config.dt);
+        this.recordStep(Math.floor(op.count), op.dt ?? this.config.dt);
       } else {
         this.recipeLog.push(structuredClone(op));
       }
@@ -1032,41 +1084,52 @@ export class SimulationEngine {
   }
 
   async capturePNG(opts: { viewMode?: ViewMode; tiled?: boolean; size?: number } = {}): Promise<string> {
-    return this.renderer.capturePNG(
-      this.grid,
-      opts.viewMode ?? this.config.viewMode,
-      opts.tiled ?? this.config.tiledPreview,
-      this.config.bcX,
-      this.config.bcY,
-      this.config.viewGain,
-      opts.size ?? Math.max(512, this.grid.n),
+    return this.runExclusive(() =>
+      this.renderer.capturePNG(
+        this.grid,
+        opts.viewMode ?? this.config.viewMode,
+        opts.tiled ?? this.config.tiledPreview,
+        this.config.bcX,
+        this.config.bcY,
+        this.config.viewGain,
+        opts.size ?? Math.max(512, this.grid.n),
+      ),
     );
   }
 
   async getMetrics(): Promise<SimMetrics> {
-    return this.getMetricsUnlocked();
+    return this.runExclusive(() => this.getMetricsUnlocked());
   }
 
   private async getMetricsUnlocked(): Promise<SimMetrics> {
+    const snapStep = this.stepCount;
+    const snapTime = this.simTime;
+    const snapRes = this.grid.n;
+    const snapLastStepMs = this.lastStepMs;
+    const snapFps = this.fps;
     const raw = await this.metricsCollector.measure();
     return {
-      step: this.stepCount,
-      simTime: this.simTime,
-      simRes: this.grid.n,
+      step: snapStep,
+      simTime: snapTime,
+      simRes: snapRes,
       maxDivergence: raw.maxDivergence,
-      maxCellDivergence: raw.maxDivergence / this.grid.n,
+      maxCellDivergence: raw.maxDivergence / snapRes,
       meanDivergence: raw.meanDivergence,
       maxSpeed: raw.maxSpeed,
       kineticEnergy: raw.kineticEnergy,
       enstrophy: raw.enstrophy,
       nanCount: raw.nanCount,
       fluidCells: raw.fluidCells,
-      lastStepMs: this.lastStepMs,
-      fps: this.fps,
+      lastStepMs: snapLastStepMs,
+      fps: snapFps,
     };
   }
 
   async readField(field: InspectableField, rect?: FieldRect): Promise<Float32Array> {
+    return this.runExclusive(() => this.readFieldUnlocked(field, rect));
+  }
+
+  private async readFieldUnlocked(field: InspectableField, rect?: FieldRect): Promise<Float32Array> {
     const n = this.grid.n;
     let buf: StorageBuffer;
     let width = n;
