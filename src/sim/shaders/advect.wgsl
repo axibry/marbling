@@ -59,9 +59,8 @@ fn sample_u(px_in: f32, py_in: f32) -> f32 {
     let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5 && inflowMask[jRow] > 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
-  if (params.bcY == 2u && py <= 0.0) {
-    return 0.0;
-  }
+  // Note: when bcY == 2u and py <= 0.0, tangential u extrapolates with zero normal
+  // gradient (du/dy = 0 via clamp below) so uniform inflow remains irrotational.
 
   var fx: f32;
   var i0: u32;
@@ -133,9 +132,8 @@ fn sample_v(px_in: f32, py_in: f32) -> f32 {
     let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5 && inflowMask[n + iCol] > 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
-  if (params.bcX == 2u && px <= 0.0) {
-    return 0.0;
-  }
+  // Note: when bcX == 2u and px <= 0.0, tangential v extrapolates with zero normal
+  // gradient (dv/dx = 0 via clamp below) so uniform inflow remains irrotational.
 
   var fx = px - 0.5;
   var i0: u32;

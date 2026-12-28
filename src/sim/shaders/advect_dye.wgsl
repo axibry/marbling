@@ -54,9 +54,7 @@ fn sample_u(px: f32, py: f32) -> f32 {
     let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5 && inflowMask[jRow] > 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
-  if (params.bcY == 2u && py <= 0.0) {
-    return 0.0;
-  }
+  // Tangential u extrapolates with zero normal gradient at Y inflow (matches advect.wgsl).
 
   var i0: u32;
   var i1: u32;
@@ -107,9 +105,7 @@ fn sample_v(px: f32, py: f32) -> f32 {
     let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5 && inflowMask[n + iCol] > 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
-  if (params.bcX == 2u && px <= 0.0) {
-    return 0.0;
-  }
+  // Tangential v extrapolates with zero normal gradient at X inflow (matches advect.wgsl).
 
   let fx = px - 0.5;
   var i0: u32;
@@ -151,30 +147,47 @@ fn sample_v(px: f32, py: f32) -> f32 {
   return mix(a, b, ty);
 }
 
-fn sample_dye(px: f32, py: f32, fallback: vec4<f32>) -> vec4<f32> {
+fn inflow_band_dye(coord: f32, nf: f32, periodic: bool) -> vec4<f32> {
+  let norm = select(clamp(coord / nf, 0.0, 1.0 - 1e-6), fract(coord / nf), periodic);
+  let band = step(0.5, fract(norm * 8.0));
+  let cA = vec3<f32>(0.11, 0.30, 0.48);
+  let cB = vec3<f32>(0.93, 0.67, 0.28);
+  return vec4<f32>(mix(cA, cB, band), 1.0);
+}
+
+fn sample_dye(pos: vec2<f32>, prev: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
   let n = params.n;
   let nf = f32(n);
   let ni = i32(n);
+  let px = prev.x;
+  let py = prev.y;
 
-  // At active inflow boundary, inject banded stream so channel-obstacle flows stay visible
-  if (params.bcX == 2u && px < 0.0) {
-    let jRow = inflow_edge_index(py, params.bcY, n);
+  // At active inflow boundary, intersect backtrace ray (pos -> prev) with x = 0 / y = 0
+  // so injected stream bands align continuously with interior streamlines.
+  let crossX = params.bcX == 2u && px < 0.0;
+  let crossY = params.bcY == 2u && py < 0.0;
+  let txCross = select(2.0, pos.x / max(pos.x - px, 1e-6), crossX);
+  let tyCross = select(2.0, pos.y / max(pos.y - py, 1e-6), crossY);
+
+  if (crossX && (!crossY || txCross <= tyCross)) {
+    let pyCross = mix(pos.y, py, clamp(txCross, 0.0, 1.0));
+    let jRow = inflow_edge_index(pyCross, params.bcY, n);
     if (inflowMask[jRow] > 0.5) {
-      let vNorm = select(clamp(py / nf, 0.0, 1.0), fract(py / nf), params.bcY == 0u);
-      let band = step(0.5, fract(vNorm * 8.0));
-      let cA = vec3<f32>(0.11, 0.30, 0.48);
-      let cB = vec3<f32>(0.93, 0.67, 0.28);
-      return vec4<f32>(mix(cA, cB, band), 1.0);
+      return inflow_band_dye(pyCross, nf, params.bcY == 0u);
     }
   }
-  if (params.bcY == 2u && py < 0.0) {
-    let iCol = inflow_edge_index(px, params.bcX, n);
+  if (crossY) {
+    let pxCross = mix(pos.x, px, clamp(tyCross, 0.0, 1.0));
+    let iCol = inflow_edge_index(pxCross, params.bcX, n);
     if (inflowMask[n + iCol] > 0.5) {
-      let uNorm = select(clamp(px / nf, 0.0, 1.0), fract(px / nf), params.bcX == 0u);
-      let band = step(0.5, fract(uNorm * 8.0));
-      let cA = vec3<f32>(0.11, 0.30, 0.48);
-      let cB = vec3<f32>(0.93, 0.67, 0.28);
-      return vec4<f32>(mix(cA, cB, band), 1.0);
+      return inflow_band_dye(pxCross, nf, params.bcX == 0u);
+    }
+  }
+  if (crossX && crossY && tyCross < txCross) {
+    let pyCross = mix(pos.y, py, clamp(txCross, 0.0, 1.0));
+    let jRow = inflow_edge_index(pyCross, params.bcY, n);
+    if (inflowMask[jRow] > 0.5) {
+      return inflow_band_dye(pyCross, nf, params.bcY == 0u);
     }
   }
 
@@ -260,5 +273,5 @@ fn advect_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let mid = pos - 0.5 * scale * v0;
   let v1 = vec2<f32>(sample_u(mid.x, mid.y), sample_v(mid.x, mid.y));
   let prev = pos - scale * v1;
-  dye_out[cid] = sample_dye(prev.x, prev.y, selfDye);
+  dye_out[cid] = sample_dye(pos, prev, selfDye);
 }

@@ -343,6 +343,35 @@ describe('WebGPU Digital Marbling integration suite', () => {
       expect(dipoleCheck.v0.maxEdge / dipoleCheck.v0.maxCore).toBeLessThan(0.01);
       expect(dipoleCheck.v1.centroidY - dipoleCheck.v0.centroidY).toBeGreaterThan(0.08);
 
+      // 7. Channel-obstacle inflow stays irrotational (no artificial vertical vortex sheet at x = U_0 * t)
+      const inflowSmooth = await page.evaluate(async () => {
+        await window.__marbling!.loadPreset('channel-obstacle');
+        await window.__marbling!.step(12);
+        const vort = await window.__marbling!.readField('vort');
+        const v0 = await window.__marbling!.readField('v', { x: 0, y: 0, width: 1, height: 65 });
+        const v1 = await window.__marbling!.readField('v', { x: 1, y: 0, width: 1, height: 65 });
+        let maxUpstreamVort = 0;
+        let maxCylVort = 0;
+        for (let j = 0; j < 64; j++) {
+          for (let i = 0; i < 64; i++) {
+            const x = (i + 0.5) / 64;
+            const w = Math.abs(vort[j * 64 + i]);
+            if (x >= 0.02 && x <= 0.14) maxUpstreamVort = Math.max(maxUpstreamVort, w);
+            if (x >= 0.18 && x <= 0.40) maxCylVort = Math.max(maxCylVort, w);
+          }
+        }
+        return {
+          maxUpstreamVort,
+          maxCylVort,
+          maxV0: Math.max(...v0.map(Math.abs)),
+          maxV1: Math.max(...v1.map(Math.abs)),
+        };
+      });
+      expect(inflowSmooth.maxCylVort).toBeGreaterThan(10);
+      expect(inflowSmooth.maxUpstreamVort / inflowSmooth.maxCylVort).toBeLessThan(0.01);
+      expect(inflowSmooth.maxV0).toBeGreaterThan(0.02);
+      expect(Math.abs(inflowSmooth.maxV0 - inflowSmooth.maxV1) / inflowSmooth.maxV1).toBeLessThan(0.05);
+
       const gpuErrors = await page.evaluate(() => window.__marbling!.getErrors());
       expect(gpuErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
