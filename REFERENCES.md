@@ -31,13 +31,35 @@ A running log of papers, blog posts, and algorithms informing this digital marbl
 
 ---
 
-## Planned for Upcoming Milestones
+## Implemented in Milestone 2
 
-### Milestone 2 — Flow Maps & Sharp Advection
-- **BiMocq2:** Qu, Z., Zhang, X., Gao, M., Jiang, C., & Chen, B. (2019). *Efficient and Conservative Fluids Using Bidirectional Mapping*. ACM Trans. Graph. (SIGGRAPH 2019). *(Bidirectional ink maps $\phi/\psi$, clamped Catmull-Rom cubic sampling, distortion-driven reinitialization; also the solver Amanda used in her 2022 post.)*
-- **Covector Fluids:** Nabizadeh, M. S., Wang, S., Ramamoorthi, R., & Chern, A. (2022). *Covector Fluids*. ACM Trans. Graph. (SIGGRAPH 2022). *(Impulse/covector transport $\mathbf{m} = \mathcal{T}^T \mathbf{u}_0(\Psi)$ respecting Kelvin's circulation theorem.)*
-- **Leapfrog Flow Maps (LFM):** Sun, Y., Li, J., Wang, R., Wang, S., Li, Z., van Bloemen Waanders, B. G., & Zhu, B. (2025). *Leapfrog Flow Maps for Real-Time Fluid Simulation*. ACM Trans. Graph. (SIGGRAPH 2025). *(GPU velocity ring buffer + backward RK4 marching for $\Psi, \mathcal{T}$ without repeated map interpolation blur.)*
-- **Tiled Characteristic Maps:** Narita, F., & Ando, R. (2022). *Tiled Characteristic Maps for Tracking Detailed Liquid Surfaces*. Computer Graphics Forum (SCA 2022). *(Per-tile local reinitialization to keep calm regions sharp during localized turbulence.)*
+### Ziyin Qu, Xinxin Zhang, Ming Gao, Chenfanfu Jiang & Baoquan Chen — *BiMocq2* (SIGGRAPH 2019)
+- **Source:** Qu, Z., Zhang, X., Gao, M., Jiang, C., & Chen, B. (2019). *Efficient and Conservative Fluids Using Bidirectional Mapping*. ACM Trans. Graph. 38(4) (SIGGRAPH 2019). *(Also the bidirectional flow-map approach Amanda Ghassaei used in her 2022 Digital Marbling post.)*
+- **Ideas adopted:**
+  - Decoupled high-resolution (`inkRes`, default `1024×1024`, selectable `64–2048`) bidirectional ink displacement maps `d_psi(x) = psi(x) - x` and `d_phi(x) = phi(x) - x` stored in normalized `[0, 1]` tray coordinates so periodic seams stay continuous (`src/sim/shaders/ink_flow_map.wgsl`, `src/sim/flowMap.ts`).
+  - Clamped Catmull-Rom bicubic interpolation (`catmull_weights`, guarded by solid masks and tile epochs so obstacles and seams never bleed or overshoot) + GPU parallel distortion reduction measuring $\max \|\psi(\phi(\mathbf{x})) - \mathbf{x}\|$ in sim-grid cells (`src/sim/shaders/ink_reinit.wgsl`).
+  - `Show Disp` (`viewMode: 'displacement'`) cyclic directional + Lagrangian pullback grid visualization (`src/sim/shaders/render.wgsl`).
+
+### Mohammad Sina Nabizadeh, Stephanie Wang, Ravi Ramamoorthi & Albert Chern — *Covector Fluids* (SIGGRAPH 2022)
+- **Source:** Nabizadeh, M. S., Wang, S., Ramamoorthi, R., & Chern, A. (2022). *Covector Fluids*. ACM Trans. Graph. 41(4) (SIGGRAPH 2022).
+- **Ideas adopted:**
+  - Impulse / covector pullback $\mathbf{m} = \mathcal{T}^T \mathbf{u}_0(\Psi)$ preserving Kelvin's circulation theorem, coupled with Duhamel impulse accumulation (`duRing`/`dvRing`) for Boussinesq buoyancy and implicit viscosity (`src/sim/shaders/lfm_velocity.wgsl`, `src/sim/flowMap.ts`).
+  - Trace-free velocity gradient projection + smooth $SL(2)$ polar-rotation Jacobian regularization (`safe_jacobian`) and continuous fractional ray-plane inflow pullback so inviscid Rayleigh–Taylor shear layers and inflow fronts remain stable and smooth.
+
+### Yuchen Sun, Junwei Li, Ruoyao Wang, Shiying Wang, Ziyin Li, Bart G. van Bloemen Waanders & Bo Zhu — *Leapfrog Flow Maps (LFM)* (SIGGRAPH 2025)
+- **Source:** Sun, Y., Li, J., Wang, R., Wang, S., Li, Z., van Bloemen Waanders, B. G., & Zhu, B. (2025). *Leapfrog Flow Maps for Real-Time Fluid Simulation*. ACM Trans. Graph. 44(4) (SIGGRAPH 2025).
+- **Ideas adopted:**
+  - GPU velocity ring buffer (`uRing`/`vRing`, configurable `lfmWindow` in `1..16`, default `8`) storing divergence-free leapfrog midpoint velocities $\mathbf{u}^{k+1/2}$, with direct backward RK4 characteristic + Jacobian marching through the ring buffer (`src/sim/flowMap.ts`, `src/sim/shaders/lfm_velocity.wgsl`, `src/sim/engine.ts`).
+  - Split-projection 2-iteration MGPCG polish pass on the final LFM projection to eliminate `f32` pressure-gradient cancellation from multi-step covector potentials (`src/sim/engine.ts`).
+
+### Fumiya Narita & Ryoichi Ando — *Tiled Characteristic Maps* (SCA 2022)
+- **Source:** Narita, F., & Ando, R. (2022). *Tiled Characteristic Maps for Tracking Detailed Liquid Surfaces*. Computer Graphics Forum 41(8) (SCA 2022).
+- **Ideas adopted:**
+  - Per-`16×16`-tile local reinitialization (`localReinit`) with race-free alternating-bit transitive dependency closure (`propagate_tile_reinit`) + epoch tracking (`cellEpoch`/`tileEpoch`) and automatic global promotion fallback when closure exceeds half the domain (`src/sim/shaders/ink_reinit.wgsl`, `src/sim/flowMap.ts`).
+
+---
+
+## Planned for Upcoming Milestones
 
 ### Milestone 3 — Ink Layer Thickness Physics & Optics
 - **Aubrey Jaffer — *Dropping Paint* & *Mathematical Marbling*:** Jaffer, A. ([Dropping Paint](https://people.csail.mit.edu/jaffer/Marbling/Dropping-Paint)); Lu, S., Jaffer, A., Jin, X., Zhao, H., & Mao, X. (2012), *Mathematical Marbling*, IEEE CG&A. *(Area-preserving radial ink drop equations and suminagashi / stone base generation.)*

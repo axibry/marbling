@@ -16,7 +16,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
 
   beforeAll(async () => {
     harness = await launchHeadlessWebGpu(ROOT_DIR);
-    const opened = await harness.openPage('simRes=64&paused=1');
+    const opened = await harness.openPage('simRes=64&inkRes=64&paused=1');
     page = opened.page;
     consoleErrors = opened.consoleErrors;
     pageErrors = opened.pageErrors;
@@ -253,6 +253,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
                   simRes: 64,
                   dt: 1 / 60,
                   mgpcgIters: 10,
+                  localReinit: false,
                   bcX: cfgPatch.bcX,
                   bcY: cfgPatch.bcY,
                   wallSlip: cfgPatch.wallSlip,
@@ -518,6 +519,8 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
             type: 'config',
             patch: {
               simRes: 64,
+              inkRes: 64,
+              advectionMode: 'semi-lagrangian',
               dt: 1 / 60,
               bcX: c.bcX,
               bcY: c.bcY,
@@ -548,7 +551,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
       }
     }
 
-    // 2. Viscosity and no-slip walls dissipate strictly more energy than inviscid free-slip
+    // 2. Viscosity and no-slip walls dissipate strictly more energy than inviscid free-slip (under default LFM)
     const dissCheck = await page.evaluate(async () => {
       const run = async (wallSlip: WallSlipMode, viscosity: number) =>
         (
@@ -557,6 +560,8 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
               type: 'config',
               patch: {
                 simRes: 64,
+                inkRes: 64,
+                advectionMode: 'lfm',
                 dt: 1 / 60,
                 bcX: 'periodic',
                 bcY: 'walled',

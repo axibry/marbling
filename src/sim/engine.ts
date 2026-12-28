@@ -5,11 +5,14 @@ import { MacGrid } from './grid';
 import { MultigridSolver } from './multigrid';
 import { MetricsCollector } from './metrics';
 import { FluidRenderer } from './renderer';
+import { FlowMapSystem, MAX_LFM_WINDOW } from './flowMap';
 import { SeededRng } from './prng';
 import { computeInflowMask } from './inflowMask';
 import {
   DEFAULT_SIM_CONFIG,
+  VALID_ADVECTION_MODES,
   VALID_BOUNDARY_MODES,
+  VALID_INK_RES,
   VALID_PRESETS,
   VALID_SIM_RES,
   VALID_VIEW_MODES,
@@ -17,7 +20,10 @@ import {
   boundaryModeToInt,
   computeViscositySorParams,
   getDefaultBoundaryModes,
+  getDefaultPresetBuoyancy,
+  isValidAdvectionMode,
   isValidBoundaryMode,
+  isValidInkRes,
   isValidPreset,
   isValidSimRes,
   isValidViewMode,
@@ -33,7 +39,6 @@ import {
 
 import macBcWgsl from './shaders/mac_bc.wgsl?raw';
 import advectWgsl from './shaders/advect.wgsl?raw';
-import advectDyeWgsl from './shaders/advect_dye.wgsl?raw';
 import viscosityWgsl from './shaders/viscosity.wgsl?raw';
 import divProjectWgsl from './shaders/divergence_project.wgsl?raw';
 import interactWgsl from './shaders/interact.wgsl?raw';
@@ -43,10 +48,17 @@ const PRESET_TO_INT: Record<PresetName, number> = {
   'vortex-pair': 1,
   'shear-jet': 2,
   'channel-obstacle': 3,
+  'rayleigh-taylor': 4,
 };
 
 const RECIPE_STATE_KEYS = [
   'simRes',
+  'inkRes',
+  'advectionMode',
+  'lfmWindow',
+  'reinitThreshold',
+  'localReinit',
+  'buoyancy',
   'seed',
   'dt',
   'damping',
@@ -85,6 +97,42 @@ function validateConfigPatch(patch: Partial<SimConfig>): void {
     throw new Error(
       `Invalid simRes "${String(patch.simRes)}". Expected one of: ${VALID_SIM_RES.join(', ')}`,
     );
+  }
+  if ('inkRes' in raw && !isValidInkRes(patch.inkRes)) {
+    throw new Error(
+      `Invalid inkRes "${String(patch.inkRes)}". Expected one of: ${VALID_INK_RES.join(', ')}`,
+    );
+  }
+  if ('advectionMode' in raw && !isValidAdvectionMode(patch.advectionMode)) {
+    throw new Error(
+      `Invalid advectionMode "${String(patch.advectionMode)}". Expected one of: ${VALID_ADVECTION_MODES.join(', ')}`,
+    );
+  }
+  if (
+    'lfmWindow' in raw &&
+    (!Number.isInteger(patch.lfmWindow) ||
+      (patch.lfmWindow as number) < 1 ||
+      (patch.lfmWindow as number) > MAX_LFM_WINDOW)
+  ) {
+    throw new Error(
+      `Invalid lfmWindow "${String(patch.lfmWindow)}". Expected an integer in [1, ${MAX_LFM_WINDOW}].`,
+    );
+  }
+  if (
+    'reinitThreshold' in raw &&
+    (typeof patch.reinitThreshold !== 'number' ||
+      !Number.isFinite(patch.reinitThreshold) ||
+      patch.reinitThreshold <= 0)
+  ) {
+    throw new Error(
+      `Invalid reinitThreshold "${String(patch.reinitThreshold)}". Expected a positive finite number.`,
+    );
+  }
+  if ('localReinit' in raw && typeof patch.localReinit !== 'boolean') {
+    throw new Error(`Invalid localReinit "${String(patch.localReinit)}". Expected a boolean.`);
+  }
+  if ('buoyancy' in raw && (typeof patch.buoyancy !== 'number' || !Number.isFinite(patch.buoyancy))) {
+    throw new Error(`Invalid buoyancy "${String(patch.buoyancy)}". Expected a finite number.`);
   }
   if ('preset' in raw && !isValidPreset(patch.preset)) {
     throw new Error(
@@ -252,22 +300,30 @@ export class SimulationEngine {
   private solver: MultigridSolver;
   private metricsCollector: MetricsCollector;
   private readonly renderer: FluidRenderer;
+  private readonly flowMap: FlowMapSystem;
   private readonly rng: SeededRng;
 
   private readonly bcKernels: Record<'bc_u' | 'bc_v', ComputeKernel>;
   private readonly advectKernels: Record<'advect_u' | 'advect_v', ComputeKernel>;
-  private readonly advectDyeKernel: ComputeKernel;
   private readonly viscKernels: Record<'diffuse_u' | 'diffuse_v', ComputeKernel>;
   private readonly divProjKernels: Record<
     'compute_div_rhs' | 'project_u' | 'project_v' | 'compute_div_and_vort',
     ComputeKernel
   >;
   private readonly interactKernels: Record<
-    'stir_u' | 'stir_v' | 'splat_dye' | 'paint_obstacle' | 'init_preset_cells' | 'init_preset_u' | 'init_preset_v',
+    | 'stir_u'
+    | 'stir_v'
+    | 'splat_dye'
+    | 'paint_obstacle'
+    | 'init_preset_solid'
+    | 'init_preset_dye'
+    | 'init_preset_u'
+    | 'init_preset_v',
     ComputeKernel
   >;
 
   private readonly simParamsBuf: UniformBuffer;
+  private readonly simParamsHalfBuf: UniformBuffer;
   private readonly simParamsData = new ArrayBuffer(32);
   private readonly simParamsU32 = new Uint32Array(this.simParamsData);
   private readonly simParamsF32 = new Float32Array(this.simParamsData);
@@ -277,6 +333,7 @@ export class SimulationEngine {
   private viscIters = 6;
 
   private readonly interactBuf: UniformBuffer;
+  private readonly interactInkBuf: UniformBuffer;
   private readonly interactData = new ArrayBuffer(64);
   private readonly interactU32 = new Uint32Array(this.interactData);
   private readonly interactF32 = new Float32Array(this.interactData);
@@ -295,6 +352,7 @@ export class SimulationEngine {
   private interactiveFlushActive = false;
   private interactiveRenderDirty = false;
   private pendingObstacleFinalize = false;
+  private pendingVelWindowReset = false;
   private destroyed = false;
   private renderDirty = true;
   private diagnosticsDirty = true;
@@ -306,9 +364,9 @@ export class SimulationEngine {
     solver: MultigridSolver,
     metricsCollector: MetricsCollector,
     renderer: FluidRenderer,
+    flowMap: FlowMapSystem,
     bcKernels: SimulationEngine['bcKernels'],
     advectKernels: SimulationEngine['advectKernels'],
-    advectDyeKernel: ComputeKernel,
     viscKernels: SimulationEngine['viscKernels'],
     divProjKernels: SimulationEngine['divProjKernels'],
     interactKernels: SimulationEngine['interactKernels'],
@@ -319,19 +377,21 @@ export class SimulationEngine {
     this.solver = solver;
     this.metricsCollector = metricsCollector;
     this.renderer = renderer;
+    this.flowMap = flowMap;
     this.rng = new SeededRng(config.seed);
 
     this.bcKernels = bcKernels;
     this.advectKernels = advectKernels;
-    this.advectDyeKernel = advectDyeKernel;
     this.viscKernels = viscKernels;
     this.divProjKernels = divProjKernels;
     this.interactKernels = interactKernels;
 
     this.simParamsBuf = new UniformBuffer(gpu, 'sim:params', 32);
+    this.simParamsHalfBuf = new UniformBuffer(gpu, 'sim:paramsHalf', 32);
     this.viscParamsRed = new UniformBuffer(gpu, 'visc:params:red', 32);
     this.viscParamsBlack = new UniformBuffer(gpu, 'visc:params:black', 32);
     this.interactBuf = new UniformBuffer(gpu, 'interact:params', 64);
+    this.interactInkBuf = new UniformBuffer(gpu, 'interact:inkParams', 64);
 
     this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
     this.writeSimParams(this.config.dt);
@@ -344,9 +404,11 @@ export class SimulationEngine {
     validateConfigPatch(initialConfig);
     const preset = initialConfig.preset ?? DEFAULT_SIM_CONFIG.preset;
     const presetBcs = getDefaultBoundaryModes(preset);
+    const presetBuoyancy = getDefaultPresetBuoyancy(preset);
     const config: SimConfig = {
       ...DEFAULT_SIM_CONFIG,
       ...presetBcs,
+      buoyancy: presetBuoyancy,
       ...initialConfig,
     };
     const grid = new MacGrid(gpu, config.simRes);
@@ -355,9 +417,9 @@ export class SimulationEngine {
       solver,
       metricsCollector,
       renderer,
+      flowMap,
       bcKernels,
       advectKernels,
-      advectDyeKernel,
       viscKernels,
       divProjKernels,
       interactKernels,
@@ -365,9 +427,9 @@ export class SimulationEngine {
       MultigridSolver.create(gpu, grid),
       MetricsCollector.create(gpu, grid),
       FluidRenderer.create(gpu),
+      FlowMapSystem.create(gpu, config.simRes, config.inkRes),
       ComputeKernel.createMany(gpu, 'mac_bc.wgsl', macBcWgsl, ['bc_u', 'bc_v'] as const),
       ComputeKernel.createMany(gpu, 'advect.wgsl', advectWgsl, ['advect_u', 'advect_v'] as const),
-      ComputeKernel.create(gpu, 'advect_dye.wgsl', advectDyeWgsl, 'advect_dye'),
       ComputeKernel.createMany(gpu, 'viscosity.wgsl', viscosityWgsl, ['diffuse_u', 'diffuse_v'] as const),
       ComputeKernel.createMany(gpu, 'divergence_project.wgsl', divProjectWgsl, [
         'compute_div_rhs',
@@ -380,7 +442,8 @@ export class SimulationEngine {
         'stir_v',
         'splat_dye',
         'paint_obstacle',
-        'init_preset_cells',
+        'init_preset_solid',
+        'init_preset_dye',
         'init_preset_u',
         'init_preset_v',
       ] as const),
@@ -393,9 +456,9 @@ export class SimulationEngine {
       solver,
       metricsCollector,
       renderer,
+      flowMap,
       bcKernels,
       advectKernels,
-      advectDyeKernel,
       viscKernels,
       divProjKernels,
       interactKernels,
@@ -601,15 +664,22 @@ export class SimulationEngine {
     validateConfigPatch(patch);
 
     const prevRes = this.config.simRes;
+    const prevInkRes = this.config.inkRes;
     const prevPreset = this.config.preset;
     const prevBcX = this.config.bcX;
     const prevBcY = this.config.bcY;
     const prevInflowSpeed = this.config.inflowSpeed;
+    const prevAdvection = this.config.advectionMode;
+    const prevDamping = this.config.damping;
+    const prevViscosity = this.config.viscosity;
+    const prevBuoyancy = this.config.buoyancy;
+    const prevWallSlip = this.config.wallSlip;
 
     if (patch.preset !== undefined && patch.preset !== prevPreset) {
       const defaults = getDefaultBoundaryModes(patch.preset);
       if (patch.bcX === undefined) this.config.bcX = defaults.bcX;
       if (patch.bcY === undefined) this.config.bcY = defaults.bcY;
+      if (patch.buoyancy === undefined) this.config.buoyancy = getDefaultPresetBuoyancy(patch.preset);
     }
 
     Object.assign(this.config, patch);
@@ -621,7 +691,14 @@ export class SimulationEngine {
 
     let didResetGrid = false;
     if (this.config.simRes !== prevRes) {
-      await this.reallocateGrid(this.config.simRes);
+      await this.reallocateGrid(this.config.simRes, this.config.inkRes);
+      didResetGrid = true;
+    } else if (this.config.inkRes !== prevInkRes) {
+      await this.gpu.device.queue.onSubmittedWorkDone();
+      this.flowMap.reallocateInk(this.config.inkRes);
+      this.renderer.clearCache();
+      this.clearKernelBindCaches();
+      await this.loadPresetUnlocked(this.config.preset, false, false);
       didResetGrid = true;
     } else if (patch.preset !== undefined && patch.preset !== prevPreset) {
       await this.loadPresetUnlocked(this.config.preset, false, false);
@@ -633,12 +710,32 @@ export class SimulationEngine {
       const inflowChanged =
         this.config.inflowSpeed !== prevInflowSpeed &&
         (this.config.bcX === 'inflow' || this.config.bcY === 'inflow');
+      const advectionChanged = this.config.advectionMode !== prevAdvection;
+      const physicsChanged =
+        this.config.damping !== prevDamping ||
+        this.config.viscosity !== prevViscosity ||
+        this.config.buoyancy !== prevBuoyancy ||
+        this.config.wallSlip !== prevWallSlip;
+      const windowShrunk = this.config.lfmWindow < this.flowMap.currentWindowLen;
+
       if (bcChanged || inflowChanged) {
         if (bcChanged) {
           await this.refreshInflowMask(true);
         }
         const encoder = this.gpu.device.createCommandEncoder({ label: 'config:bc-reproject' });
         this.encodeBoundaryAndProject(encoder);
+        this.flowMap.resetVelocityWindow(encoder, this.grid);
+        if (bcChanged || (advectionChanged && this.config.advectionMode === 'lfm')) {
+          this.flowMap.resetInkMaps(encoder, true, false);
+        }
+        this.gpu.device.queue.submit([encoder.finish()]);
+        await this.gpu.device.queue.onSubmittedWorkDone();
+      } else if (advectionChanged || windowShrunk || physicsChanged) {
+        const encoder = this.gpu.device.createCommandEncoder({ label: 'config:flowmap-reset' });
+        this.flowMap.resetVelocityWindow(encoder, this.grid);
+        if (advectionChanged && this.config.advectionMode === 'lfm') {
+          this.flowMap.resetInkMaps(encoder, true, false);
+        }
         this.gpu.device.queue.submit([encoder.finish()]);
         await this.gpu.device.queue.onSubmittedWorkDone();
       }
@@ -655,7 +752,7 @@ export class SimulationEngine {
     this.emitConfig();
   }
 
-  private async reallocateGrid(newRes: SimConfig['simRes']): Promise<void> {
+  private async reallocateGrid(newRes: SimConfig['simRes'], newInkRes: SimConfig['inkRes']): Promise<void> {
     // Wait for any already-submitted interactive frame to finish using old buffers before destroying them
     await this.gpu.device.queue.onSubmittedWorkDone();
 
@@ -666,6 +763,10 @@ export class SimulationEngine {
     this.grid = new MacGrid(this.gpu, newRes);
     this.solver = await MultigridSolver.create(this.gpu, this.grid);
     this.metricsCollector = await MetricsCollector.create(this.gpu, this.grid);
+    this.flowMap.reallocateSim(newRes);
+    if (newInkRes !== this.flowMap.inkRes) {
+      this.flowMap.reallocateInk(newInkRes);
+    }
 
     this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
     this.renderer.clearCache();
@@ -685,7 +786,6 @@ export class SimulationEngine {
     this.bcKernels.bc_v.clearBindGroupCache();
     this.advectKernels.advect_u.clearBindGroupCache();
     this.advectKernels.advect_v.clearBindGroupCache();
-    this.advectDyeKernel.clearBindGroupCache();
     this.viscKernels.diffuse_u.clearBindGroupCache();
     this.viscKernels.diffuse_v.clearBindGroupCache();
     this.divProjKernels.compute_div_rhs.clearBindGroupCache();
@@ -695,6 +795,7 @@ export class SimulationEngine {
     for (const k of Object.values(this.interactKernels)) {
       k.clearBindGroupCache();
     }
+    this.flowMap.clearBindCaches();
   }
 
   private async refreshInflowMask(readSolidFromGpu: boolean): Promise<void> {
@@ -722,6 +823,11 @@ export class SimulationEngine {
     this.simParamsF32[7] = this.config.inflowSpeed;
     this.simParamsBuf.write(new Uint8Array(this.simParamsData));
 
+    // Separate half-step uniform for LFM midpoint Semi-Lagrangian predictor (never overwrites simParamsBuf)
+    this.simParamsF32[4] = dt * 0.5;
+    this.simParamsHalfBuf.write(new Uint8Array(this.simParamsData));
+    this.simParamsF32[4] = dt;
+
     const alpha = Math.max(0, this.config.viscosity) * dt * this.grid.n * this.grid.n;
     const sor = computeViscositySorParams(alpha);
     this.viscIters = sor.iters;
@@ -743,20 +849,24 @@ export class SimulationEngine {
     writeVisc(this.viscParamsBlack, 1);
   }
 
-  private writeInteractParams(opts: {
-    mode?: number;
-    x0?: number;
-    y0?: number;
-    x1?: number;
-    y1?: number;
-    radius?: number;
-    strength?: number;
-    fx?: number;
-    fy?: number;
-    color?: [number, number, number];
-    solidVal?: number;
-  }): void {
-    this.interactU32[0] = this.grid.n;
+  private writeInteractParams(
+    opts: {
+      n?: number;
+      mode?: number;
+      x0?: number;
+      y0?: number;
+      x1?: number;
+      y1?: number;
+      radius?: number;
+      strength?: number;
+      fx?: number;
+      fy?: number;
+      color?: [number, number, number];
+      solidVal?: number;
+    },
+    target: UniformBuffer = this.interactBuf,
+  ): void {
+    this.interactU32[0] = opts.n ?? this.grid.n;
     this.interactU32[1] = boundaryModeToInt(this.config.bcX);
     this.interactU32[2] = boundaryModeToInt(this.config.bcY);
     this.interactU32[3] = opts.mode ?? 0;
@@ -772,7 +882,7 @@ export class SimulationEngine {
     this.interactF32[13] = opts.color?.[1] ?? 1;
     this.interactF32[14] = opts.color?.[2] ?? 1;
     this.interactF32[15] = opts.solidVal ?? 1;
-    this.interactBuf.write(new Uint8Array(this.interactData));
+    target.write(new Uint8Array(this.interactData));
   }
 
   async loadPreset(name: PresetName, record = true, applyDefaults = true): Promise<void> {
@@ -790,11 +900,13 @@ export class SimulationEngine {
 
     this.config.preset = name;
     this.pendingObstacleFinalize = false;
+    this.pendingVelWindowReset = false;
 
     if (applyDefaults) {
       const defaults = getDefaultBoundaryModes(name);
       this.config.bcX = defaults.bcX;
       this.config.bcY = defaults.bcY;
+      this.config.buoyancy = getDefaultPresetBuoyancy(name);
     }
 
     this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
@@ -804,22 +916,42 @@ export class SimulationEngine {
     const phase = this.rng.next() * Math.PI * 2;
 
     const n = this.grid.n;
-    this.writeInteractParams({
-      mode: PRESET_TO_INT[name],
-      strength: phase,
-      fx: this.config.inflowSpeed,
-    });
+    const m = this.flowMap.inkRes;
+    this.writeInteractParams(
+      {
+        n,
+        mode: PRESET_TO_INT[name],
+        strength: phase,
+        fx: this.config.inflowSpeed,
+      },
+      this.interactBuf,
+    );
+    this.writeInteractParams(
+      {
+        n: m,
+        mode: PRESET_TO_INT[name],
+        strength: phase,
+      },
+      this.interactInkBuf,
+    );
 
     {
       const encoder = this.gpu.device.createCommandEncoder({ label: `preset:init:${name}` });
       this.grid.clearAll(encoder);
+      this.flowMap.dye.clearBoth(encoder);
 
       const pass = encoder.beginComputePass({ label: `preset:init:${name}` });
-      this.interactKernels.init_preset_cells.dispatch2D(
+      this.interactKernels.init_preset_solid.dispatch2D(
         pass,
-        [this.interactBuf, null, null, this.grid.dye.read, this.grid.solid],
+        [this.interactBuf, null, null, null, this.grid.solid],
         n,
         n,
+      );
+      this.interactKernels.init_preset_dye.dispatch2D(
+        pass,
+        [this.interactInkBuf, null, null, this.flowMap.dye.read],
+        m,
+        m,
       );
       this.interactKernels.init_preset_u.dispatch2D(
         pass,
@@ -843,6 +975,8 @@ export class SimulationEngine {
       const encoder = this.gpu.device.createCommandEncoder({ label: `preset:project:${name}` });
       this.solver.markSolidDirty();
       this.encodeBoundaryAndProject(encoder);
+      this.flowMap.resetVelocityWindow(encoder, this.grid);
+      this.flowMap.resetInkMaps(encoder, true, true);
       this.gpu.device.queue.submit([encoder.finish()]);
     }
     await this.gpu.device.queue.onSubmittedWorkDone();
@@ -859,7 +993,11 @@ export class SimulationEngine {
     return this.runExclusive(() => this.loadPresetUnlocked(this.config.preset, true, false));
   }
 
-  private encodeBoundaryAndProject(encoder: GPUCommandEncoder): void {
+  private encodeBoundaryAndProject(
+    encoder: GPUCommandEncoder,
+    iters = this.config.mgpcgIters,
+    polishIters = 0,
+  ): void {
     const n = this.grid.n;
 
     // Enforce MAC BCs
@@ -903,13 +1041,13 @@ export class SimulationEngine {
     // MGPCG pressure solve
     this.solver.encodeSolve(
       encoder,
-      this.config.mgpcgIters,
+      iters,
       this.config.mgPreSmooth,
       this.config.mgPostSmooth,
       this.config.mgCoarseIters,
     );
 
-    // Subtract pressure gradient & compute post-projection divergence/vorticity
+    // Subtract pressure gradient
     {
       const pass = encoder.beginComputePass({ label: 'sim:project' });
       this.divProjKernels.project_u.dispatch2D(
@@ -942,123 +1080,244 @@ export class SimulationEngine {
         n,
         n + 1,
       );
-      this.divProjKernels.compute_div_and_vort.dispatch2D(
-        pass,
-        [
-          this.simParamsBuf,
-          this.grid.u.read,
-          this.grid.v.read,
-          null,
-          this.grid.solid,
-          this.grid.div,
-          this.grid.vort,
-        ],
-        n,
-        n,
-      );
+      if (polishIters <= 0) {
+        this.divProjKernels.compute_div_and_vort.dispatch2D(
+          pass,
+          [
+            this.simParamsBuf,
+            this.grid.u.read,
+            this.grid.v.read,
+            null,
+            this.grid.solid,
+            this.grid.div,
+            this.grid.vort,
+          ],
+          n,
+          n,
+        );
+      }
       pass.end();
     }
+
+    // Optional iterative-refinement polish pass: eliminates f32 pressure-gradient cancellation
+    // when projecting large multi-step covector potentials m = T^T u_0 = u + grad(q).
+    if (polishIters > 0) {
+      // Stash primary physical pressure in vort (untouched by solver/project, overwritten below)
+      this.grid.vort.copyFrom(encoder, this.grid.p);
+      {
+        const pass = encoder.beginComputePass({ label: 'sim:div-rhs-polish' });
+        this.divProjKernels.compute_div_rhs.dispatch2D(
+          pass,
+          [
+            this.simParamsBuf,
+            this.grid.u.read,
+            this.grid.v.read,
+            null,
+            this.grid.solid,
+            this.grid.div,
+            this.grid.rhs,
+          ],
+          n,
+          n,
+        );
+        pass.end();
+      }
+      this.solver.encodeSolve(
+        encoder,
+        polishIters,
+        this.config.mgPreSmooth,
+        this.config.mgPostSmooth,
+        this.config.mgCoarseIters,
+      );
+      {
+        const pass = encoder.beginComputePass({ label: 'sim:project-polish' });
+        this.divProjKernels.project_u.dispatch2D(
+          pass,
+          [
+            this.simParamsBuf,
+            this.grid.u.read,
+            null,
+            this.grid.p,
+            this.grid.solid,
+            null,
+            null,
+            this.grid.inflowMask,
+          ],
+          n + 1,
+          n,
+        );
+        this.divProjKernels.project_v.dispatch2D(
+          pass,
+          [
+            this.simParamsBuf,
+            null,
+            this.grid.v.read,
+            this.grid.p,
+            this.grid.solid,
+            null,
+            null,
+            this.grid.inflowMask,
+          ],
+          n,
+          n + 1,
+        );
+        pass.end();
+      }
+      // Restore primary physical pressure before recomputing final div and vort
+      this.grid.p.copyFrom(encoder, this.grid.vort);
+      {
+        const pass = encoder.beginComputePass({ label: 'sim:div-vort-post' });
+        this.divProjKernels.compute_div_and_vort.dispatch2D(
+          pass,
+          [
+            this.simParamsBuf,
+            this.grid.u.read,
+            this.grid.v.read,
+            null,
+            this.grid.solid,
+            this.grid.div,
+            this.grid.vort,
+          ],
+          n,
+          n,
+        );
+        pass.end();
+      }
+    }
+  }
+
+  private encodeSemiLagrangianVelAdvect(encoder: GPUCommandEncoder, paramsBuf: UniformBuffer): void {
+    const n = this.grid.n;
+    const pass = encoder.beginComputePass({ label: 'sim:advect-vel' });
+    this.advectKernels.advect_u.dispatch2D(
+      pass,
+      [
+        paramsBuf,
+        this.grid.u.read,
+        this.grid.v.read,
+        this.grid.solid,
+        this.grid.u.write,
+        this.grid.inflowMask,
+      ],
+      n + 1,
+      n,
+    );
+    this.advectKernels.advect_v.dispatch2D(
+      pass,
+      [
+        paramsBuf,
+        this.grid.u.read,
+        this.grid.v.read,
+        this.grid.solid,
+        this.grid.v.write,
+        this.grid.inflowMask,
+      ],
+      n,
+      n + 1,
+    );
+    pass.end();
+    this.grid.u.swap();
+    this.grid.v.swap();
+  }
+
+  private encodeViscosity(encoder: GPUCommandEncoder): void {
+    if (this.config.viscosity <= 1e-9) return;
+    const n = this.grid.n;
+    // Save un-diffused velocity as RHS in the write slot
+    this.grid.u.write.copyFrom(encoder, this.grid.u.read);
+    this.grid.v.write.copyFrom(encoder, this.grid.v.read);
+    const pass = encoder.beginComputePass({ label: 'sim:viscosity' });
+    for (let it = 0; it < this.viscIters; it++) {
+      this.viscKernels.diffuse_u.dispatch2D(
+        pass,
+        [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
+        n + 1,
+        n,
+      );
+      this.viscKernels.diffuse_u.dispatch2D(
+        pass,
+        [this.viscParamsBlack, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
+        n + 1,
+        n,
+      );
+      this.viscKernels.diffuse_v.dispatch2D(
+        pass,
+        [this.viscParamsRed, this.grid.v.write, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
+        n,
+        n + 1,
+      );
+      this.viscKernels.diffuse_v.dispatch2D(
+        pass,
+        [this.viscParamsBlack, this.grid.v.write, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
+        n,
+        n + 1,
+      );
+    }
+    pass.end();
   }
 
   /**
    * Advances the simulation by a single timestep on the GPU.
    */
   encodeStep(encoder: GPUCommandEncoder, dt = this.config.dt): void {
-    const n = this.grid.n;
     this.writeSimParams(dt);
 
-    // 1. Advect MAC velocities u, v (RK2 semi-Lagrangian + damping)
-    {
-      const pass = encoder.beginComputePass({ label: 'sim:advect-vel' });
-      this.advectKernels.advect_u.dispatch2D(
-        pass,
-        [
-          this.simParamsBuf,
-          this.grid.u.read,
-          this.grid.v.read,
-          this.grid.solid,
-          this.grid.u.write,
-          this.grid.inflowMask,
-        ],
-        n + 1,
-        n,
-      );
-      this.advectKernels.advect_v.dispatch2D(
-        pass,
-        [
-          this.simParamsBuf,
-          this.grid.u.read,
-          this.grid.v.read,
-          this.grid.solid,
-          this.grid.v.write,
-          this.grid.inflowMask,
-        ],
-        n,
-        n + 1,
-      );
-      pass.end();
+    if (this.pendingVelWindowReset) {
+      this.flowMap.resetVelocityWindow(encoder, this.grid);
+      this.pendingVelWindowReset = false;
     }
-    this.grid.u.swap();
-    this.grid.v.swap();
 
-    // 2. Implicit Red-Black SOR viscosity (when viscosity > 0)
-    if (this.config.viscosity > 1e-9) {
-      // Save un-diffused velocity as RHS in the write slot
-      this.grid.u.write.copyFrom(encoder, this.grid.u.read);
-      this.grid.v.write.copyFrom(encoder, this.grid.v.read);
-      const pass = encoder.beginComputePass({ label: 'sim:viscosity' });
-      for (let it = 0; it < this.viscIters; it++) {
-        this.viscKernels.diffuse_u.dispatch2D(
-          pass,
-          [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
-          n + 1,
-          n,
-        );
-        this.viscKernels.diffuse_u.dispatch2D(
-          pass,
-          [this.viscParamsBlack, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
-          n + 1,
-          n,
-        );
-        this.viscKernels.diffuse_v.dispatch2D(
-          pass,
-          [this.viscParamsRed, this.grid.v.write, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
-          n,
-          n + 1,
-        );
-        this.viscKernels.diffuse_v.dispatch2D(
-          pass,
-          [this.viscParamsBlack, this.grid.v.write, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
-          n,
-          n + 1,
-        );
+    const hasBuoyancy = Math.abs(this.config.buoyancy) > 1e-9;
+    const hasViscosity = this.config.viscosity > 1e-9;
+
+    if (this.config.advectionMode === 'lfm') {
+      // 1. Midpoint velocity predictor u^k -> u^{k+1/2} (RK2 SL half-step + half buoyancy + MGPCG)
+      this.encodeSemiLagrangianVelAdvect(encoder, this.simParamsHalfBuf);
+      if (hasBuoyancy) {
+        this.flowMap.encodeBuoyancy(encoder, this.grid, this.config, dt * 0.5, true);
       }
-      pass.end();
-    }
+      this.encodeBoundaryAndProject(encoder, Math.min(this.config.mgpcgIters, 6), 0);
+      const slot = this.flowMap.storeMidpointVelocity(encoder, this.grid, dt);
 
-    // 3. Boundary enforcement + MGPCG pressure projection + divergence/vorticity update
-    this.encodeBoundaryAndProject(encoder);
+      // 2. Coupled RK4 backward flow-map + Jacobian covector pullback through velocity ring buffer
+      this.flowMap.encodeLfmVelocityPullback(encoder, this.grid, this.config, dt);
 
-    // 4. Advect dye with the newly projected divergence-free velocity field
-    {
-      const pass = encoder.beginComputePass({ label: 'sim:advect-dye' });
-      this.advectDyeKernel.dispatch2D(
-        pass,
-        [
-          this.simParamsBuf,
-          this.grid.u.read,
-          this.grid.v.read,
-          this.grid.solid,
-          this.grid.dye.read,
-          this.grid.dye.write,
-          this.grid.inflowMask,
-        ],
-        n,
-        n,
+      // 3. Apply non-gradient external/viscous impulses and record Duhamel delta into ring buffer
+      if (hasBuoyancy || hasViscosity) {
+        this.flowMap.encodeSnapshotPreDelta(encoder, this.grid);
+        if (hasBuoyancy) {
+          this.flowMap.encodeBuoyancy(encoder, this.grid, this.config, dt, false);
+        }
+        if (hasViscosity) {
+          this.encodeViscosity(encoder);
+        }
+        this.flowMap.encodeRecordDelta(encoder, this.grid, this.config, slot, dt);
+      }
+
+      // 4. Boundary enforcement + MGPCG pressure projection + 2-iter polish + divergence/vorticity
+      this.encodeBoundaryAndProject(
+        encoder,
+        this.config.mgpcgIters,
+        this.config.mgpcgIters >= 6 ? 2 : 0,
       );
-      pass.end();
+
+      // 5. Reset LFM window once ring reaches configured lfmWindow length
+      this.flowMap.maybeResetWindowAfterStep(encoder, this.grid, this.config.lfmWindow);
+
+      // 6. Decoupled inkRes bidirectional flow maps + clamped Catmull-Rom + adaptive tile/global reinit
+      this.flowMap.encodeInkStep(encoder, this.grid, this.config, dt);
+    } else {
+      // Baseline Semi-Lagrangian path (with same Boussinesq buoyancy & decoupled inkRes for fair A/B)
+      this.encodeSemiLagrangianVelAdvect(encoder, this.simParamsBuf);
+      if (hasBuoyancy) {
+        this.flowMap.encodeBuoyancy(encoder, this.grid, this.config, dt, false);
+      }
+      if (hasViscosity) {
+        this.encodeViscosity(encoder);
+      }
+      this.encodeBoundaryAndProject(encoder);
+      this.flowMap.encodeInkStep(encoder, this.grid, this.config, dt);
     }
-    this.grid.dye.swap();
 
     this.stepCount++;
     this.simTime += dt;
@@ -1152,25 +1411,34 @@ export class SimulationEngine {
     this.gpu.device.queue.submit([encoder.finish()]);
   }
 
-  private submitSplatDyeDispatch(op: Extract<RecipeOp, { type: 'splat-dye' }>): void {
-    const n = this.grid.n;
-    this.writeInteractParams({
-      x0: op.x,
-      y0: op.y,
-      x1: op.x1 ?? op.x,
-      y1: op.y1 ?? op.y,
-      radius: op.radius,
-      color: op.color,
-    });
+  private submitSplatDyeDispatch(op: Extract<RecipeOp, { type: 'splat-dye' }>, syncInit: boolean): void {
+    const m = this.flowMap.inkRes;
+    this.writeInteractParams(
+      {
+        n: m,
+        mode: this.grid.n,
+        x0: op.x,
+        y0: op.y,
+        x1: op.x1 ?? op.x,
+        y1: op.y1 ?? op.y,
+        radius: op.radius,
+        color: op.color,
+      },
+      this.interactInkBuf,
+    );
     const encoder = this.gpu.device.createCommandEncoder({ label: 'op:splat-dye' });
+    this.flowMap.bakeInkBeforeSplat(encoder);
     const pass = encoder.beginComputePass({ label: 'op:splat-dye' });
     this.interactKernels.splat_dye.dispatch2D(
       pass,
-      [this.interactBuf, null, null, this.grid.dye.read, this.grid.solid],
-      n,
-      n,
+      [this.interactInkBuf, null, null, this.flowMap.dye.read, this.grid.solid],
+      m,
+      m,
     );
     pass.end();
+    if (syncInit) {
+      this.flowMap.syncDyeInitFromRead(encoder);
+    }
     this.gpu.device.queue.submit([encoder.finish()]);
   }
 
@@ -1202,6 +1470,8 @@ export class SimulationEngine {
     const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacle-project' });
     this.solver.markSolidDirty();
     this.encodeBoundaryAndProject(encoder);
+    this.flowMap.resetVelocityWindow(encoder, this.grid);
+    this.pendingVelWindowReset = false;
     this.gpu.device.queue.submit([encoder.finish()]);
   }
 
@@ -1257,6 +1527,8 @@ export class SimulationEngine {
         }
         const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stir-project' });
         this.encodeBoundaryAndProject(encoder);
+        this.flowMap.resetVelocityWindow(encoder, this.grid);
+        this.pendingVelWindowReset = false;
         this.gpu.device.queue.submit([encoder.finish()]);
         continue;
       }
@@ -1265,11 +1537,14 @@ export class SimulationEngine {
         if (this.pendingObstacleFinalize) {
           await this.finalizeObstacleUnlocked();
         }
+        const runStart = i;
         while (i < ops.length && ops[i].type === 'splat-dye') {
-          const cur = ops[i] as Extract<RecipeOp, { type: 'splat-dye' }>;
-          this.submitSplatDyeDispatch(cur);
-          if (record) this.recipeLog.push(structuredClone(cur));
           i++;
+        }
+        for (let k = runStart; k < i; k++) {
+          const cur = ops[k] as Extract<RecipeOp, { type: 'splat-dye' }>;
+          this.submitSplatDyeDispatch(cur, k === i - 1);
+          if (record) this.recipeLog.push(structuredClone(cur));
         }
         continue;
       }
@@ -1328,13 +1603,17 @@ export class SimulationEngine {
         if (op.project !== false) {
           const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stir-project' });
           this.encodeBoundaryAndProject(encoder);
+          this.flowMap.resetVelocityWindow(encoder, this.grid);
+          this.pendingVelWindowReset = false;
           this.gpu.device.queue.submit([encoder.finish()]);
+        } else {
+          this.pendingVelWindowReset = true;
         }
         break;
       }
 
       case 'splat-dye': {
-        this.submitSplatDyeDispatch(op);
+        this.submitSplatDyeDispatch(op, true);
         break;
       }
 
@@ -1360,6 +1639,8 @@ export class SimulationEngine {
           const encoder = this.gpu.device.createCommandEncoder({ label: 'op:clear-project' });
           this.solver.markSolidDirty();
           this.encodeBoundaryAndProject(encoder);
+          this.flowMap.resetVelocityWindow(encoder, this.grid);
+          this.pendingVelWindowReset = false;
           this.gpu.device.queue.submit([encoder.finish()]);
         }
         break;
@@ -1424,7 +1705,8 @@ export class SimulationEngine {
       if (field === 'u') {
         this.grid.u.read.write(nanVal, 0);
       } else {
-        this.grid.dye.read.write(nanVal, 0);
+        this.flowMap.dye.read.write(nanVal, 0);
+        this.flowMap.markInkNanDirty();
       }
       this.markStateDirty();
       await this.gpu.device.queue.onSubmittedWorkDone();
@@ -1434,6 +1716,7 @@ export class SimulationEngine {
   render(): void {
     const rendered = this.renderer.renderToCanvas(
       this.grid,
+      this.flowMap,
       this.config.viewMode,
       this.config.tiledPreview,
       this.config.bcX,
@@ -1449,6 +1732,7 @@ export class SimulationEngine {
     return this.runExclusive(() =>
       this.renderer.capturePNG(
         this.grid,
+        this.flowMap,
         opts.viewMode ?? this.config.viewMode,
         opts.tiled ?? this.config.tiledPreview,
         this.config.bcX,
@@ -1468,20 +1752,28 @@ export class SimulationEngine {
     const snapStep = this.stepCount;
     const snapTime = this.simTime;
     const snapRes = this.grid.n;
+    const snapInkRes = this.flowMap.inkRes;
     const snapLastStepMs = this.lastStepMs;
     const snapFps = this.fps;
-    const raw = await this.metricsCollector.measure();
+    const [raw, mapStats] = await Promise.all([
+      this.metricsCollector.measure(),
+      this.flowMap.readMapStats(this.config),
+    ]);
     return {
       step: snapStep,
       simTime: snapTime,
       simRes: snapRes,
+      inkRes: snapInkRes,
       maxDivergence: raw.maxDivergence,
       maxCellDivergence: raw.maxDivergence / snapRes,
       meanDivergence: raw.meanDivergence,
       maxSpeed: raw.maxSpeed,
       kineticEnergy: raw.kineticEnergy,
       enstrophy: raw.enstrophy,
-      nanCount: raw.nanCount,
+      maxMapDistortion: mapStats.maxMapDistortion,
+      inkReinitCount: mapStats.inkReinitCount,
+      lastReinitTiles: mapStats.lastReinitTiles,
+      nanCount: raw.nanCount + mapStats.inkNanCount,
       fluidCells: raw.fluidCells,
       lastStepMs: snapLastStepMs,
       fps: snapFps,
@@ -1494,6 +1786,7 @@ export class SimulationEngine {
 
   private async readFieldUnlocked(field: InspectableField, rect?: FieldRect): Promise<Float32Array> {
     const n = this.grid.n;
+    const m = this.flowMap.inkRes;
     let buf: StorageBuffer;
     let width = n;
     let height = n;
@@ -1523,8 +1816,22 @@ export class SimulationEngine {
         buf = this.grid.solid;
         break;
       case 'dye':
-        buf = this.grid.dye.read;
+        buf = this.flowMap.dye.read;
+        width = m;
+        height = m;
         components = 4;
+        break;
+      case 'psi':
+        buf = this.flowMap.psi.read;
+        width = m;
+        height = m;
+        components = 2;
+        break;
+      case 'phi':
+        buf = this.flowMap.phi.read;
+        width = m;
+        height = m;
+        components = 2;
         break;
     }
 
@@ -1550,11 +1857,14 @@ export class SimulationEngine {
     this.pendingInteractiveOps.length = 0;
     this.metricsCollector.destroy();
     this.solver.destroy();
+    this.flowMap.destroy();
     this.grid.destroy();
     this.renderer.destroy();
     this.simParamsBuf.destroy();
+    this.simParamsHalfBuf.destroy();
     this.viscParamsRed.destroy();
     this.viscParamsBlack.destroy();
     this.interactBuf.destroy();
+    this.interactInkBuf.destroy();
   }
 }

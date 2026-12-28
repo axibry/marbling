@@ -24,7 +24,6 @@ struct MetricBlock {
 @group(0) @binding(5) var<storage, read> vort_field: array<f32>;
 @group(0) @binding(6) var<storage, read> solid: array<f32>;
 @group(0) @binding(7) var<storage, read_write> partials: array<MetricBlock>;
-@group(0) @binding(8) var<storage, read> dye: array<vec4<f32>>;
 
 var<workgroup> wg_maxDiv: array<f32, 64>;
 var<workgroup> wg_sumAbsDiv: array<f32, 64>;
@@ -41,8 +40,8 @@ fn is_bad(val: f32) -> bool {
   return ((bitcast<u32>(val) >> 23u) & 0xffu) >= 190u;
 }
 
-// Pass 1: 8x8 workgroup reduction across N x N cells
-// Bindings: 0..8
+// Pass 1: 8x8 workgroup reduction across N x N sim cells
+// Bindings: 0..7
 @compute @workgroup_size(8, 8)
 fn reduce_cells(
   @builtin(global_invocation_id) gid: vec3<u32>,
@@ -73,12 +72,10 @@ fn reduce_cells(
     let pv = p[cid];
     let dv = div_field[cid];
     let vt = vort_field[cid];
-    let dc = dye[cid];
 
     if (
       is_bad(uL) || is_bad(uR) || is_bad(vB) || is_bad(vT) ||
-      is_bad(pv) || is_bad(dv) || is_bad(vt) ||
-      is_bad(dc.r) || is_bad(dc.g) || is_bad(dc.b) || is_bad(dc.a)
+      is_bad(pv) || is_bad(dv) || is_bad(vt)
     ) {
       bad = 1.0;
     } else if (!isSolid) {

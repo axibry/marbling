@@ -1,5 +1,7 @@
 import {
+  isValidAdvectionMode,
   isValidBoundaryMode,
+  isValidInkRes,
   isValidPreset,
   isValidSimRes,
   isValidViewMode,
@@ -36,6 +38,36 @@ export function parseUrlState(search: string): ParsedUrlState {
   const simRes = parseNum(qs.get('simRes'));
   if (isValidSimRes(simRes)) {
     configPatch.simRes = simRes;
+  }
+
+  const inkRes = parseNum(qs.get('inkRes'));
+  if (isValidInkRes(inkRes)) {
+    configPatch.inkRes = inkRes;
+  }
+
+  const advection = qs.get('advection') ?? qs.get('advectionMode');
+  if (isValidAdvectionMode(advection)) {
+    configPatch.advectionMode = advection;
+  }
+
+  const lfmWindow = parseNum(qs.get('lfmWindow'));
+  if (lfmWindow !== undefined && Number.isInteger(lfmWindow) && lfmWindow >= 1 && lfmWindow <= 16) {
+    configPatch.lfmWindow = lfmWindow;
+  }
+
+  const reinitThreshold = parseNum(qs.get('reinitThreshold'));
+  if (reinitThreshold !== undefined && reinitThreshold > 0 && reinitThreshold <= 10) {
+    configPatch.reinitThreshold = reinitThreshold;
+  }
+
+  const localReinit = parseBool(qs.get('localReinit'));
+  if (localReinit !== undefined) {
+    configPatch.localReinit = localReinit;
+  }
+
+  const buoyancy = parseNum(qs.get('buoyancy'));
+  if (buoyancy !== undefined && buoyancy >= 0 && buoyancy <= 20) {
+    configPatch.buoyancy = buoyancy;
   }
 
   const preset = qs.get('preset');

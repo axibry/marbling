@@ -15,7 +15,7 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
 
   beforeAll(async () => {
     harness = await launchHeadlessWebGpu(ROOT_DIR);
-    const opened = await harness.openPage('simRes=64&paused=1', {
+    const opened = await harness.openPage('simRes=64&inkRes=64&paused=1', {
       viewport: { width: 1280, height: 800 },
     });
     sharedPage = opened.page;
@@ -29,6 +29,8 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
     await sharedPage.evaluate(async () => {
       window.__marbling!.pause();
       await window.__marbling!.setConfig({
+        inkRes: 64,
+        advectionMode: 'lfm',
         dt: 1 / 60,
         damping: 0.02,
         viscosity: 0,
@@ -163,6 +165,7 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
       ['vortex-pair', 8],
       ['shear-jet', 4],
       ['channel-obstacle', 4],
+      ['rayleigh-taylor', 4],
     ];
     await sharedPage.evaluate(() => window.__marbling!.setConfig({ simRes: 256 }));
     for (const [preset, steps] of cases) {
@@ -188,7 +191,7 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
 
   it('updates the Diagnostics Tweakpane DOM live while the simulation is running', async () => {
     const { page, consoleErrors, pageErrors } = await harness.openPage(
-      'preset=swirl&simRes=64&paused=0',
+      'preset=swirl&simRes=64&inkRes=64&paused=0',
       { viewport: { width: 1280, height: 800 } },
     );
     try {

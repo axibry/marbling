@@ -22,8 +22,27 @@ describe('parseUrlState', () => {
     expect(parsed.paused).toBe(true);
   });
 
+  it('parses Milestone 2 flow-map, inkRes, buoyancy, displacement view, and Rayleigh-Taylor params', () => {
+    const parsed = parseUrlState(
+      '?preset=rayleigh-taylor&simRes=128&inkRes=1024&advection=lfm&lfmWindow=12&reinitThreshold=0.75&localReinit=0&buoyancy=2.4&view=displacement',
+    );
+    expect(parsed.configPatch).toEqual({
+      preset: 'rayleigh-taylor',
+      simRes: 128,
+      inkRes: 1024,
+      advectionMode: 'lfm',
+      lfmWindow: 12,
+      reinitThreshold: 0.75,
+      localReinit: false,
+      buoyancy: 2.4,
+      viewMode: 'displacement',
+    });
+  });
+
   it('ignores invalid or out-of-range parameters safely', () => {
-    const parsed = parseUrlState('?preset=bogus&simRes=300&bcX=nope&steps=-5&dt=99&view=nope');
+    const parsed = parseUrlState(
+      '?preset=bogus&simRes=300&inkRes=999&advection=bogus&lfmWindow=99&reinitThreshold=-1&buoyancy=-2&bcX=nope&steps=-5&dt=99&view=nope',
+    );
     expect(parsed.configPatch).toEqual({});
     expect(parsed.bcOverride).toEqual({});
     expect(parsed.steps).toBe(0);
@@ -42,6 +61,7 @@ describe('types helpers', () => {
     expect(viewModeToInt('vorticity')).toBe(2);
     expect(viewModeToInt('pressure')).toBe(3);
     expect(viewModeToInt('divergence')).toBe(4);
+    expect(viewModeToInt('displacement')).toBe(5);
   });
 
   it('converts 3-digit and 6-digit hex colors', () => {

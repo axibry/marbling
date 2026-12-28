@@ -37,9 +37,47 @@ describe('inspect CLI argument validation & solver helper scaling', () => {
     expect(cli.size).toBe(256);
   });
 
-  it('rejects invalid presets, resolutions, boundaries, views, and unknown flags', () => {
+  it('parses Milestone 2 flow-map, inkRes, buoyancy, and displacement view flags', () => {
+    const cli = parseCli([
+      '--preset',
+      'rayleigh-taylor',
+      '--simRes',
+      '128',
+      '--inkRes',
+      '1024',
+      '--advection',
+      'lfm',
+      '--lfmWindow',
+      '12',
+      '--reinitThreshold',
+      '0.4',
+      '--localReinit',
+      '0',
+      '--buoyancy',
+      '2.5',
+      '--views',
+      'dye,displacement,vorticity',
+    ]);
+    expect(cli.preset).toBe('rayleigh-taylor');
+    expect(cli.simRes).toBe(128);
+    expect(cli.inkRes).toBe(1024);
+    expect(cli.advection).toBe('lfm');
+    expect(cli.lfmWindow).toBe(12);
+    expect(cli.reinitThreshold).toBe(0.4);
+    expect(cli.localReinit).toBe(false);
+    expect(cli.buoyancy).toBe(2.5);
+    expect(cli.views).toEqual(['dye', 'displacement', 'vorticity']);
+  });
+
+  it('rejects invalid presets, resolutions, boundaries, views, M2 flags, and unknown flags', () => {
     expect(() => parseCli(['--preset', 'bogus'])).toThrow(/Invalid --preset/);
     expect(() => parseCli(['--simRes', '300'])).toThrow(/Invalid --simRes/);
+    expect(() => parseCli(['--inkRes', '300'])).toThrow(/Invalid --inkRes/);
+    expect(() => parseCli(['--advection', 'bogus'])).toThrow(/Invalid --advection/);
+    expect(() => parseCli(['--lfmWindow', '0'])).toThrow(/Invalid --lfmWindow/);
+    expect(() => parseCli(['--reinitThreshold', '0'])).toThrow(/Invalid --reinitThreshold/);
+    expect(() => parseCli(['--localReinit', 'maybe'])).toThrow(/Invalid --localReinit/);
+    expect(() => parseCli(['--buoyancy', 'abc'])).toThrow(/Invalid --buoyancy/);
     expect(() => parseCli(['--bcX', 'open'])).toThrow(/Invalid --bcX/);
     expect(() => parseCli(['--bcY', 'open'])).toThrow(/Invalid --bcY/);
     expect(() => parseCli(['--views', 'dye,bogus'])).toThrow(/Invalid view/);

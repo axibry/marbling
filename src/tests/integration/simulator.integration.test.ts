@@ -15,7 +15,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
 
   beforeAll(async () => {
     harness = await launchHeadlessWebGpu(ROOT_DIR);
-    const opened = await harness.openPage('simRes=64&paused=1', {
+    const opened = await harness.openPage('simRes=64&inkRes=64&paused=1', {
       viewport: { width: 1280, height: 800 },
     });
     sharedPage = opened.page;
@@ -30,6 +30,8 @@ describe('WebGPU Digital Marbling integration suite', () => {
       window.__marbling!.pause();
       await window.__marbling!.setConfig({
         simRes: 64,
+        inkRes: 64,
+        advectionMode: 'lfm',
         dt: 1 / 60,
         damping: 0.02,
         viscosity: 0,
@@ -47,7 +49,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
 
   it('boots cleanly via URL deep-link, steps deterministically, and exposes zero GPU errors', async () => {
     const { page, consoleErrors, pageErrors } = await harness.openPage(
-      'preset=vortex-pair&simRes=64&seed=77&steps=12&view=vorticity&paused=1',
+      'preset=vortex-pair&simRes=64&inkRes=64&seed=77&steps=12&view=vorticity&paused=1',
     );
     try {
       const cfg = await page.evaluate(() => window.__marbling!.getConfig());
@@ -171,7 +173,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
     expect(a.dyeSample[0]).toBeCloseTo(b.dyeSample[0], 5);
 
     // Verify capturePNG returns valid PNG data URLs for every debug view mode
-    const views: ViewMode[] = ['dye', 'velocity', 'vorticity', 'pressure', 'divergence'];
+    const views: ViewMode[] = ['dye', 'displacement', 'velocity', 'vorticity', 'pressure', 'divergence'];
     for (const viewMode of views) {
       const pngUrl = await page.evaluate(
         (mode) => window.__marbling!.capturePNG({ viewMode: mode, size: 128 }),
@@ -241,7 +243,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
         // Start from quiescent walled box by loading channel-obstacle, clearing obstacles, setting inflowSpeed=0 + step?
         // Even cleaner: use exact transposed stir on an inflowSpeed=0.45 uniform inflow channel (initial u=0, v=0 after clear)
         await window.__marbling!.loadPreset('swirl');
-        await window.__marbling!.setConfig({ bcX: 'inflow', bcY: 'walled', inflowSpeed: 0.45, damping: 100 });
+        await window.__marbling!.setConfig({ bcX: 'inflow', bcY: 'walled', inflowSpeed: 0.45, damping: 1000 });
         await window.__marbling!.step(2);
         await window.__marbling!.setConfig({ damping: 0.02 });
         await window.__marbling!.applyOp({
@@ -256,7 +258,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
         const mx = await window.__marbling!.step(12);
 
         await window.__marbling!.loadPreset('swirl');
-        await window.__marbling!.setConfig({ bcX: 'walled', bcY: 'inflow', inflowSpeed: 0.45, damping: 100 });
+        await window.__marbling!.setConfig({ bcX: 'walled', bcY: 'inflow', inflowSpeed: 0.45, damping: 1000 });
         await window.__marbling!.step(2);
         await window.__marbling!.setConfig({ damping: 0.02 });
         await window.__marbling!.applyOp({
@@ -391,7 +393,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
 
   it('validates config/ops strictly, preserves boundaries on resize, replays recipes across scrambled state, keeps URL params unclamped, and runs safely while unpaused', async () => {
     const { page, consoleErrors, pageErrors } = await harness.openPage(
-      'simRes=64&dt=0.05&inflowSpeed=-0.45&paused=1',
+      'simRes=64&inkRes=64&dt=0.05&inflowSpeed=-0.45&paused=1',
     );
     try {
       // Wait past one 4 Hz diagnostics refresh to ensure Tweakpane never clamps out-of-range URL params
@@ -619,7 +621,7 @@ describe('WebGPU Digital Marbling integration suite', () => {
     // 1. Fresh mobile portrait load (390x844) with long HUD label ("divergence"): pane starts collapsed, no HUD/pane overlap or text overflow
     {
       const { page, consoleErrors, pageErrors } = await harness.openPage(
-        'simRes=64&view=divergence&paused=1',
+        'simRes=64&inkRes=64&view=divergence&paused=1',
         { viewport: { width: 390, height: 844 } },
       );
       try {

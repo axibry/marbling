@@ -1,0 +1,808 @@
+import type { GpuContext } from '../gpu/context';
+import { PingPongBuffer, StorageBuffer, UniformBuffer } from '../gpu/bufferPool';
+import { ComputeKernel } from '../gpu/compute';
+import type { MacGrid } from './grid';
+import { boundaryModeToInt, type InkRes, type SimConfig, type SimRes } from './types';
+
+import lfmVelocityWgsl from './shaders/lfm_velocity.wgsl?raw';
+import inkFlowMapWgsl from './shaders/ink_flow_map.wgsl?raw';
+import inkReinitWgsl from './shaders/ink_reinit.wgsl?raw';
+
+export const MAX_LFM_WINDOW = 16;
+
+export interface InkMapStats {
+  maxMapDistortion: number;
+  inkReinitCount: number;
+  lastReinitTiles: number;
+  inkNanCount: number;
+}
+
+/**
+ * Manages Milestone 2 GPU resources and compute passes:
+ * - Covector / Leapfrog Flow-Map (LFM) velocity ring buffer (Nabizadeh et al. 2022; Sun et al. 2025)
+ * - Decoupled high-resolution (`inkRes`) bidirectional ink flow maps (Qu et al. 2019 BiMocq2)
+ * - Per-tile local reinitialization with dependency closure (Narita & Ando 2022)
+ * - Boussinesq vertical buoyancy coupling from `dye.a`
+ */
+export class FlowMapSystem {
+  private readonly gpu: GpuContext;
+
+  private simRes: SimRes;
+  private _inkRes: InkRes;
+
+  // Velocity ring buffers at simRes (capacity MAX_LFM_WINDOW)
+  private uBase: StorageBuffer;
+  private vBase: StorageBuffer;
+  private uRing: StorageBuffer;
+  private vRing: StorageBuffer;
+  private duRing: StorageBuffer;
+  private dvRing: StorageBuffer;
+  private uPreDelta: StorageBuffer;
+  private vPreDelta: StorageBuffer;
+
+  // Decoupled ink & flow-map buffers at inkRes
+  private _dye: PingPongBuffer;
+  private _dyeInit: StorageBuffer;
+  private _psi: PingPongBuffer;
+  private _phi: PingPongBuffer;
+  private cellEpoch: PingPongBuffer;
+  private tileEpoch: StorageBuffer;
+  private tileDist: StorageBuffer;
+  private tileReinit: StorageBuffer;
+  private mapStats: StorageBuffer;
+
+  // LFM window state
+  private windowLen = 0;
+  private readonly dts = new Float32Array(MAX_LFM_WINDOW);
+  private readonly hasDelta = new Uint32Array(MAX_LFM_WINDOW);
+
+  // Ink flow-map state
+  private nextEpoch = 1;
+  private inkMapsIdentity = true;
+  private inkNanDirty = true;
+
+  // Pre-allocated uniform buffers (never overwritten twice in one command encoder)
+  private readonly lfmMidBuoyUniform: UniformBuffer;
+  private readonly lfmFullBuoyUniform: UniformBuffer;
+  private readonly lfmAdvectUniform: UniformBuffer;
+  private readonly lfmDeltaUniform: UniformBuffer;
+  private readonly inkMapUniform: UniformBuffer;
+  private readonly inkReinitUniform: UniformBuffer;
+  private readonly inkReinitOddUniform: UniformBuffer;
+  private readonly inkReinitVerifyUniform: UniformBuffer;
+  private readonly inkReinitSlUniform: UniformBuffer;
+
+  private readonly lfmData = new ArrayBuffer(176);
+  private readonly lfmU32 = new Uint32Array(this.lfmData);
+  private readonly lfmF32 = new Float32Array(this.lfmData);
+
+  private readonly inkData = new ArrayBuffer(48);
+  private readonly inkU32 = new Uint32Array(this.inkData);
+  private readonly inkF32 = new Float32Array(this.inkData);
+
+  private readonly lfmKernels: Record<
+    'lfm_advect_u' | 'lfm_advect_v' | 'apply_buoyancy_v' | 'record_delta_u' | 'record_delta_v',
+    ComputeKernel
+  >;
+  private readonly inkKernels: Record<
+    'ink_advect_psi' | 'ink_advect_phi' | 'ink_reconstruct_dye' | 'ink_advect_sl',
+    ComputeKernel
+  >;
+  private readonly reinitKernels: Record<
+    | 'measure_tile_distortion'
+    | 'propagate_tile_reinit'
+    | 'finalize_tile_reinit'
+    | 'apply_tile_reinit'
+    | 'measure_ink_nan_sl',
+    ComputeKernel
+  >;
+
+  private constructor(
+    gpu: GpuContext,
+    simRes: SimRes,
+    inkRes: InkRes,
+    lfmKernels: FlowMapSystem['lfmKernels'],
+    inkKernels: FlowMapSystem['inkKernels'],
+    reinitKernels: FlowMapSystem['reinitKernels'],
+  ) {
+    this.gpu = gpu;
+    this.simRes = simRes;
+    this._inkRes = inkRes;
+    this.lfmKernels = lfmKernels;
+    this.inkKernels = inkKernels;
+    this.reinitKernels = reinitKernels;
+
+    const simBufs = this.allocateSimBuffers(simRes);
+    this.uBase = simBufs.uBase;
+    this.vBase = simBufs.vBase;
+    this.uRing = simBufs.uRing;
+    this.vRing = simBufs.vRing;
+    this.duRing = simBufs.duRing;
+    this.dvRing = simBufs.dvRing;
+    this.uPreDelta = simBufs.uPreDelta;
+    this.vPreDelta = simBufs.vPreDelta;
+
+    const inkBufs = this.allocateInkBuffers(inkRes);
+    this._dye = inkBufs.dye;
+    this._dyeInit = inkBufs.dyeInit;
+    this._psi = inkBufs.psi;
+    this._phi = inkBufs.phi;
+    this.cellEpoch = inkBufs.cellEpoch;
+    this.tileEpoch = inkBufs.tileEpoch;
+    this.tileDist = inkBufs.tileDist;
+    this.tileReinit = inkBufs.tileReinit;
+    this.mapStats = new StorageBuffer(gpu, 'flowmap:mapStats', 8, 4);
+
+    this.lfmMidBuoyUniform = new UniformBuffer(gpu, 'lfm:midBuoy', 176);
+    this.lfmFullBuoyUniform = new UniformBuffer(gpu, 'lfm:fullBuoy', 176);
+    this.lfmAdvectUniform = new UniformBuffer(gpu, 'lfm:advect', 176);
+    this.lfmDeltaUniform = new UniformBuffer(gpu, 'lfm:delta', 176);
+    this.inkMapUniform = new UniformBuffer(gpu, 'ink:mapParams', 48);
+    this.inkReinitUniform = new UniformBuffer(gpu, 'ink:reinitParams', 48);
+    this.inkReinitOddUniform = new UniformBuffer(gpu, 'ink:reinitOddParams', 48);
+    this.inkReinitVerifyUniform = new UniformBuffer(gpu, 'ink:reinitVerifyParams', 48);
+    this.inkReinitSlUniform = new UniformBuffer(gpu, 'ink:reinitSlParams', 48);
+  }
+
+  static async create(gpu: GpuContext, simRes: SimRes, inkRes: InkRes): Promise<FlowMapSystem> {
+    const [lfmKernels, inkKernels, reinitKernels] = await Promise.all([
+      ComputeKernel.createMany(gpu, 'lfm_velocity.wgsl', lfmVelocityWgsl, [
+        'lfm_advect_u',
+        'lfm_advect_v',
+        'apply_buoyancy_v',
+        'record_delta_u',
+        'record_delta_v',
+      ] as const),
+      ComputeKernel.createMany(gpu, 'ink_flow_map.wgsl', inkFlowMapWgsl, [
+        'ink_advect_psi',
+        'ink_advect_phi',
+        'ink_reconstruct_dye',
+        'ink_advect_sl',
+      ] as const),
+      ComputeKernel.createMany(gpu, 'ink_reinit.wgsl', inkReinitWgsl, [
+        'measure_tile_distortion',
+        'propagate_tile_reinit',
+        'finalize_tile_reinit',
+        'apply_tile_reinit',
+        'measure_ink_nan_sl',
+      ] as const),
+    ]);
+    return new FlowMapSystem(gpu, simRes, inkRes, lfmKernels, inkKernels, reinitKernels);
+  }
+
+  get inkRes(): InkRes {
+    return this._inkRes;
+  }
+
+  get dye(): PingPongBuffer {
+    return this._dye;
+  }
+
+  get dyeInit(): StorageBuffer {
+    return this._dyeInit;
+  }
+
+  get psi(): PingPongBuffer {
+    return this._psi;
+  }
+
+  get phi(): PingPongBuffer {
+    return this._phi;
+  }
+
+  get tilesPerSide(): number {
+    return Math.max(1, this._inkRes >> 4);
+  }
+
+  get currentWindowLen(): number {
+    return this.windowLen;
+  }
+
+  markInkNanDirty(): void {
+    this.inkNanDirty = true;
+  }
+
+  private allocateSimBuffers(n: SimRes) {
+    const uStride = (n + 1) * n;
+    const vStride = n * (n + 1);
+    return {
+      uBase: new StorageBuffer(this.gpu, `lfm:uBase:${n}`, uStride, 4),
+      vBase: new StorageBuffer(this.gpu, `lfm:vBase:${n}`, vStride, 4),
+      uRing: new StorageBuffer(this.gpu, `lfm:uRing:${n}`, uStride * MAX_LFM_WINDOW, 4),
+      vRing: new StorageBuffer(this.gpu, `lfm:vRing:${n}`, vStride * MAX_LFM_WINDOW, 4),
+      duRing: new StorageBuffer(this.gpu, `lfm:duRing:${n}`, uStride * MAX_LFM_WINDOW, 4),
+      dvRing: new StorageBuffer(this.gpu, `lfm:dvRing:${n}`, vStride * MAX_LFM_WINDOW, 4),
+      uPreDelta: new StorageBuffer(this.gpu, `lfm:uPreDelta:${n}`, uStride, 4),
+      vPreDelta: new StorageBuffer(this.gpu, `lfm:vPreDelta:${n}`, vStride, 4),
+    };
+  }
+
+  private allocateInkBuffers(m: InkRes) {
+    const cells = m * m;
+    const tps = Math.max(1, m >> 4);
+    const numTiles = tps * tps;
+    return {
+      dye: new PingPongBuffer(this.gpu, `ink:dye:${m}`, cells, 16),
+      dyeInit: new StorageBuffer(this.gpu, `ink:dyeInit:${m}`, cells, 16),
+      psi: new PingPongBuffer(this.gpu, `ink:psi:${m}`, cells, 8),
+      phi: new PingPongBuffer(this.gpu, `ink:phi:${m}`, cells, 8),
+      cellEpoch: new PingPongBuffer(this.gpu, `ink:epoch:${m}`, cells, 4),
+      tileEpoch: new StorageBuffer(this.gpu, `ink:tileEpoch:${m}`, numTiles, 4),
+      tileDist: new StorageBuffer(this.gpu, `ink:tileDist:${m}`, numTiles, 4),
+      tileReinit: new StorageBuffer(this.gpu, `ink:tileReinit:${m}`, numTiles, 4),
+    };
+  }
+
+  reallocateSim(newSimRes: SimRes): void {
+    const old = [
+      this.uBase,
+      this.vBase,
+      this.uRing,
+      this.vRing,
+      this.duRing,
+      this.dvRing,
+      this.uPreDelta,
+      this.vPreDelta,
+    ];
+    this.simRes = newSimRes;
+    const next = this.allocateSimBuffers(newSimRes);
+    this.uBase = next.uBase;
+    this.vBase = next.vBase;
+    this.uRing = next.uRing;
+    this.vRing = next.vRing;
+    this.duRing = next.duRing;
+    this.dvRing = next.dvRing;
+    this.uPreDelta = next.uPreDelta;
+    this.vPreDelta = next.vPreDelta;
+    this.windowLen = 0;
+    this.dts.fill(0);
+    this.hasDelta.fill(0);
+    this.clearBindCaches();
+    for (const buf of old) buf.destroy();
+  }
+
+  reallocateInk(newInkRes: InkRes): void {
+    const oldDye = this._dye;
+    const oldInit = this._dyeInit;
+    const oldPsi = this._psi;
+    const oldPhi = this._phi;
+    const oldEpoch = this.cellEpoch;
+    const oldTileEpoch = this.tileEpoch;
+    const oldTileDist = this.tileDist;
+    const oldTileReinit = this.tileReinit;
+
+    this._inkRes = newInkRes;
+    const next = this.allocateInkBuffers(newInkRes);
+    this._dye = next.dye;
+    this._dyeInit = next.dyeInit;
+    this._psi = next.psi;
+    this._phi = next.phi;
+    this.cellEpoch = next.cellEpoch;
+    this.tileEpoch = next.tileEpoch;
+    this.tileDist = next.tileDist;
+    this.tileReinit = next.tileReinit;
+    this.nextEpoch = 1;
+    this.inkMapsIdentity = true;
+    this.inkNanDirty = true;
+    this.clearBindCaches();
+
+    oldDye.destroy();
+    oldInit.destroy();
+    oldPsi.destroy();
+    oldPhi.destroy();
+    oldEpoch.destroy();
+    oldTileEpoch.destroy();
+    oldTileDist.destroy();
+    oldTileReinit.destroy();
+  }
+
+  clearBindCaches(): void {
+    for (const k of Object.values(this.lfmKernels)) k.clearBindGroupCache();
+    for (const k of Object.values(this.inkKernels)) k.clearBindGroupCache();
+    for (const k of Object.values(this.reinitKernels)) k.clearBindGroupCache();
+  }
+
+  private writeLfmUniform(
+    target: UniformBuffer,
+    cfg: SimConfig,
+    windowLenOrSlot: number,
+    stepDt: number,
+  ): void {
+    const n = this.simRes;
+    this.lfmU32[0] = n;
+    this.lfmU32[1] = boundaryModeToInt(cfg.bcX);
+    this.lfmU32[2] = boundaryModeToInt(cfg.bcY);
+    this.lfmU32[3] = cfg.wallSlip === 'no-slip' ? 1 : 0;
+    this.lfmU32[4] = windowLenOrSlot;
+    this.lfmU32[5] = (n + 1) * n;
+    this.lfmU32[6] = n * (n + 1);
+    this.lfmU32[7] = this._inkRes;
+    this.lfmF32[8] = cfg.damping;
+    this.lfmF32[9] = cfg.inflowSpeed;
+    this.lfmF32[10] = cfg.buoyancy;
+    this.lfmF32[11] = stepDt;
+    for (let k = 0; k < MAX_LFM_WINDOW; k++) {
+      this.lfmF32[12 + k] = this.dts[k];
+      this.lfmU32[28 + k] = this.hasDelta[k];
+    }
+    target.write(new Uint8Array(this.lfmData));
+  }
+
+  private writeInkMapUniform(cfg: SimConfig, dt: number): void {
+    this.inkU32[0] = this.simRes;
+    this.inkU32[1] = this._inkRes;
+    this.inkU32[2] = boundaryModeToInt(cfg.bcX);
+    this.inkU32[3] = boundaryModeToInt(cfg.bcY);
+    this.inkU32[4] = this.tilesPerSide;
+    this.inkU32[5] = cfg.localReinit ? 1 : 0;
+    this.inkU32[6] = this.nextEpoch;
+    this.inkU32[7] = 0;
+    this.inkF32[8] = dt;
+    this.inkF32[9] = cfg.inflowSpeed;
+    this.inkF32[10] = cfg.reinitThreshold;
+    this.inkF32[11] = 0;
+    this.inkMapUniform.write(new Uint8Array(this.inkData));
+  }
+
+  private writeInkReinitUniform(target: UniformBuffer, cfg: SimConfig, flags: number): void {
+    const tps = this.tilesPerSide;
+    this.inkU32[0] = this.simRes;
+    this.inkU32[1] = this._inkRes;
+    this.inkU32[2] = boundaryModeToInt(cfg.bcX);
+    this.inkU32[3] = boundaryModeToInt(cfg.bcY);
+    this.inkU32[4] = tps;
+    this.inkU32[5] = cfg.localReinit ? 1 : 0;
+    this.inkU32[6] = this.nextEpoch;
+    this.inkU32[7] = tps * tps;
+    this.inkF32[8] = cfg.reinitThreshold;
+    this.inkU32[9] = flags;
+    this.inkU32[10] = 0;
+    this.inkU32[11] = 0;
+    target.write(new Uint8Array(this.inkData));
+  }
+
+  /**
+   * Snapshots the current divergence-free grid velocity into the LFM window base
+   * and resets the ring buffer length to 0.
+   */
+  resetVelocityWindow(encoder: GPUCommandEncoder, grid: MacGrid): void {
+    this.uBase.copyFrom(encoder, grid.u.read);
+    this.vBase.copyFrom(encoder, grid.v.read);
+    this.windowLen = 0;
+    this.dts.fill(0);
+    this.hasDelta.fill(0);
+  }
+
+  /**
+   * Resets ink flow maps (`psi = 0, phi = 0, cellEpoch = 0, tileEpoch = 0`) and stats.
+   * When `copyDyeToInit` is true, copies `dye.read` into `dyeInit`.
+   */
+  resetInkMaps(encoder: GPUCommandEncoder, copyDyeToInit: boolean, clearStats = true): void {
+    if (copyDyeToInit) {
+      this._dyeInit.copyFrom(encoder, this._dye.read);
+    }
+    this._psi.clearBoth(encoder);
+    this._phi.clearBoth(encoder);
+    this.cellEpoch.clearBoth(encoder);
+    this.tileEpoch.clear(encoder);
+    this.tileDist.clear(encoder);
+    this.tileReinit.clear(encoder);
+    if (clearStats) {
+      this.mapStats.clear(encoder);
+    }
+    this.nextEpoch = 1;
+    this.inkMapsIdentity = true;
+    this.inkNanDirty = true;
+  }
+
+  /**
+   * Bakes current warped `dye.read` into `dyeInit` and resets maps to identity before
+   * stamping new dye so interactive splats compose cleanly on top of advected marbling.
+   */
+  bakeInkBeforeSplat(encoder: GPUCommandEncoder): void {
+    if (!this.inkMapsIdentity) {
+      this.resetInkMaps(encoder, true, false);
+    }
+  }
+
+  /**
+   * Mirrors `dye.read -> dyeInit` after a dye splat batch while maps are identity.
+   */
+  syncDyeInitFromRead(encoder: GPUCommandEncoder): void {
+    this._dyeInit.copyFrom(encoder, this._dye.read);
+    this.inkNanDirty = true;
+  }
+
+  /**
+   * Applies vertical Boussinesq buoyancy from `dye.a` to `grid.v.read`.
+   * Uses `lfmMidBuoyUniform` when `isMidpoint === true` and `lfmFullBuoyUniform` otherwise.
+   */
+  encodeBuoyancy(
+    encoder: GPUCommandEncoder,
+    grid: MacGrid,
+    cfg: SimConfig,
+    stepDt: number,
+    isMidpoint: boolean,
+  ): void {
+    if (Math.abs(cfg.buoyancy) <= 1e-9) return;
+    const n = grid.n;
+    const uniform = isMidpoint ? this.lfmMidBuoyUniform : this.lfmFullBuoyUniform;
+    this.writeLfmUniform(uniform, cfg, Math.max(1, this.windowLen), stepDt);
+    const pass = encoder.beginComputePass({ label: isMidpoint ? 'lfm:buoy-mid' : 'lfm:buoy-full' });
+    this.lfmKernels.apply_buoyancy_v.dispatch2D(
+      pass,
+      [uniform, null, null, null, null, null, null, grid.solid, grid.v.read, this._dye.read],
+      n,
+      n + 1,
+    );
+    pass.end();
+  }
+
+  /**
+   * Copies the divergence-free midpoint velocity `u^{k+1/2}, v^{k+1/2}` into the next ring slot.
+   */
+  storeMidpointVelocity(encoder: GPUCommandEncoder, grid: MacGrid, dt: number): number {
+    const slot = this.windowLen;
+    const n = grid.n;
+    const uBytes = (n + 1) * n * 4;
+    const vBytes = n * (n + 1) * 4;
+    encoder.copyBufferToBuffer(grid.u.read.buffer, 0, this.uRing.buffer, slot * uBytes, uBytes);
+    encoder.copyBufferToBuffer(grid.v.read.buffer, 0, this.vRing.buffer, slot * vBytes, vBytes);
+    this.dts[slot] = dt;
+    this.hasDelta[slot] = 0;
+    this.windowLen = slot + 1;
+    return slot;
+  }
+
+  /**
+   * Performs coupled RK4 backward flow-map + Jacobian covector pullback through `uRing/vRing[0..windowLen-1]`,
+   * writing the advected covector velocity into `grid.u.write/v.write` and swapping `grid.u/v`.
+   */
+  encodeLfmVelocityPullback(encoder: GPUCommandEncoder, grid: MacGrid, cfg: SimConfig, dt: number): void {
+    const n = grid.n;
+    this.writeLfmUniform(this.lfmAdvectUniform, cfg, this.windowLen, dt);
+    const pass = encoder.beginComputePass({ label: 'lfm:pullback-vel' });
+    this.lfmKernels.lfm_advect_u.dispatch2D(
+      pass,
+      [
+        this.lfmAdvectUniform,
+        this.uRing,
+        this.vRing,
+        this.uBase,
+        this.vBase,
+        this.duRing,
+        this.dvRing,
+        grid.solid,
+        grid.u.write,
+      ],
+      n + 1,
+      n,
+    );
+    this.lfmKernels.lfm_advect_v.dispatch2D(
+      pass,
+      [
+        this.lfmAdvectUniform,
+        this.uRing,
+        this.vRing,
+        this.uBase,
+        this.vBase,
+        this.duRing,
+        this.dvRing,
+        grid.solid,
+        grid.v.write,
+      ],
+      n,
+      n + 1,
+    );
+    pass.end();
+    grid.u.swap();
+    grid.v.swap();
+  }
+
+  /**
+   * Snapshots velocity before applying non-gradient external/viscous forces (buoyancy, viscosity)
+   * so the Duhamel impulse delta `after - before` can be recorded into `duRing/dvRing[slot]`.
+   */
+  encodeSnapshotPreDelta(encoder: GPUCommandEncoder, grid: MacGrid): void {
+    this.uPreDelta.copyFrom(encoder, grid.u.read);
+    this.vPreDelta.copyFrom(encoder, grid.v.read);
+  }
+
+  /**
+   * Records `duRing[slot] = grid.u.read - uPreDelta` and `dvRing[slot] = grid.v.read - vPreDelta`.
+   */
+  encodeRecordDelta(encoder: GPUCommandEncoder, grid: MacGrid, cfg: SimConfig, slot: number, dt: number): void {
+    const n = grid.n;
+    const uStride = (n + 1) * n;
+    const vStride = n * (n + 1);
+    this.writeLfmUniform(this.lfmDeltaUniform, cfg, slot, dt);
+    const pass = encoder.beginComputePass({ label: 'lfm:record-delta' });
+    this.lfmKernels.record_delta_u.dispatch1D(
+      pass,
+      [this.lfmDeltaUniform, null, null, grid.u.read, this.uPreDelta, null, null, null, this.duRing],
+      uStride,
+      256,
+    );
+    this.lfmKernels.record_delta_v.dispatch1D(
+      pass,
+      [this.lfmDeltaUniform, null, null, grid.v.read, this.vPreDelta, null, null, null, this.dvRing],
+      vStride,
+      256,
+    );
+    pass.end();
+    this.hasDelta[slot] = 1;
+  }
+
+  /**
+   * Resets the LFM velocity ring buffer window once it reaches `cfg.lfmWindow`.
+   */
+  maybeResetWindowAfterStep(encoder: GPUCommandEncoder, grid: MacGrid, lfmWindow: number): void {
+    if (this.windowLen >= Math.max(1, Math.min(MAX_LFM_WINDOW, lfmWindow))) {
+      this.resetVelocityWindow(encoder, grid);
+    }
+  }
+
+  /**
+   * Advances ink at `inkRes` using either bidirectional flow maps + clamped Catmull-Rom + adaptive
+   * per-tile/global reinitialization (`advectionMode === 'lfm'`) or decoupled RK2 Semi-Lagrangian
+   * (`advectionMode === 'semi-lagrangian'`).
+   */
+  encodeInkStep(encoder: GPUCommandEncoder, grid: MacGrid, cfg: SimConfig, dt: number): void {
+    const m = this._inkRes;
+    this.writeInkMapUniform(cfg, dt);
+
+    if (cfg.advectionMode === 'semi-lagrangian') {
+      this.writeInkReinitUniform(this.inkReinitSlUniform, cfg, 2);
+      const pass = encoder.beginComputePass({ label: 'ink:sl-step' });
+      this.inkKernels.ink_advect_sl.dispatch2D(
+        pass,
+        [
+          this.inkMapUniform,
+          grid.u.read,
+          grid.v.read,
+          grid.solid,
+          grid.inflowMask,
+          null,
+          null,
+          null,
+          null,
+          this._dye.read,
+          this._dye.write,
+        ],
+        m,
+        m,
+      );
+      pass.end();
+      this._dye.swap();
+
+      // Update inkNanCount & zero distortion in mapStats
+      const nanPass = encoder.beginComputePass({ label: 'ink:sl-nan' });
+      this.reinitKernels.measure_ink_nan_sl.dispatch2D(
+        nanPass,
+        [this.inkReinitSlUniform, null, null, null, null, this.tileDist, this.tileReinit, null, this._dye.read],
+        m,
+        m,
+        16,
+        16,
+      );
+      this.reinitKernels.finalize_tile_reinit.dispatch1D(
+        nanPass,
+        [this.inkReinitSlUniform, null, null, null, null, this.tileDist, this.tileReinit, this.mapStats],
+        256,
+        256,
+      );
+      nanPass.end();
+      this.inkNanDirty = false;
+      return;
+    }
+
+    // Bidirectional flow-map mode (LFM)
+    this.writeInkReinitUniform(this.inkReinitUniform, cfg, 0);
+    if (cfg.localReinit) {
+      this.writeInkReinitUniform(this.inkReinitOddUniform, cfg, 1);
+      this.writeInkReinitUniform(this.inkReinitVerifyUniform, cfg, 3);
+    }
+
+    const pass = encoder.beginComputePass({ label: 'ink:flowmap-step' });
+    this.inkKernels.ink_advect_psi.dispatch2D(
+      pass,
+      [
+        this.inkMapUniform,
+        grid.u.read,
+        grid.v.read,
+        grid.solid,
+        grid.inflowMask,
+        this._psi.read,
+        this._psi.write,
+        this.cellEpoch.read,
+        this.cellEpoch.write,
+      ],
+      m,
+      m,
+    );
+    this.inkKernels.ink_advect_phi.dispatch2D(
+      pass,
+      [
+        this.inkMapUniform,
+        grid.u.read,
+        grid.v.read,
+        grid.solid,
+        grid.inflowMask,
+        this._phi.read,
+        this._phi.write,
+      ],
+      m,
+      m,
+    );
+    this._psi.swap();
+    this.cellEpoch.swap();
+    this._phi.swap();
+
+    this.inkKernels.ink_reconstruct_dye.dispatch2D(
+      pass,
+      [
+        this.inkMapUniform,
+        null,
+        null,
+        grid.solid,
+        null,
+        this._psi.read,
+        null,
+        this.cellEpoch.read,
+        null,
+        this._dyeInit,
+        this._dye.read,
+        this.tileEpoch,
+      ],
+      m,
+      m,
+    );
+
+    // Measure round-trip distortion ||psi(phi(x)) - x|| per 16x16 tile + ink NaN count
+    this.reinitKernels.measure_tile_distortion.dispatch2D(
+      pass,
+      [
+        this.inkReinitUniform,
+        grid.solid,
+        this._psi.read,
+        this._phi.read,
+        this.cellEpoch.read,
+        this.tileDist,
+        this.tileReinit,
+        null,
+        this._dye.read,
+        null,
+        this.tileEpoch,
+      ],
+      m,
+      m,
+      16,
+      16,
+    );
+
+    if (cfg.localReinit) {
+      // 5 race-free alternating propagation passes (A->B, B->A, ...) + 1 verification pass (B->A)
+      const propUniforms = [
+        this.inkReinitUniform,
+        this.inkReinitOddUniform,
+        this.inkReinitUniform,
+        this.inkReinitOddUniform,
+        this.inkReinitUniform,
+        this.inkReinitVerifyUniform,
+      ];
+      for (const propUniform of propUniforms) {
+        this.reinitKernels.propagate_tile_reinit.dispatch2D(
+          pass,
+          [propUniform, null, this._psi.read, this._phi.read, this.cellEpoch.read, null, this.tileReinit],
+          m,
+          m,
+          16,
+          16,
+        );
+      }
+    }
+
+    this.reinitKernels.finalize_tile_reinit.dispatch1D(
+      pass,
+      [this.inkReinitUniform, null, null, null, null, this.tileDist, this.tileReinit, this.mapStats],
+      256,
+      256,
+    );
+
+    this.reinitKernels.apply_tile_reinit.dispatch2D(
+      pass,
+      [
+        this.inkReinitUniform,
+        null,
+        this._psi.read,
+        this._phi.read,
+        this.cellEpoch.read,
+        null,
+        this.tileReinit,
+        this.mapStats,
+        this._dye.read,
+        this._dyeInit,
+        this.tileEpoch,
+      ],
+      m,
+      m,
+      16,
+      16,
+    );
+    pass.end();
+
+    this.nextEpoch = this.nextEpoch >= 0x70000000 ? 1 : this.nextEpoch + 1;
+    this.inkMapsIdentity = false;
+    this.inkNanDirty = false;
+  }
+
+  /**
+   * Reads `mapStats` from the GPU, refreshing `inkNanCount` first if ink was mutated out-of-step
+   * (e.g., after `splat-dye` or `injectNaNForTest('dye')`).
+   */
+  async readMapStats(cfg: SimConfig): Promise<InkMapStats> {
+    if (this.inkNanDirty) {
+      const m = this._inkRes;
+      this.writeInkReinitUniform(this.inkReinitVerifyUniform, cfg, 1);
+      const encoder = this.gpu.device.createCommandEncoder({ label: 'ink:nan-refresh' });
+      const pass = encoder.beginComputePass({ label: 'ink:nan-refresh' });
+      this.reinitKernels.measure_ink_nan_sl.dispatch2D(
+        pass,
+        [this.inkReinitVerifyUniform, null, null, null, null, this.tileDist, this.tileReinit, null, this._dye.read],
+        m,
+        m,
+        16,
+        16,
+      );
+      this.reinitKernels.finalize_tile_reinit.dispatch1D(
+        pass,
+        [this.inkReinitVerifyUniform, null, null, null, null, this.tileDist, this.tileReinit, this.mapStats],
+        256,
+        256,
+      );
+      pass.end();
+      this.gpu.device.queue.submit([encoder.finish()]);
+      this.inkNanDirty = false;
+    }
+
+    const raw = await this.mapStats.readUint32(0, 8);
+    const f32View = new Float32Array(raw.buffer, raw.byteOffset, 1);
+    return {
+      maxMapDistortion: f32View[0],
+      inkReinitCount: raw[1],
+      lastReinitTiles: raw[2],
+      inkNanCount: raw[4],
+    };
+  }
+
+  destroy(): void {
+    this.uBase.destroy();
+    this.vBase.destroy();
+    this.uRing.destroy();
+    this.vRing.destroy();
+    this.duRing.destroy();
+    this.dvRing.destroy();
+    this.uPreDelta.destroy();
+    this.vPreDelta.destroy();
+
+    this._dye.destroy();
+    this._dyeInit.destroy();
+    this._psi.destroy();
+    this._phi.destroy();
+    this.cellEpoch.destroy();
+    this.tileEpoch.destroy();
+    this.tileDist.destroy();
+    this.tileReinit.destroy();
+    this.mapStats.destroy();
+
+    this.lfmMidBuoyUniform.destroy();
+    this.lfmFullBuoyUniform.destroy();
+    this.lfmAdvectUniform.destroy();
+    this.lfmDeltaUniform.destroy();
+    this.inkMapUniform.destroy();
+    this.inkReinitUniform.destroy();
+    this.inkReinitOddUniform.destroy();
+    this.inkReinitVerifyUniform.destroy();
+    this.inkReinitSlUniform.destroy();
+  }
+}
