@@ -122,6 +122,7 @@ async function bootstrap(): Promise<void> {
   let smoothSimFps = 0;
   let simAccumSec = engine.getConfig().dt;
   let lastMetricsTime = 0;
+  let lastDiagVersion = -1;
   let metricsPending = false;
   let stepInFlight = false;
 
@@ -129,15 +130,22 @@ async function bootstrap(): Promise<void> {
     if (metricsPending || engine.isBusy()) return;
     metricsPending = true;
     lastMetricsTime = performance.now();
+    const versionSnap = engine.getDiagnosticsVersion();
     void engine
       .getMetrics()
-      .then((m) => pane.updateDiagnostics(m))
+      .then((m) => {
+        lastDiagVersion = versionSnap;
+        pane.updateDiagnostics(m);
+      })
       .catch(() => {})
       .finally(() => {
         metricsPending = false;
       });
   };
 
+  if (engine.isPaused()) {
+    engine.setFps(0);
+  }
   refreshDiagnostics();
 
   const frame = (now: number) => {
@@ -178,7 +186,7 @@ async function bootstrap(): Promise<void> {
       !metricsPending &&
       !engine.isBusy() &&
       now - lastMetricsTime > 250 &&
-      (!engine.isPaused() || engine.needsDiagnostics())
+      (!engine.isPaused() || engine.getDiagnosticsVersion() !== lastDiagVersion)
     ) {
       refreshDiagnostics();
     }

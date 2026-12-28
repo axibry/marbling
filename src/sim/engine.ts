@@ -358,7 +358,7 @@ export class SimulationEngine {
   private pendingVelWindowReset = false;
   private destroyed = false;
   private renderDirty = true;
-  private diagnosticsDirty = true;
+  private diagnosticsVersion = 1;
 
   private constructor(
     gpu: GpuContext,
@@ -558,7 +558,7 @@ export class SimulationEngine {
 
   private markStateDirty(): void {
     this.renderDirty = true;
-    this.diagnosticsDirty = true;
+    this.diagnosticsVersion++;
   }
 
   markRenderDirty(): void {
@@ -569,8 +569,8 @@ export class SimulationEngine {
     return this.renderDirty;
   }
 
-  needsDiagnostics(): boolean {
-    return this.diagnosticsDirty;
+  getDiagnosticsVersion(): number {
+    return this.diagnosticsVersion;
   }
 
   private emitConfig(): void {
@@ -592,7 +592,7 @@ export class SimulationEngine {
   pause(): void {
     if (!this.paused) {
       this.paused = true;
-      this.diagnosticsDirty = true;
+      this.diagnosticsVersion++;
     }
   }
 
@@ -1809,7 +1809,6 @@ export class SimulationEngine {
   }
 
   private async getMetricsUnlocked(): Promise<SimMetrics> {
-    this.diagnosticsDirty = false;
     const snapStep = this.stepCount;
     const snapTime = this.simTime;
     const snapRes = this.grid.n;
@@ -1889,7 +1888,7 @@ export class SimulationEngine {
         components = 2;
         break;
       case 'phi':
-        buf = this.flowMap.phi.read;
+        buf = this.flowMap.phi;
         width = m;
         height = m;
         components = 2;

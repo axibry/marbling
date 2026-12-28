@@ -44,8 +44,10 @@ export class FlowMapSystem {
   // Decoupled ink & flow-map buffers at inkRes
   private _dye: PingPongBuffer;
   private _dyeInit: StorageBuffer;
+  private _dyeBase: StorageBuffer;
   private _psi: PingPongBuffer;
-  private _phi: PingPongBuffer;
+  private _phi: StorageBuffer;
+  private _phiBase: StorageBuffer;
   private cellEpoch: PingPongBuffer;
   private tileEpoch: StorageBuffer;
   private tileDist: StorageBuffer;
@@ -95,9 +97,11 @@ export class FlowMapSystem {
   >;
   private readonly reinitKernels: Record<
     | 'measure_tile_distortion'
+    | 'seed_hysteresis_tiles'
     | 'propagate_tile_reinit'
     | 'finalize_tile_reinit'
     | 'apply_tile_reinit'
+    | 'sync_global_dye_base'
     | 'measure_ink_nan_sl',
     ComputeKernel
   >;
@@ -129,8 +133,10 @@ export class FlowMapSystem {
     const inkBufs = this.allocateInkBuffers(inkRes);
     this._dye = inkBufs.dye;
     this._dyeInit = inkBufs.dyeInit;
+    this._dyeBase = inkBufs.dyeBase;
     this._psi = inkBufs.psi;
     this._phi = inkBufs.phi;
+    this._phiBase = inkBufs.phiBase;
     this.cellEpoch = inkBufs.cellEpoch;
     this.tileEpoch = inkBufs.tileEpoch;
     this.tileDist = inkBufs.tileDist;
@@ -170,9 +176,11 @@ export class FlowMapSystem {
       ] as const),
       ComputeKernel.createMany(gpu, 'ink_reinit.wgsl', inkReinitWgsl, [
         'measure_tile_distortion',
+        'seed_hysteresis_tiles',
         'propagate_tile_reinit',
         'finalize_tile_reinit',
         'apply_tile_reinit',
+        'sync_global_dye_base',
         'measure_ink_nan_sl',
       ] as const),
     ]);
@@ -195,7 +203,7 @@ export class FlowMapSystem {
     return this._psi;
   }
 
-  get phi(): PingPongBuffer {
+  get phi(): StorageBuffer {
     return this._phi;
   }
 
@@ -228,8 +236,10 @@ export class FlowMapSystem {
     return {
       dye: new PingPongBuffer(this.gpu, `ink:dye:${m}`, cells, 16),
       dyeInit: new StorageBuffer(this.gpu, `ink:dyeInit:${m}`, cells, 16),
+      dyeBase: new StorageBuffer(this.gpu, `ink:dyeBase:${m}`, cells, 16),
       psi: new PingPongBuffer(this.gpu, `ink:psi:${m}`, cells, 8),
-      phi: new PingPongBuffer(this.gpu, `ink:phi:${m}`, cells, 8),
+      phi: new StorageBuffer(this.gpu, `ink:phi:${m}`, cells, 8),
+      phiBase: new StorageBuffer(this.gpu, `ink:phiBase:${m}`, cells, 8),
       cellEpoch: new PingPongBuffer(this.gpu, `ink:epoch:${m}`, cells, 4),
       tileEpoch: new StorageBuffer(this.gpu, `ink:tileEpoch:${m}`, numTiles, 4),
       tileDist: new StorageBuffer(this.gpu, `ink:tileDist:${m}`, numTiles, 4),
@@ -262,8 +272,10 @@ export class FlowMapSystem {
   reallocateInk(newInkRes: InkRes): void {
     const oldDye = this._dye;
     const oldInit = this._dyeInit;
+    const oldBase = this._dyeBase;
     const oldPsi = this._psi;
     const oldPhi = this._phi;
+    const oldPhiBase = this._phiBase;
     const oldEpoch = this.cellEpoch;
     const oldTileEpoch = this.tileEpoch;
     const oldTileDist = this.tileDist;
@@ -273,8 +285,10 @@ export class FlowMapSystem {
     const next = this.allocateInkBuffers(newInkRes);
     this._dye = next.dye;
     this._dyeInit = next.dyeInit;
+    this._dyeBase = next.dyeBase;
     this._psi = next.psi;
     this._phi = next.phi;
+    this._phiBase = next.phiBase;
     this.cellEpoch = next.cellEpoch;
     this.tileEpoch = next.tileEpoch;
     this.tileDist = next.tileDist;
@@ -286,8 +300,10 @@ export class FlowMapSystem {
 
     oldDye.destroy();
     oldInit.destroy();
+    oldBase.destroy();
     oldPsi.destroy();
     oldPhi.destroy();
+    oldPhiBase.destroy();
     oldEpoch.destroy();
     oldTileEpoch.destroy();
     oldTileDist.destroy();
@@ -373,15 +389,17 @@ export class FlowMapSystem {
 
   /**
    * Resets ink flow maps (`psi = 0, phi = 0, cellEpoch = 0, tileEpoch = 0`) and distortion stat.
-   * When `copyDyeToInit` is true, copies `dye.read` into `dyeInit`.
+   * When `copyDyeToInit` is true, copies `dye.read` into both `dyeInit` and immutable epoch-0 `dyeBase`.
    * When `clearStats` is false, zeroes `maxDistBits` while preserving cumulative `inkReinitCount`.
    */
   resetInkMaps(encoder: GPUCommandEncoder, copyDyeToInit: boolean, clearStats = true): void {
     if (copyDyeToInit) {
       this._dyeInit.copyFrom(encoder, this._dye.read);
+      this._dyeBase.copyFrom(encoder, this._dye.read);
     }
     this._psi.clearBoth(encoder);
-    this._phi.clearBoth(encoder);
+    this._phi.clear(encoder);
+    this._phiBase.clear(encoder);
     this.cellEpoch.clearBoth(encoder);
     this.tileEpoch.clear(encoder);
     this.tileDist.clear(encoder);
@@ -389,8 +407,10 @@ export class FlowMapSystem {
     if (clearStats) {
       this.mapStats.clear(encoder);
     } else {
-      // Maps are now identity, so clear maxDistBits (word 0) while preserving cumulative reinitCount
+      // Maps are now identity: clear maxDistBits (word 0) and lastReinitTiles (word 2)
+      // while preserving cumulative reinitCount (word 1).
       encoder.clearBuffer(this.mapStats.buffer, 0, 4);
+      encoder.clearBuffer(this.mapStats.buffer, 8, 4);
     }
     this.nextEpoch = 1;
     this.inkMapsIdentity = true;
@@ -398,7 +418,7 @@ export class FlowMapSystem {
   }
 
   /**
-   * Bakes current warped `dye.read` into `dyeInit` and resets maps to identity before
+   * Bakes current warped `dye.read` into `dyeInit`/`dyeBase` and resets maps to identity before
    * stamping new dye so interactive splats compose cleanly on top of advected marbling.
    */
   bakeInkBeforeSplat(encoder: GPUCommandEncoder): void {
@@ -408,10 +428,11 @@ export class FlowMapSystem {
   }
 
   /**
-   * Mirrors `dye.read -> dyeInit` after a dye splat batch while maps are identity.
+   * Mirrors `dye.read -> dyeInit` and `dyeBase` after a dye splat batch while maps are identity.
    */
   syncDyeInitFromRead(encoder: GPUCommandEncoder): void {
     this._dyeInit.copyFrom(encoder, this._dye.read);
+    this._dyeBase.copyFrom(encoder, this._dye.read);
     this.inkNanDirty = true;
   }
 
@@ -691,15 +712,21 @@ export class FlowMapSystem {
         grid.v.read,
         grid.solid,
         grid.inflowMask,
-        this._phi.read,
-        this._phi.write,
+        null,
+        this._phi,
+        null,
+        null,
+        null,
+        null,
+        this.tileEpoch,
+        null,
+        this._phiBase,
       ],
       m,
       m,
     );
     this._psi.swap();
     this.cellEpoch.swap();
-    this._phi.swap();
 
     this.inkKernels.ink_reconstruct_dye.dispatch2D(
       pass,
@@ -716,19 +743,20 @@ export class FlowMapSystem {
         this._dyeInit,
         this._dye.read,
         this.tileEpoch,
+        this._dyeBase,
       ],
       m,
       m,
     );
 
-    // Measure round-trip distortion ||psi(phi(x)) - x|| per 16x16 tile + ink NaN count
+    // Measure Eulerian round-trip distortion ||d_psi(x) + d_phi(x + d_psi(x))|| per 16x16 tile + ink NaN count
     this.reinitKernels.measure_tile_distortion.dispatch2D(
       pass,
       [
         this.inkReinitUniform,
-        grid.solid,
+        this._phiBase,
         this._psi.read,
-        this._phi.read,
+        this._phi,
         this.cellEpoch.read,
         this.tileDist,
         this.tileReinit,
@@ -744,8 +772,21 @@ export class FlowMapSystem {
     );
 
     if (cfg.localReinit) {
-      // 5 race-free alternating propagation passes (A->B, B->A, ...) + 1 verification pass (B->A)
+      // Check if any tile exceeded reinitThreshold; if so, promote active hysteresis tiles (> 0.5 * threshold)
+      // and set mapStats.hasDirty so quiet frames early-out across all propagation dispatches.
+      this.reinitKernels.seed_hysteresis_tiles.dispatch1D(
+        pass,
+        [this.inkReinitUniform, null, null, null, null, null, this.tileReinit, this.mapStats],
+        256,
+        256,
+      );
+
+      // 9 race-free alternating propagation passes (A->B, B->A, ...) + 1 verification pass (B->A)
       const propUniforms = [
+        this.inkReinitUniform,
+        this.inkReinitOddUniform,
+        this.inkReinitUniform,
+        this.inkReinitOddUniform,
         this.inkReinitUniform,
         this.inkReinitOddUniform,
         this.inkReinitUniform,
@@ -756,7 +797,19 @@ export class FlowMapSystem {
       for (const propUniform of propUniforms) {
         this.reinitKernels.propagate_tile_reinit.dispatch2D(
           pass,
-          [propUniform, null, this._psi.read, this._phi.read, this.cellEpoch.read, null, this.tileReinit],
+          [
+            propUniform,
+            null,
+            this._psi.read,
+            this._phi,
+            this.cellEpoch.read,
+            null,
+            this.tileReinit,
+            this.mapStats,
+            null,
+            null,
+            this.tileEpoch,
+          ],
           m,
           m,
           16,
@@ -778,7 +831,7 @@ export class FlowMapSystem {
         this.inkReinitUniform,
         null,
         this._psi.read,
-        this._phi.read,
+        this._phi,
         this.cellEpoch.read,
         null,
         this.tileReinit,
@@ -792,9 +845,29 @@ export class FlowMapSystem {
       16,
       16,
     );
+
+    this.reinitKernels.sync_global_dye_base.dispatch2D(
+      pass,
+      [
+        this.inkReinitUniform,
+        this._phiBase,
+        null,
+        null,
+        null,
+        null,
+        null,
+        this.mapStats,
+        this._dye.read,
+        this._dyeBase,
+      ],
+      m,
+      m,
+      16,
+      16,
+    );
     pass.end();
 
-    this.nextEpoch = this.nextEpoch >= 0x70000000 ? 1 : this.nextEpoch + 1;
+    this.nextEpoch = this.nextEpoch >= 0x30000000 ? 1 : this.nextEpoch + 1;
     this.inkMapsIdentity = false;
     this.inkNanDirty = false;
   }
@@ -849,8 +922,10 @@ export class FlowMapSystem {
 
     this._dye.destroy();
     this._dyeInit.destroy();
+    this._dyeBase.destroy();
     this._psi.destroy();
     this._phi.destroy();
+    this._phiBase.destroy();
     this.cellEpoch.destroy();
     this.tileEpoch.destroy();
     this.tileDist.destroy();

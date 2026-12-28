@@ -18,6 +18,7 @@ struct InkMapParams {
 };
 
 const INFLOW_EPOCH_BIT: u32 = 0x80000000u;
+const SOLID_EPOCH_BIT: u32 = 0x40000000u;
 
 @group(0) @binding(0) var<uniform> params: InkMapParams;
 @group(0) @binding(1) var<storage, read> u_in: array<f32>;
@@ -31,6 +32,15 @@ const INFLOW_EPOCH_BIT: u32 = 0x80000000u;
 @group(0) @binding(9) var<storage, read> dye_in: array<vec4<f32>>;
 @group(0) @binding(10) var<storage, read_write> dye_out: array<vec4<f32>>;
 @group(0) @binding(11) var<storage, read> tileEpoch: array<u32>;
+@group(0) @binding(12) var<storage, read> dye_base: array<vec4<f32>>;
+@group(0) @binding(13) var<storage, read_write> phi_base_rw: array<vec2<f32>>;
+
+fn read_ref_dye(idx: u32, useBase: bool) -> vec4<f32> {
+  if (useBase) {
+    return dye_base[idx];
+  }
+  return dye_in[idx];
+}
 
 fn wrap_f(x: f32, n: f32) -> f32 {
   return x - floor(x / n) * n;
@@ -225,7 +235,7 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if (is_solid_tray(pos.x, pos.y)) {
     map_out[cid] = vec2<f32>(0.0, 0.0);
-    epoch_out[cid] = epoch_in[cid];
+    epoch_out[cid] = SOLID_EPOCH_BIT;
     return;
   }
 
@@ -357,7 +367,8 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
     dNew = stepDisp + clamp(acc, dMin, dMax);
     outEp = refEpoch;
   } else {
-    // Fallback near solid obstacles or epoch boundaries: same-epoch non-solid bilinear
+    // Same-epoch non-solid bilinear on displacement d_psi: avoids non-periodic Catmull-Rom
+    // wall-knot bias and ensures sub-half-cell flow never stalls across epoch/inflow seams.
     let w00 = select(0.0, (1.0 - tx) * (1.0 - ty), epoch_in[id00] == refEpoch && !is_solid_ink_cell(ix0, iy0));
     let w10 = select(0.0, tx * (1.0 - ty), epoch_in[id10] == refEpoch && !is_solid_ink_cell(ix1, iy0));
     let w01 = select(0.0, (1.0 - tx) * ty, epoch_in[id01] == refEpoch && !is_solid_ink_cell(ix0, iy1));
@@ -438,8 +449,30 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
   epoch_out[cid] = outEp;
 }
 
-// Purely Lagrangian RK4 forward update of d_phi(x) = phi(x) - x (zero map interpolation blur!)
-// Bindings: 0, 1, 2, 3, 4, 5 (phi_in), 6 (phi_out) (6 storage buffers)
+fn step_phi_displacement(pos: vec2<f32>, dOld: vec2<f32>) -> vec2<f32> {
+  let cur = pos + dOld;
+  // Particles that already exited an outflow boundary stop marching
+  if ((params.bcX == 2u && (cur.x >= 1.0 || cur.x < 0.0)) || (params.bcY == 2u && (cur.y >= 1.0 || cur.y < 0.0))) {
+    return dOld;
+  }
+  let curSample = vec2<f32>(
+    select(clamp(cur.x, 0.0, 1.0), wrap_f(cur.x, 1.0), params.bcX == 0u),
+    select(clamp(cur.y, 0.0, 1.0), wrap_f(cur.y, 1.0), params.bcY == 0u),
+  );
+  let nextPos = trace_rk4_tray(curSample, params.dt);
+  var dNew = dOld + (nextPos - curSample);
+  if (params.bcX == 1u) {
+    dNew.x = clamp(pos.x + dNew.x, 0.0, 1.0) - pos.x;
+  }
+  if (params.bcY == 1u) {
+    dNew.y = clamp(pos.y + dNew.y, 0.0, 1.0) - pos.y;
+  }
+  return dNew;
+}
+
+// Purely Lagrangian in-place RK4 forward update of epoch-0 phi_base_rw and local tile phi (zero map blur!).
+// Epoch-0 tiles share phi == phi_base_rw with a single RK4 trace; locally reinitialized tiles also advance phi.
+// Bindings: 0, 1, 2, 3, 4, 6 (phi rw), 11 (tileEpoch r), 13 (phi_base_rw rw) (7 storage buffers)
 @compute @workgroup_size(8, 8)
 fn ink_advect_phi(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.inkRes;
@@ -453,37 +486,24 @@ fn ink_advect_phi(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if (is_solid_tray(pos.x, pos.y)) {
     map_out[cid] = vec2<f32>(0.0, 0.0);
+    phi_base_rw[cid] = vec2<f32>(0.0, 0.0);
     return;
   }
 
-  let dOld = map_in[cid];
-  var cur = pos + dOld;
+  let dBaseNew = step_phi_displacement(pos, phi_base_rw[cid]);
+  phi_base_rw[cid] = dBaseNew;
 
-  // Particles that already exited an outflow boundary stop marching
-  if ((params.bcX == 2u && (cur.x >= 1.0 || cur.x < 0.0)) || (params.bcY == 2u && (cur.y >= 1.0 || cur.y < 0.0))) {
-    map_out[cid] = dOld;
-    return;
+  let tid = (j >> 4u) * params.tilesPerSide + (i >> 4u);
+  if (tileEpoch[tid] == 0u) {
+    map_out[cid] = dBaseNew;
+  } else {
+    map_out[cid] = step_phi_displacement(pos, map_out[cid]);
   }
-
-  let curSample = vec2<f32>(
-    select(clamp(cur.x, 0.0, 1.0), wrap_f(cur.x, 1.0), params.bcX == 0u),
-    select(clamp(cur.y, 0.0, 1.0), wrap_f(cur.y, 1.0), params.bcY == 0u),
-  );
-  let nextPos = trace_rk4_tray(curSample, params.dt);
-  let stepDelta = nextPos - curSample;
-
-  var dNew = dOld + stepDelta;
-  if (params.bcX == 1u) {
-    dNew.x = clamp(pos.x + dNew.x, 0.0, 1.0) - pos.x;
-  }
-  if (params.bcY == 1u) {
-    dNew.y = clamp(pos.y + dNew.y, 0.0, 1.0) - pos.y;
-  }
-  map_out[cid] = dNew;
 }
 
-// Reconstruct display dye at inkRes from dyeInit via clamped Catmull-Rom bicubic sampling at x + d_psi(x).
-// Bindings: 0, 3 (solid), 5 (psi_in), 7 (epoch_in), 9 (dyeInit), 10 (dye_out), 11 (tileEpoch) (6 storage buffers)
+// Reconstruct display dye at inkRes from immutable dye_base (epoch 0) or mutable dyeInit (local epochs > 0)
+// via clamped Catmull-Rom bicubic sampling at x + d_psi(x).
+// Bindings: 0, 3 (solid), 5 (psi_in), 7 (epoch_in), 9 (dyeInit), 10 (dye_out), 11 (tileEpoch), 12 (dyeBase) (7 storage buffers)
 @compute @workgroup_size(8, 8)
 fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.inkRes;
@@ -496,7 +516,7 @@ fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pos = vec2<f32>((f32(i) + 0.5) / mf, (f32(j) + 0.5) / mf);
 
   if (is_solid_tray(pos.x, pos.y)) {
-    dye_out[cid] = dye_in[cid];
+    dye_out[cid] = dye_base[cid];
     return;
   }
 
@@ -510,6 +530,7 @@ fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
+  let useBase = ep == 0u;
   let src = pos + d;
   let perX = params.bcX == 0u;
   let perY = params.bcY == 0u;
@@ -533,7 +554,7 @@ fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tyRow = (iy[b] >> 4u) * tps;
     for (var a = 0; a < 4; a++) {
       let tid = tyRow + (ix[a] >> 4u);
-      if (is_solid_ink_cell(ix[a], iy[b]) || tileEpoch[tid] != ep) {
+      if (is_solid_ink_cell(ix[a], iy[b]) || (!useBase && tileEpoch[tid] != ep)) {
         canBicubic = false;
       }
     }
@@ -548,51 +569,51 @@ fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wx = catmull_weights(tx);
     let wy = catmull_weights(ty);
 
-    let c00 = dye_in[id00];
-    let c10 = dye_in[id10];
-    let c01 = dye_in[id01];
-    let c11 = dye_in[id11];
+    let c00 = read_ref_dye(id00, useBase);
+    let c10 = read_ref_dye(id10, useBase);
+    let c01 = read_ref_dye(id01, useBase);
+    let c11 = read_ref_dye(id11, useBase);
     let cMin = min(min(c00, c10), min(c01, c11));
     let cMax = max(max(c00, c10), max(c01, c11));
 
     var val = vec4<f32>(0.0);
     for (var b = 0; b < 4; b++) {
       let rowVal =
-        wx.x * dye_in[idx_cell(ix[0], iy[b], m)] +
-        wx.y * dye_in[idx_cell(ix[1], iy[b], m)] +
-        wx.z * dye_in[idx_cell(ix[2], iy[b], m)] +
-        wx.w * dye_in[idx_cell(ix[3], iy[b], m)];
+        wx.x * read_ref_dye(idx_cell(ix[0], iy[b], m), useBase) +
+        wx.y * read_ref_dye(idx_cell(ix[1], iy[b], m), useBase) +
+        wx.z * read_ref_dye(idx_cell(ix[2], iy[b], m), useBase) +
+        wx.w * read_ref_dye(idx_cell(ix[3], iy[b], m), useBase);
       val += wy[b] * rowVal;
     }
     dye_out[cid] = clamp(val, cMin, cMax);
     return;
   }
 
-  // Zero-weight solid or mismatched-epoch neighbors so obstacles & tile-epoch seams never bleed
+  // Zero-weight solid or mismatched-epoch neighbors so obstacles & local tile-epoch seams never bleed
   let t00 = (iy[1] >> 4u) * tps + (ix[1] >> 4u);
   let t10 = (iy[1] >> 4u) * tps + (ix[2] >> 4u);
   let t01 = (iy[2] >> 4u) * tps + (ix[1] >> 4u);
   let t11 = (iy[2] >> 4u) * tps + (ix[2] >> 4u);
-  let w00 = select((1.0 - tx) * (1.0 - ty), 0.0, is_solid_ink_cell(ix[1], iy[1]) || tileEpoch[t00] != ep);
-  let w10 = select(tx * (1.0 - ty), 0.0, is_solid_ink_cell(ix[2], iy[1]) || tileEpoch[t10] != ep);
-  let w01 = select((1.0 - tx) * ty, 0.0, is_solid_ink_cell(ix[1], iy[2]) || tileEpoch[t01] != ep);
-  let w11 = select(tx * ty, 0.0, is_solid_ink_cell(ix[2], iy[2]) || tileEpoch[t11] != ep);
+  let w00 = select((1.0 - tx) * (1.0 - ty), 0.0, is_solid_ink_cell(ix[1], iy[1]) || (!useBase && tileEpoch[t00] != ep));
+  let w10 = select(tx * (1.0 - ty), 0.0, is_solid_ink_cell(ix[2], iy[1]) || (!useBase && tileEpoch[t10] != ep));
+  let w01 = select((1.0 - tx) * ty, 0.0, is_solid_ink_cell(ix[1], iy[2]) || (!useBase && tileEpoch[t01] != ep));
+  let w11 = select(tx * ty, 0.0, is_solid_ink_cell(ix[2], iy[2]) || (!useBase && tileEpoch[t11] != ep));
   let wSum = w00 + w10 + w01 + w11;
   if (wSum > 1e-6) {
-    dye_out[cid] = (dye_in[id00] * w00 + dye_in[id10] * w10 + dye_in[id01] * w01 + dye_in[id11] * w11) / wSum;
+    dye_out[cid] = (
+      read_ref_dye(id00, useBase) * w00 +
+      read_ref_dye(id10, useBase) * w10 +
+      read_ref_dye(id01, useBase) * w01 +
+      read_ref_dye(id11, useBase) * w11
+    ) / wSum;
     return;
   }
-  // Fallback if all corners are mismatched (e.g. obstacle border): non-solid bilinear
-  let s00 = select((1.0 - tx) * (1.0 - ty), 0.0, is_solid_ink_cell(ix[1], iy[1]));
-  let s10 = select(tx * (1.0 - ty), 0.0, is_solid_ink_cell(ix[2], iy[1]));
-  let s01 = select((1.0 - tx) * ty, 0.0, is_solid_ink_cell(ix[1], iy[2]));
-  let s11 = select(tx * ty, 0.0, is_solid_ink_cell(ix[2], iy[2]));
-  let sSum = s00 + s10 + s01 + s11;
-  if (sSum <= 1e-6) {
-    dye_out[cid] = dye_in[cid];
+  // For local epochs (ep > 0), never read stale dyeInit from mismatched tiles; keep previous dye_out[cid].
+  if (!useBase) {
     return;
   }
-  dye_out[cid] = (dye_in[id00] * s00 + dye_in[id10] * s10 + dye_in[id01] * s01 + dye_in[id11] * s11) / sSum;
+  // Fallback for epoch-0 cells if all 4 corners are solid: read immutable dye_base at self
+  dye_out[cid] = dye_base[cid];
 }
 
 // Baseline Semi-Lagrangian dye advection at decoupled inkRes (for A/B comparison against flow maps).

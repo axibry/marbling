@@ -19,6 +19,7 @@ export function createControlPane(
   });
 
   const state: SimConfig = engine.getConfig();
+  const initTps = Math.max(1, state.inkRes >> 4);
   const diag = {
     step: 0,
     fps: 60,
@@ -27,6 +28,7 @@ export function createControlPane(
     ke: '0.0000',
     mapErr: '0.000',
     reinits: 0,
+    reinitTiles: `0/${initTps * initTps}`,
     nans: 0,
   };
 
@@ -216,6 +218,7 @@ export function createControlPane(
   diagFolder.addBinding(diag, 'ke', { label: 'Kinetic E', readonly: true });
   diagFolder.addBinding(diag, 'mapErr', { label: 'Map Err', readonly: true });
   diagFolder.addBinding(diag, 'reinits', { label: 'Reinits', readonly: true, format: (v) => v.toFixed(0) });
+  diagFolder.addBinding(diag, 'reinitTiles', { label: 'Reinit Tiles', readonly: true });
   diagFolder.addBinding(diag, 'nans', { label: 'NaN/Inf', readonly: true, format: (v) => v.toFixed(0) });
 
   const syncFromEngine = () => {
@@ -226,6 +229,8 @@ export function createControlPane(
   };
 
   const updateDiagnostics = (m: SimMetrics) => {
+    const tps = Math.max(1, m.inkRes >> 4);
+    const totalTiles = tps * tps;
     diag.step = m.step;
     diag.fps = m.fps;
     diag.stepMs = m.lastStepMs;
@@ -233,6 +238,7 @@ export function createControlPane(
     diag.ke = m.kineticEnergy.toFixed(4);
     diag.mapErr = m.maxMapDistortion.toFixed(3);
     diag.reinits = m.inkReinitCount;
+    diag.reinitTiles = `${m.lastReinitTiles}/${totalTiles}`;
     diag.nans = m.nanCount;
     syncing = true;
     diagFolder.refresh();

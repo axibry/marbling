@@ -925,4 +925,343 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  it('keeps multi-reinit localReinit strictly local on decoupled high-res vortex-pair and rayleigh-taylor without seam artifacts', async () => {
+    const res = await page.evaluate(async () => {
+      // 1. Decoupled 64^2 / 256^2 (256 tiles) vortex-pair: localReinit vs global reinit
+      const runVortex = async (localReinit: boolean) => {
+        await window.__marbling!.runRecipe([
+          {
+            type: 'config',
+            patch: {
+              simRes: 64,
+              inkRes: 256,
+              advectionMode: 'lfm',
+              lfmWindow: 8,
+              reinitThreshold: 0.35,
+              localReinit,
+              damping: 0.02,
+              viscosity: 0,
+              buoyancy: 0,
+              dt: 1 / 60,
+            },
+          },
+          { type: 'preset', name: 'vortex-pair' },
+        ]);
+        const events: Array<{ step: number; tiles: number; dist: number }> = [];
+        let prevCount = 0;
+        let calmDispAfterFirst = 0;
+        let lastM = await window.__marbling!.getMetrics();
+        for (let s = 1; s <= 45; s++) {
+          const m = await window.__marbling!.step(1);
+          if (m.inkReinitCount > prevCount) {
+            prevCount = m.inkReinitCount;
+            events.push({ step: s, tiles: m.lastReinitTiles, dist: m.maxMapDistortion });
+            if (events.length === 1) {
+              // Measure calm outer top-left tile [0..16)^2 displacement immediately after first reinit
+              const psiTile = await window.__marbling!.readField('psi', {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+              });
+              let sum = 0;
+              for (let k = 0; k < psiTile.length; k += 2) {
+                sum += Math.hypot(psiTile[k], psiTile[k + 1]);
+              }
+              calmDispAfterFirst = sum / (psiTile.length / 2);
+            }
+          }
+          lastM = m;
+        }
+        const dye = await window.__marbling!.readField('dye');
+        // Check left-right mirror symmetry of dye (vortex-pair is symmetric around x = 0.5)
+        const M = 256;
+        let symSum = 0;
+        for (let j = 0; j < M; j++) {
+          for (let i = 0; i < M / 2; i++) {
+            const a = (j * M + i) * 4;
+            const b = (j * M + (M - 1 - i)) * 4;
+            symSum +=
+              Math.abs(dye[a] - dye[b]) +
+              Math.abs(dye[a + 1] - dye[b + 1]) +
+              Math.abs(dye[a + 2] - dye[b + 2]);
+          }
+        }
+        const meanSymErr = symSum / ((M * M) / 2 * 3);
+        return { events, calmDispAfterFirst, lastM, dye, meanSymErr };
+      };
+
+      const vpLocal = await runVortex(true);
+      const vpGlobal = await runVortex(false);
+
+      let vpDiffSum = 0;
+      for (let k = 0; k < vpLocal.dye.length; k++) {
+        vpDiffSum += Math.abs(vpLocal.dye[k] - vpGlobal.dye[k]);
+      }
+      const vpDyeL1Diff = vpDiffSum / vpLocal.dye.length;
+
+      // 2. Decoupled 64^2 / 256^2 (256 tiles) rayleigh-taylor: verify multi-reinit locality & zero stale-dyeInit flecks
+      await window.__marbling!.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 256,
+            advectionMode: 'lfm',
+            lfmWindow: 8,
+            reinitThreshold: 0.5,
+            localReinit: true,
+            damping: 0.02,
+            viscosity: 0,
+            dt: 1 / 60,
+          },
+        },
+        { type: 'preset', name: 'rayleigh-taylor' },
+      ]);
+      const rtEvents: Array<{ step: number; tiles: number; distAtEvent: number; distNext: number }> = [];
+      let rtPrevCount = 0;
+      let rtLastM = await window.__marbling!.getMetrics();
+      for (let s = 1; s <= 64; s++) {
+        const m = await window.__marbling!.step(1);
+        if (rtEvents.length > 0 && rtEvents[rtEvents.length - 1].distNext < 0) {
+          rtEvents[rtEvents.length - 1].distNext = m.maxMapDistortion;
+        }
+        if (m.inkReinitCount > rtPrevCount) {
+          rtPrevCount = m.inkReinitCount;
+          rtEvents.push({
+            step: s,
+            tiles: m.lastReinitTiles,
+            distAtEvent: m.maxMapDistortion,
+            distNext: -1,
+          });
+        }
+        rtLastM = m;
+      }
+
+      const rtDye = await window.__marbling!.readField('dye');
+      const rtM = 256;
+      let rtMinA = Infinity;
+      let rtMaxA = -Infinity;
+      let rtSymSum = 0;
+      let rtTopBandMinA = Infinity;
+      let rtBotBandMaxA = -Infinity;
+      for (let j = 0; j < rtM; j++) {
+        for (let i = 0; i < rtM; i++) {
+          const a = rtDye[(j * rtM + i) * 4 + 3];
+          if (a < rtMinA) rtMinA = a;
+          if (a > rtMaxA) rtMaxA = a;
+          if (j >= Math.floor(rtM * 0.94)) {
+            if (a < rtTopBandMinA) rtTopBandMinA = a;
+          }
+          if (j < Math.floor(rtM * 0.06)) {
+            if (a > rtBotBandMaxA) rtBotBandMaxA = a;
+          }
+        }
+        for (let i = 0; i < rtM / 2; i++) {
+          const aIdx = (j * rtM + i) * 4;
+          const bIdx = (j * rtM + (rtM - 1 - i)) * 4;
+          rtSymSum +=
+            Math.abs(rtDye[aIdx] - rtDye[bIdx]) +
+            Math.abs(rtDye[aIdx + 1] - rtDye[bIdx + 1]) +
+            Math.abs(rtDye[aIdx + 2] - rtDye[bIdx + 2]);
+        }
+      }
+      const rtMeanSymErr = rtSymSum / ((rtM * rtM) / 2 * 3);
+
+      // Poll up to 2.5s for the ~4Hz diagnostics refresh so the Diagnostics DOM reflects the exact latest tile count
+      const expectedDom = `${rtLastM.lastReinitTiles}/256`;
+      let reinitTilesDomText = '';
+      const deadline = performance.now() + 2500;
+      while (performance.now() < deadline) {
+        const labels = Array.from(document.querySelectorAll('.tp-lblv_l'));
+        for (const lbl of labels) {
+          if (lbl.textContent?.trim() === 'Reinit Tiles') {
+            const input = lbl.parentElement?.querySelector('input');
+            reinitTilesDomText = input?.value ?? lbl.parentElement?.textContent ?? '';
+            break;
+          }
+        }
+        if (reinitTilesDomText === expectedDom) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      return {
+        vpLocalEvents: vpLocal.events,
+        vpGlobalEvents: vpGlobal.events,
+        vpLocalCalmDisp: vpLocal.calmDispAfterFirst,
+        vpGlobalCalmDisp: vpGlobal.calmDispAfterFirst,
+        vpLocalSymErr: vpLocal.meanSymErr,
+        vpLocalNan: vpLocal.lastM.nanCount,
+        vpGlobalNan: vpGlobal.lastM.nanCount,
+        vpDyeL1Diff,
+        rtEvents,
+        rtNan: rtLastM.nanCount,
+        rtMaxDiv: rtLastM.maxDivergence,
+        rtMaxSpeed: rtLastM.maxSpeed,
+        rtLastReinitTiles: rtLastM.lastReinitTiles,
+        rtMinA,
+        rtMaxA,
+        rtMeanSymErr,
+        rtTopBandMinA,
+        rtBotBandMaxA,
+        reinitTilesDomText,
+        expectedDom,
+      };
+    });
+
+    const totalTiles = (256 / 16) * (256 / 16); // 256 tiles
+
+    // Vortex-pair: localReinit fires locally on < 30% of tiles (instead of falling back to 256/256),
+    // preserves calm outer displacement, keeps mirror symmetry, and closely matches global dye.
+    expect(res.vpLocalNan).toBe(0);
+    expect(res.vpGlobalNan).toBe(0);
+    expect(res.vpLocalEvents.length).toBeGreaterThanOrEqual(2);
+    expect(res.vpGlobalEvents.length).toBeGreaterThanOrEqual(1);
+    expect(res.vpGlobalEvents[0].tiles).toBe(totalTiles);
+    expect(res.vpLocalEvents[0].tiles).toBeGreaterThan(0);
+    expect(res.vpLocalEvents[0].tiles).toBeLessThan(totalTiles * 0.3);
+    expect(res.vpLocalEvents[1].tiles).toBeLessThan(totalTiles * 0.45);
+    expect(res.vpGlobalCalmDisp).toBeLessThan(1e-7);
+    expect(res.vpLocalCalmDisp).toBeGreaterThan(1e-4);
+    expect(res.vpLocalSymErr).toBeLessThan(5e-4);
+    expect(res.vpDyeL1Diff).toBeLessThan(0.015);
+
+    // Rayleigh-Taylor: multiple consecutive local reinits (first 4 all < 35% of 256 tiles) with clean dye & symmetry
+    expect(res.rtNan).toBe(0);
+    expect(res.rtMaxDiv).toBeLessThanOrEqual(defaultMaxDivergenceLimit(64, res.rtMaxSpeed));
+    expect(res.rtEvents.length).toBeGreaterThanOrEqual(4);
+    expect(res.rtEvents[0].distNext).toBeLessThan(0.35);
+    for (let i = 0; i < 4; i++) {
+      expect(res.rtEvents[i].tiles, `RT local reinit #${i + 1} tiles`).toBeGreaterThan(0);
+      expect(res.rtEvents[i].tiles, `RT local reinit #${i + 1} tiles`).toBeLessThan(totalTiles * 0.35);
+      if (res.rtEvents[i].distNext >= 0) {
+        expect(res.rtEvents[i].distNext, `RT local reinit #${i + 1} distNext`).toBeLessThan(0.85);
+      }
+    }
+    expect(res.rtMinA).toBeGreaterThanOrEqual(-1e-4);
+    expect(res.rtMaxA).toBeLessThanOrEqual(1 + 1e-4);
+    expect(res.rtMeanSymErr).toBeLessThan(5e-4);
+    expect(res.rtTopBandMinA).toBeGreaterThan(0.95);
+    expect(res.rtBotBandMaxA).toBeLessThan(0.05);
+
+    // Diagnostics panel exposes live "Reinit Tiles" readout matching the exact latest non-zero reinit count
+    expect(res.rtLastReinitTiles).toBeGreaterThan(0);
+    expect(res.reinitTilesDomText).toBe(res.expectedDom);
+
+    expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  it('advects sub-half-cell inflow through local-epoch tiles, avoids solid-border distortion spikes, and clears lastReinitTiles in SL mode', async () => {
+    const res = await page.evaluate(async () => {
+      // 1. Sub-half-cell inflow (u*dt*M = 0.48 < 0.5) passing through locally-reinitialized ep > 0 tiles
+      await window.__marbling!.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 64,
+            advectionMode: 'lfm',
+            localReinit: true,
+            reinitThreshold: 0.05,
+            bcX: 'walled',
+            bcY: 'periodic',
+            damping: 1e6,
+            viscosity: 0,
+            buoyancy: 0,
+            dt: 1 / 60,
+          },
+        },
+        { type: 'preset', name: 'swirl', keepBoundaries: true },
+        { type: 'step', count: 1 },
+        { type: 'config', patch: { bcX: 'inflow', bcY: 'periodic', inflowSpeed: 0.45, damping: 0 } },
+        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, color: [0.05, 0.05, 0.05] },
+        { type: 'stir', x0: 0.08, y0: 0.35, x1: 0.22, y1: 0.45, radius: 0.06, strength: 2.5 },
+        { type: 'stir', x0: 0.22, y0: 0.50, x1: 0.08, y1: 0.40, radius: 0.06, strength: 2.5 },
+      ]);
+      let firstLocalTiles = 0;
+      for (let s = 1; s <= 15; s++) {
+        const m = await window.__marbling!.step(1);
+        if (m.inkReinitCount > 0 && firstLocalTiles === 0) {
+          firstLocalTiles = m.lastReinitTiles;
+        }
+      }
+      // Quiesce the stir and advance uniform sub-half-cell inflow for 60 steps
+      await window.__marbling!.setConfig({ damping: 1e6, reinitThreshold: 5.0 });
+      await window.__marbling!.step(1);
+      await window.__marbling!.setConfig({ damping: 0 });
+      const mInflow = await window.__marbling!.step(60);
+      const dyeIn = await window.__marbling!.readField('dye');
+      // Column i = 10 sits well behind the front (x ~ 0.16 vs 0.45): check amber band inside reinitialized tile (j=22)
+      // and blue band inside reinitialized tile (j=26), plus calm amber row (j=6)
+      const col10CalmAmberR = dyeIn[(6 * 64 + 10) * 4];
+      const col10LocalAmberR = dyeIn[(22 * 64 + 10) * 4];
+      const col10LocalBlueR = dyeIn[(26 * 64 + 10) * 4];
+
+      // 2. channel-obstacle at 64^2/256^2: solid-cell tagging prevents spurious step-2 solid-(0,0) distortion spike
+      await window.__marbling!.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 256,
+            advectionMode: 'lfm',
+            localReinit: true,
+            reinitThreshold: 0.5,
+            damping: 0.02,
+            viscosity: 0,
+            buoyancy: 0,
+            dt: 1 / 60,
+          },
+        },
+        { type: 'preset', name: 'channel-obstacle' },
+      ]);
+      const mChan2 = await window.__marbling!.step(2);
+      const mChan25 = await window.__marbling!.step(23);
+
+      // 3. Switching from LFM (after reinit) to Semi-Lagrangian clears lastReinitTiles immediately and after stepping
+      await window.__marbling!.setConfig({ advectionMode: 'semi-lagrangian' });
+      const mSl0 = await window.__marbling!.getMetrics();
+      const mSl3 = await window.__marbling!.step(3);
+
+      return {
+        firstLocalTiles,
+        mInflowNan: mInflow.nanCount,
+        col10CalmAmberR,
+        col10LocalAmberR,
+        col10LocalBlueR,
+        mChan2,
+        mChan25,
+        mSl0Tiles: mSl0.lastReinitTiles,
+        mSl3Tiles: mSl3.lastReinitTiles,
+      };
+    });
+
+    // 1. Local reinit fired on < 16 tiles, and sub-half-cell inflow bands passed cleanly through local-epoch tiles
+    expect(res.firstLocalTiles).toBeGreaterThan(0);
+    expect(res.firstLocalTiles).toBeLessThan(16);
+    expect(res.mInflowNan).toBe(0);
+    expect(res.col10CalmAmberR).toBeGreaterThan(0.8);
+    expect(res.col10LocalAmberR).toBeGreaterThan(0.8);
+    expect(res.col10LocalBlueR).toBeLessThan(0.25);
+
+    // 2. channel-obstacle avoids step-2 solid-border spike and remains strictly local through step 25
+    expect(res.mChan2.nanCount).toBe(0);
+    expect(res.mChan2.maxMapDistortion).toBeLessThan(0.45);
+    expect(res.mChan2.inkReinitCount).toBe(0);
+    expect(res.mChan25.nanCount).toBe(0);
+    expect(res.mChan25.inkReinitCount).toBeGreaterThan(0);
+    expect(res.mChan25.lastReinitTiles).toBeGreaterThan(0);
+    expect(res.mChan25.lastReinitTiles).toBeLessThan(256 * 0.35);
+
+    // 3. Switching to Semi-Lagrangian clears lastReinitTiles
+    expect(res.mSl0Tiles).toBe(0);
+    expect(res.mSl3Tiles).toBe(0);
+
+    expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });
