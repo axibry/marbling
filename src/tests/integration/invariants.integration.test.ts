@@ -497,7 +497,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
   });
 
   it('satisfies free-decay energy monotonicity, steady uniform inflow, viscosity dissipation, and dye maximum principle', async () => {
-    // 1. Free-decay kinetic energy monotonicity across closed/periodic BCs, slip modes, viscosity & obstacles
+    // 1. Free-decay kinetic energy check across both Semi-Lagrangian and default Covector/LFM
     const decayCases: Array<{
       bcX: BoundaryMode;
       bcY: BoundaryMode;
@@ -512,42 +512,59 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
       { bcX: 'periodic', bcY: 'walled', wallSlip: 'no-slip', viscosity: 0.001, damping: 0.02, withObstacle: false },
     ];
 
-    for (const dc of decayCases) {
-      const energies = await page.evaluate(async (c) => {
-        const initOps: RecipeOp[] = [
-          {
-            type: 'config',
-            patch: {
-              simRes: 64,
-              inkRes: 64,
-              advectionMode: 'semi-lagrangian',
-              dt: 1 / 60,
-              bcX: c.bcX,
-              bcY: c.bcY,
-              wallSlip: c.wallSlip,
-              viscosity: c.viscosity,
-              damping: c.damping,
-            },
+    for (const advectionMode of ['semi-lagrangian', 'lfm'] as const) {
+      for (const dc of decayCases) {
+        const energies = await page.evaluate(
+          async ({ c, mode }) => {
+            const initOps: RecipeOp[] = [
+              {
+                type: 'config',
+                patch: {
+                  simRes: 64,
+                  inkRes: 64,
+                  advectionMode: mode,
+                  dt: 1 / 60,
+                  bcX: c.bcX,
+                  bcY: c.bcY,
+                  wallSlip: c.wallSlip,
+                  viscosity: c.viscosity,
+                  damping: c.damping,
+                },
+              },
+              { type: 'preset', name: 'swirl', keepBoundaries: true },
+            ];
+            if (c.withObstacle) {
+              initOps.push({ type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.12, solid: true });
+            }
+            const m0 = await window.__marbling!.runRecipe(initOps);
+            const es: number[] = [m0.kineticEnergy];
+            for (let k = 0; k < 6; k++) {
+              const m = await window.__marbling!.step(2);
+              es.push(m.kineticEnergy);
+            }
+            return es;
           },
-          { type: 'preset', name: 'swirl', keepBoundaries: true },
-        ];
-        if (c.withObstacle) {
-          initOps.push({ type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.12, solid: true });
-        }
-        const m0 = await window.__marbling!.runRecipe(initOps);
-        const es: number[] = [m0.kineticEnergy];
-        for (let k = 0; k < 6; k++) {
-          const m = await window.__marbling!.step(2);
-          es.push(m.kineticEnergy);
-        }
-        return es;
-      }, dc);
+          { c: dc, mode: advectionMode },
+        );
 
-      for (let k = 1; k < energies.length; k++) {
+        // Bilinear Semi-Lagrangian is strictly L2-contractive; LFM is also strictly monotonic
+        // on obstacle-free and viscous/damped flows, while inviscid LFM around a staircased
+        // obstacle can show small (~0.1%) step-to-step covector ripples while decaying overall.
+        const isInviscidLfmObstacle =
+          advectionMode === 'lfm' && dc.withObstacle && dc.viscosity === 0 && dc.damping === 0;
+        const stepTol = isInviscidLfmObstacle ? energies[0] * 0.002 : 1e-5;
+        const label = `${advectionMode} ${dc.bcX}/${dc.bcY}/${dc.wallSlip}/visc=${dc.viscosity}`;
+
+        for (let k = 1; k < energies.length; k++) {
+          expect(
+            energies[k],
+            `${label} sample ${k} E=${energies[k]} > prev ${energies[k - 1]}`,
+          ).toBeLessThanOrEqual(energies[k - 1] + stepTol);
+        }
         expect(
-          energies[k],
-          `${dc.bcX}/${dc.bcY}/${dc.wallSlip}/visc=${dc.viscosity} sample ${k} E=${energies[k]} > prev ${energies[k - 1]}`,
-        ).toBeLessThanOrEqual(energies[k - 1] + 1e-5);
+          energies[energies.length - 1],
+          `${label} net decay E_end=${energies[energies.length - 1]} > E_0=${energies[0]}`,
+        ).toBeLessThanOrEqual(energies[0] + 1e-5);
       }
     }
 
@@ -579,7 +596,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
       const viscousNoSlip = await run('no-slip', 0.002);
       return { inviscidFree, viscousFree, viscousNoSlip };
     });
-    expect(dissCheck.viscousFree).toBeLessThan(dissCheck.inviscidFree * 0.94);
+    expect(dissCheck.viscousFree).toBeLessThan(dissCheck.inviscidFree * 0.92);
     expect(dissCheck.viscousNoSlip).toBeLessThan(dissCheck.viscousFree);
 
     // 3. Steady uniform empty-channel inflow stays strictly uniform and irrotational for + and - speeds

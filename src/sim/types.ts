@@ -213,6 +213,7 @@ export type RecipeOp =
       type: 'preset';
       name: PresetName;
       keepBoundaries?: boolean;
+      keepBuoyancy?: boolean;
     };
 
 export interface SimMetrics {

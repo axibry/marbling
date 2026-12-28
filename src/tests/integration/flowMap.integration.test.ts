@@ -774,4 +774,155 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  it('decouples preset keepBoundaries from default buoyancy while preserving explicit/exported custom buoyancy', async () => {
+    const res = await page.evaluate(async () => {
+      // 1. Starting from swirl (buoyancy=0), handwritten keepBoundaries: true on rayleigh-taylor
+      // must keep custom walled/walled BCs AND apply default buoyancy=1.8 so the plume moves.
+      await window.__marbling!.loadPreset('swirl');
+      const mRt = await window.__marbling!.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 64, bcX: 'walled', bcY: 'walled' } },
+        { type: 'preset', name: 'rayleigh-taylor', keepBoundaries: true },
+        { type: 'step', count: 20 },
+      ]);
+      const cfgRt = window.__marbling!.getConfig();
+
+      // 2. Starting from rayleigh-taylor (buoyancy=1.8), handwritten keepBoundaries: true on swirl
+      // must keep walled/walled BCs AND reset buoyancy back to 0 (no buoyancy leak).
+      await window.__marbling!.runRecipe([
+        { type: 'config', patch: { bcX: 'walled', bcY: 'walled' } },
+        { type: 'preset', name: 'swirl', keepBoundaries: true },
+      ]);
+      const cfgSwirl = window.__marbling!.getConfig();
+
+      // 3. Exported recipe built via buildInitialRecipe (op 0 config has buoyancy=3.2, op 1 preset
+      // has keepBoundaries: true & keepBuoyancy: true) replays identically via BOTH runRecipe and individual applyOp.
+      await window.__marbling!.loadPreset('swirl');
+      await window.__marbling!.setConfig({
+        preset: 'rayleigh-taylor',
+        bcX: 'walled',
+        bcY: 'walled',
+        buoyancy: 3.2,
+      });
+      const exported = window.__marbling!.exportRecipe();
+      await window.__marbling!.loadPreset('swirl');
+      for (const op of exported) {
+        await window.__marbling!.applyOp(op);
+      }
+      const cfgExportReplayApplyOp = window.__marbling!.getConfig();
+
+      // 4. Legacy exported recipe (config with explicit buoyancy + preset with only keepBoundaries: true)
+      // AND config patch carrying both preset & buoyancy must preserve explicit buoyancy.
+      await window.__marbling!.loadPreset('rayleigh-taylor');
+      const mLegacyZero = await window.__marbling!.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 64, bcX: 'walled', bcY: 'walled', buoyancy: 0 } },
+        { type: 'preset', name: 'rayleigh-taylor', keepBoundaries: true },
+        { type: 'step', count: 10 },
+      ]);
+      const cfgLegacyZero = window.__marbling!.getConfig();
+
+      await window.__marbling!.runRecipe([
+        {
+          type: 'config',
+          patch: { preset: 'rayleigh-taylor', bcX: 'walled', bcY: 'walled', buoyancy: 3.4 },
+        },
+        { type: 'preset', name: 'rayleigh-taylor', keepBoundaries: true },
+      ]);
+      const cfgBothPresetAndBuoy = window.__marbling!.getConfig();
+
+      // 5. Orthogonality: explicit buoyancy before preset WITHOUT keepBoundaries keeps explicit buoyancy
+      // while applying preset default boundaries (periodic/walled for rayleigh-taylor).
+      await window.__marbling!.setConfig({ bcX: 'walled', bcY: 'walled' });
+      await window.__marbling!.runRecipe([
+        { type: 'config', patch: { buoyancy: 2.7 } },
+        { type: 'preset', name: 'rayleigh-taylor' },
+      ]);
+      const cfgDefaultBcExplicitBuoy = window.__marbling!.getConfig();
+
+      // 6. Multi-phase recipe: explicit buoyancy before a step does NOT leak past step() into a later preset.
+      await window.__marbling!.runRecipe([
+        { type: 'preset', name: 'swirl' },
+        { type: 'config', patch: { buoyancy: 0 } },
+        { type: 'step', count: 2 },
+        { type: 'config', patch: { bcX: 'walled', bcY: 'walled' } },
+        { type: 'preset', name: 'rayleigh-taylor', keepBoundaries: true },
+      ]);
+      const cfgMultiPhaseRt = window.__marbling!.getConfig();
+
+      await window.__marbling!.runRecipe([
+        { type: 'preset', name: 'rayleigh-taylor' },
+        { type: 'config', patch: { buoyancy: 3.0 } },
+        { type: 'step', count: 2 },
+        { type: 'preset', name: 'swirl', keepBoundaries: true },
+      ]);
+      const cfgMultiPhaseSwirl = window.__marbling!.getConfig();
+
+      // 7. Validation rejects non-boolean preset.keepBuoyancy
+      let rejectedBadKeepBuoyancy = false;
+      try {
+        await window.__marbling!.applyOp({
+          type: 'preset',
+          name: 'rayleigh-taylor',
+          keepBuoyancy: 'yes' as unknown as boolean,
+        });
+      } catch {
+        rejectedBadKeepBuoyancy = true;
+      }
+
+      return {
+        mRt,
+        cfgRt,
+        cfgSwirl,
+        exportedPresetOp: exported[1],
+        cfgExportReplayApplyOp,
+        mLegacyZero,
+        cfgLegacyZero,
+        cfgBothPresetAndBuoy,
+        cfgDefaultBcExplicitBuoy,
+        cfgMultiPhaseRt,
+        cfgMultiPhaseSwirl,
+        rejectedBadKeepBuoyancy,
+      };
+    });
+
+    expect(res.cfgRt.bcX).toBe('walled');
+    expect(res.cfgRt.bcY).toBe('walled');
+    expect(res.cfgRt.buoyancy).toBeCloseTo(1.8, 5);
+    expect(res.mRt.nanCount).toBe(0);
+    expect(res.mRt.kineticEnergy).toBeGreaterThan(1e-4);
+
+    expect(res.cfgSwirl.bcX).toBe('walled');
+    expect(res.cfgSwirl.bcY).toBe('walled');
+    expect(res.cfgSwirl.buoyancy).toBe(0);
+
+    expect(res.exportedPresetOp).toEqual({
+      type: 'preset',
+      name: 'rayleigh-taylor',
+      keepBoundaries: true,
+      keepBuoyancy: true,
+    });
+    expect(res.cfgExportReplayApplyOp.preset).toBe('rayleigh-taylor');
+    expect(res.cfgExportReplayApplyOp.bcX).toBe('walled');
+    expect(res.cfgExportReplayApplyOp.bcY).toBe('walled');
+    expect(res.cfgExportReplayApplyOp.buoyancy).toBeCloseTo(3.2, 5);
+
+    expect(res.cfgLegacyZero.buoyancy).toBe(0);
+    expect(res.mLegacyZero.kineticEnergy).toBe(0);
+    expect(res.cfgBothPresetAndBuoy.buoyancy).toBeCloseTo(3.4, 5);
+
+    expect(res.cfgDefaultBcExplicitBuoy.bcX).toBe('periodic');
+    expect(res.cfgDefaultBcExplicitBuoy.bcY).toBe('walled');
+    expect(res.cfgDefaultBcExplicitBuoy.buoyancy).toBeCloseTo(2.7, 5);
+
+    expect(res.cfgMultiPhaseRt.bcX).toBe('walled');
+    expect(res.cfgMultiPhaseRt.bcY).toBe('walled');
+    expect(res.cfgMultiPhaseRt.buoyancy).toBeCloseTo(1.8, 5);
+    expect(res.cfgMultiPhaseSwirl.buoyancy).toBe(0);
+
+    expect(res.rejectedBadKeepBuoyancy).toBe(true);
+
+    expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

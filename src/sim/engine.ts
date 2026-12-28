@@ -285,6 +285,9 @@ function validateRecipeOp(op: RecipeOp): void {
       if (op.keepBoundaries !== undefined && typeof op.keepBoundaries !== 'boolean') {
         throw new Error(`Invalid preset.keepBoundaries "${String(op.keepBoundaries)}". Expected a boolean.`);
       }
+      if (op.keepBuoyancy !== undefined && typeof op.keepBuoyancy !== 'boolean') {
+        throw new Error(`Invalid preset.keepBuoyancy "${String(op.keepBuoyancy)}". Expected a boolean.`);
+      }
       return;
     default: {
       const badType = (op as { type?: unknown }).type;
@@ -652,7 +655,7 @@ export class SimulationEngine {
     }
     return [
       { type: 'config', patch },
-      { type: 'preset', name, keepBoundaries: true },
+      { type: 'preset', name, keepBoundaries: true, keepBuoyancy: true },
     ];
   }
 
@@ -886,14 +889,22 @@ export class SimulationEngine {
     target.write(new Uint8Array(this.interactData));
   }
 
-  async loadPreset(name: PresetName, record = true, applyDefaults = true): Promise<void> {
-    return this.runExclusive(() => this.loadPresetUnlocked(name, record, applyDefaults));
+  async loadPreset(
+    name: PresetName,
+    record = true,
+    applyBoundaryDefaults = true,
+    applyBuoyancyDefault = applyBoundaryDefaults,
+  ): Promise<void> {
+    return this.runExclusive(() =>
+      this.loadPresetUnlocked(name, record, applyBoundaryDefaults, applyBuoyancyDefault),
+    );
   }
 
   private async loadPresetUnlocked(
     name: PresetName,
     record: boolean,
-    applyDefaults: boolean,
+    applyBoundaryDefaults: boolean,
+    applyBuoyancyDefault = applyBoundaryDefaults,
   ): Promise<void> {
     if (!isValidPreset(name)) {
       throw new Error(`Invalid preset "${String(name)}". Expected one of: ${VALID_PRESETS.join(', ')}`);
@@ -903,10 +914,12 @@ export class SimulationEngine {
     this.pendingObstacleFinalize = false;
     this.pendingVelWindowReset = false;
 
-    if (applyDefaults) {
+    if (applyBoundaryDefaults) {
       const defaults = getDefaultBoundaryModes(name);
       this.config.bcX = defaults.bcX;
       this.config.bcY = defaults.bcY;
+    }
+    if (applyBuoyancyDefault) {
       this.config.buoyancy = getDefaultPresetBuoyancy(name);
     }
 
@@ -1520,9 +1533,11 @@ export class SimulationEngine {
     }
 
     let i = 0;
+    let explicitBuoyancy = false;
     while (i < ops.length) {
       const op = ops[i];
       if (op.type === 'stir') {
+        explicitBuoyancy = false;
         if (this.pendingObstacleFinalize) {
           await this.finalizeObstacleUnlocked();
         }
@@ -1553,6 +1568,7 @@ export class SimulationEngine {
       }
 
       if (op.type === 'splat-dye') {
+        explicitBuoyancy = false;
         if (this.pendingObstacleFinalize) {
           await this.finalizeObstacleUnlocked();
         }
@@ -1569,6 +1585,7 @@ export class SimulationEngine {
       }
 
       if (op.type === 'set-obstacle') {
+        explicitBuoyancy = false;
         const targetSolid = op.solid;
         const runStart = i;
         while (
@@ -1596,7 +1613,9 @@ export class SimulationEngine {
         continue;
       }
 
-      await this.applyOpUnlocked(op, record);
+      const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
+      await this.applyOpUnlocked(op, record, preserveBuoyancy);
+      explicitBuoyancy = this.nextExplicitBuoyancy(explicitBuoyancy, op);
       i++;
     }
     if (ops.length > 0) {
@@ -1604,7 +1623,25 @@ export class SimulationEngine {
     }
   }
 
-  private async applyOpUnlocked(op: RecipeOp, record: boolean): Promise<void> {
+  /**
+   * Tracks whether consecutive `config` ops immediately preceding a `preset` op explicitly
+   * configured `buoyancy`. Any non-`config` op (or a `config` preset switch without buoyancy)
+   * clears the flag so buoyancy never leaks across multi-phase recipes.
+   */
+  private nextExplicitBuoyancy(prev: boolean, op: RecipeOp): boolean {
+    if (op.type === 'config') {
+      if (op.patch.buoyancy !== undefined) return true;
+      if (op.patch.preset !== undefined) return false;
+      return prev;
+    }
+    return false;
+  }
+
+  private async applyOpUnlocked(
+    op: RecipeOp,
+    record: boolean,
+    preserveBuoyancyOnPreset = false,
+  ): Promise<void> {
     validateRecipeOp(op);
 
     if (
@@ -1678,7 +1715,8 @@ export class SimulationEngine {
       }
 
       case 'preset': {
-        await this.loadPresetUnlocked(op.name, record, !op.keepBoundaries);
+        const keepBuoyancy = op.keepBuoyancy ?? preserveBuoyancyOnPreset;
+        await this.loadPresetUnlocked(op.name, record, !op.keepBoundaries, !keepBuoyancy);
         return;
       }
     }
@@ -1705,8 +1743,11 @@ export class SimulationEngine {
       for (const op of ops) {
         validateRecipeOp(op);
       }
+      let explicitBuoyancy = false;
       for (const op of ops) {
-        await this.applyOpUnlocked(op, true);
+        const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
+        await this.applyOpUnlocked(op, true, preserveBuoyancy);
+        explicitBuoyancy = this.nextExplicitBuoyancy(explicitBuoyancy, op);
       }
       if (this.pendingObstacleFinalize) {
         await this.finalizeObstacleUnlocked();
