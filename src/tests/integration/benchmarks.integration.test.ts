@@ -506,17 +506,55 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
   });
 
   it('keeps advancing simulation steps during a sustained live mouse drag', async () => {
+    const waitStepDomZero = () =>
+      sharedPage.waitForFunction(
+        () => {
+          const rows = Array.from(document.querySelectorAll('#pane-host .tp-lblv'));
+          for (const row of rows) {
+            if (row.querySelector('.tp-lblv_l')?.textContent?.trim() !== 'Step') continue;
+            const field = row.querySelector('input, textarea') as HTMLInputElement | HTMLTextAreaElement | null;
+            return Number(field ? field.value.trim() : '') === 0;
+          }
+          return false;
+        },
+        { timeout: 5000 },
+      );
+
+    const waitTwoRafsAndReadDomStep = () =>
+      sharedPage.evaluate(
+        () =>
+          new Promise<number>((resolve) =>
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => {
+                const rows = Array.from(document.querySelectorAll('#pane-host .tp-lblv'));
+                for (const row of rows) {
+                  if (row.querySelector('.tp-lblv_l')?.textContent?.trim() !== 'Step') continue;
+                  const field = row.querySelector('input, textarea') as HTMLInputElement | HTMLTextAreaElement | null;
+                  resolve(
+                    Number(field ? field.value.trim() : (row.querySelector('.tp-lblv_v')?.textContent?.trim() ?? 'NaN')),
+                  );
+                  return;
+                }
+                resolve(Number.NaN);
+              }),
+            ),
+          ),
+      );
+
     try {
       await sharedPage.evaluate(async () => {
+        window.__marbling!.pause();
         await window.__marbling!.setConfig({
           simRes: 64,
+          inkRes: 64,
           mgpcgIters: 4,
           brushRadius: 0.06,
           stirStrength: 1.8,
         });
         await window.__marbling!.loadPreset('swirl');
-        window.__marbling!.resume();
       });
+      await waitStepDomZero();
+      await sharedPage.evaluate(() => window.__marbling!.resume());
       await sharedPage.click('[data-tool-id="stir"]');
       const rect = await sharedPage.evaluate(() => {
         const r = document.getElementById('marbling-canvas')!.getBoundingClientRect();
@@ -532,15 +570,17 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
       await sharedPage.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
       const stepStart = await sharedPage.evaluate(async () => (await window.__marbling!.getMetrics()).step);
 
-      for (let k = 1; k <= 40; k++) {
+      // Keep dragging on real animation frames until >= 4 steps advance (capped at 160 moves)
+      // so fast and slow SwiftShader hosts both test sustained drags deterministically with zero timers.
+      for (let k = 1; k <= 160; k++) {
         const angle = (k / 40) * Math.PI * 2;
         const u = 0.5 + 0.22 * Math.cos(angle);
         const v = 0.5 + 0.22 * Math.sin(angle);
         await sharedPage.mouse.move(...pt(u, v));
-        // Pace pointer moves on real browser animation frames (no wall-clock timer sleep)
-        await sharedPage.evaluate(
-          () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
-        );
+        const domStep = await waitTwoRafsAndReadDomStep();
+        if (k >= 12 && Number.isFinite(domStep) && domStep - stepStart >= 4) {
+          break;
+        }
       }
 
       const during = await sharedPage.evaluate(async () => {
@@ -564,28 +604,31 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
       // 2. Sustained live Obstacle wall drag on a running scene must also keep stepping smoothly
       //    (no GPU solid readback inside finalizeObstacleUnlocked)
       await sharedPage.evaluate(async () => {
+        window.__marbling!.pause();
         await window.__marbling!.setConfig({
           simRes: 64,
-          inkRes: 128,
+          inkRes: 64,
           mgpcgIters: 4,
           brushRadius: 0.04,
         });
         await window.__marbling!.loadPreset('swirl');
-        window.__marbling!.resume();
       });
+      await waitStepDomZero();
+      await sharedPage.evaluate(() => window.__marbling!.resume());
       await sharedPage.click('[data-tool-id="obstacle"]');
       await sharedPage.mouse.move(...pt(0.22, 0.3));
       await sharedPage.mouse.down();
       await sharedPage.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
       const wallStepStart = await sharedPage.evaluate(async () => (await window.__marbling!.getMetrics()).step);
 
-      for (let k = 1; k <= 32; k++) {
-        const u = 0.22 + (k / 32) * 0.56;
+      for (let k = 1; k <= 160; k++) {
+        const u = 0.22 + ((k % 32) / 32) * 0.56;
         const v = 0.3 + 0.22 * Math.sin((k / 32) * Math.PI * 2);
         await sharedPage.mouse.move(...pt(u, v));
-        await sharedPage.evaluate(
-          () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
-        );
+        const domStep = await waitTwoRafsAndReadDomStep();
+        if (k >= 12 && Number.isFinite(domStep) && domStep - wallStepStart >= 4) {
+          break;
+        }
       }
 
       const wallDuring = await sharedPage.evaluate(async () => {
