@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeCombPreviewTines,
   computeWheelZoomFactor,
   mapCanvasPointToTray,
   mapCanvasStrokeToTray,
   mapCanvasStrokeToTraySegments,
+  mapCombPassForDomain,
 } from '../ui/viewport';
 
 describe('viewport 2x2 tiled coordinate mapping', () => {
@@ -96,5 +98,76 @@ describe('viewport 2x2 tiled coordinate mapping', () => {
     expect(computeWheelZoomFactor(-3, 1)).toBeGreaterThan(1.05);
     expect(computeWheelZoomFactor(0, 0)).toBe(1.0);
     expect(computeWheelZoomFactor(Number.NaN, 0)).toBe(1.0);
+  });
+
+  it('computes symmetric multi-tine comb preview positions perpendicular to drag direction', () => {
+    // Default horizontal drag (+X): tines array vertically along Y
+    const horiz = computeCombPreviewTines(5, 20, 4, 1, 0);
+    expect(horiz).toHaveLength(5);
+    expect(horiz[0]).toEqual({ x: 0, y: -40, r: 4 });
+    expect(horiz[2]).toEqual({ x: 0, y: 0, r: 4 });
+    expect(horiz[4]).toEqual({ x: 0, y: 40, r: 4 });
+
+    // Vertical drag in screen coords (+Y downward): perpendicular rake arrays along X
+    const vert = computeCombPreviewTines(3, 30, 5, 0, 1);
+    expect(vert).toHaveLength(3);
+    expect(vert[0].y).toBeCloseTo(0, 6);
+    expect(vert[1].x).toBeCloseTo(0, 6);
+    expect(Math.abs(vert[0].x)).toBeCloseTo(30, 6);
+    expect(vert[2].x).toBeCloseTo(-vert[0].x, 6);
+
+    // Degenerate zero direction falls back cleanly to vertical rake
+    const fallback = computeCombPreviewTines(3, 15, 3, 0, 0);
+    expect(fallback).toHaveLength(3);
+    expect(fallback[0].x).toBeCloseTo(0, 6);
+    expect(fallback[0].y).toBeCloseTo(-15, 6);
+  });
+
+  it('splits and clips interactive comb passes across 2x2 tile seams on walled/inflow axes and clips out-of-bounds single-tile tines', () => {
+    const crossSeam = {
+      strokes: [
+        {
+          points: [
+            [0.6, 0.5],
+            [1.4, 0.5],
+          ] as [number, number][],
+          radius: 0.012,
+        },
+      ],
+    };
+
+    // Periodic domain passes through unchanged
+    expect(mapCombPassForDomain(crossSeam, true, 'periodic', 'periodic')).toBe(crossSeam);
+
+    // 2x2 walled/inflow splits cleanly into [0.6 -> 1.0] and [0.0 -> 0.4] inside [0, 1]
+    for (const bcX of ['walled', 'inflow'] as const) {
+      const tiled = mapCombPassForDomain(crossSeam, true, bcX, 'walled');
+      expect(tiled).not.toBeNull();
+      expect(tiled!.strokes).toHaveLength(2);
+      expect(tiled!.strokes[0].points[0][0]).toBeCloseTo(0.6, 6);
+      expect(tiled!.strokes[0].points[1][0]).toBeCloseTo(1.0, 6);
+      expect(tiled!.strokes[1].points[0][0]).toBeCloseTo(0.0, 6);
+      expect(tiled!.strokes[1].points[1][0]).toBeCloseTo(0.4, 6);
+    }
+
+    // Single-tile mode clips out-of-bounds segment to [0.6 -> 1.0] without generating a phantom tile-1 copy
+    const single = mapCombPassForDomain(crossSeam, false, 'inflow', 'walled');
+    expect(single).not.toBeNull();
+    expect(single!.strokes).toHaveLength(1);
+    expect(single!.strokes[0].points[0][0]).toBeCloseTo(0.6, 6);
+    expect(single!.strokes[0].points[1][0]).toBeCloseTo(1.0, 6);
+
+    // Multi-tine rake straddling y = 1.0 in 2x2 walled mode wraps outer tine into [0, 1]
+    const straddleY = {
+      strokes: [
+        { points: [[0.2, 0.94], [0.8, 0.94]] as [number, number][], radius: 0.01 },
+        { points: [[0.2, 1.06], [0.8, 1.06]] as [number, number][], radius: 0.01 },
+      ],
+    };
+    const wrappedY = mapCombPassForDomain(straddleY, true, 'walled', 'walled');
+    expect(wrappedY).not.toBeNull();
+    expect(wrappedY!.strokes).toHaveLength(2);
+    expect(wrappedY!.strokes[0].points[0][1]).toBeCloseTo(0.94, 6);
+    expect(wrappedY!.strokes[1].points[0][1]).toBeCloseTo(0.06, 6);
   });
 });

@@ -1,9 +1,11 @@
 import { Pane } from 'tweakpane';
 import type { SimulationEngine } from '../sim/engine';
 import { clonePigments, type SimConfig, type SimMetrics } from '../sim/types';
+import { exportPngFile, exportRecipeFile, promptTextFile } from './export';
 
 export interface PaneController {
   syncFromEngine(): void;
+  syncUndoState(): void;
   updateDiagnostics(metrics: SimMetrics): void;
   dispose(): void;
 }
@@ -11,6 +13,7 @@ export interface PaneController {
 export function createControlPane(
   container: HTMLElement,
   engine: SimulationEngine,
+  onNotice?: (message: string) => void,
 ): PaneController {
   const pane = new Pane({
     container,
@@ -26,6 +29,9 @@ export function createControlPane(
     opacity: state.pigments[0]?.opacity ?? 0.65,
     density: state.pigments[0]?.density ?? 0.0,
     surfactant: state.pigments[0]?.surfactant ?? 1.0,
+  };
+  const historyUi = {
+    undoDepth: `${engine.getUndoDepth()}/${engine.getUndoCapacity()}`,
   };
   const diag = {
     step: 0,
@@ -142,8 +148,120 @@ export function createControlPane(
     .addBinding(state, 'inflowSpeed', { label: 'Inflow U', min: 0, max: 2.0, step: 0.05 })
     .on('change', (ev) => applyPatch({ inflowSpeed: ev.value }));
 
+  // --- Combing, Patterns & Curl Noise ---
+  const combFolder = pane.addFolder({ title: 'Combing & Patterns', expanded: true });
+  combFolder
+    .addBinding(state, 'combMode', {
+      label: 'Comb Mode',
+      options: {
+        'Analytic (Mixwell RDF)': 'analytic',
+        'Hybrid (RDF + Wake)': 'hybrid',
+        'Physical (Moving Tines)': 'physical',
+      },
+    })
+    .on('change', (ev) => applyPatch({ combMode: ev.value }));
+
+  combFolder
+    .addBinding(state, 'combTines', { label: 'Tines', min: 1, max: 32, step: 1 })
+    .on('change', (ev) => applyPatch({ combTines: ev.value }));
+
+  combFolder
+    .addBinding(state, 'combSpacing', { label: 'Tine Spacing', min: 0.01, max: 0.2, step: 0.005 })
+    .on('change', (ev) => applyPatch({ combSpacing: ev.value }));
+
+  combFolder
+    .addBinding(state, 'combTineRadius', { label: 'Tine Radius', min: 0.002, max: 0.05, step: 0.001 })
+    .on('change', (ev) => applyPatch({ combTineRadius: ev.value }));
+
+  combFolder
+    .addBinding(state, 'combTineWidthScale', { label: 'Width Scale', min: 0.2, max: 3.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ combTineWidthScale: ev.value }));
+
+  combFolder
+    .addBinding(state, 'combWakeStrength', { label: 'Wake Force', min: 0, max: 4.0, step: 0.1 })
+    .on('change', (ev) => applyPatch({ combWakeStrength: ev.value }));
+
+  combFolder
+    .addBinding(state, 'combPattern', {
+      label: 'Pattern',
+      options: {
+        'Bouquet (Nonpareil)': 'bouquet',
+        'Two-Way Bouquet': 'bouquet2way',
+        Birdwing: 'birdwing',
+        'Two-Way Birdwing': 'birdwing2way',
+        'Dovetail (Chevron)': 'dovetail',
+        Chrysanthemum: 'chrysanthemum',
+        'Spiked (Star)': 'spiked',
+        'Brushed (Fine)': 'brushed',
+      },
+    })
+    .on('change', (ev) => applyPatch({ combPattern: ev.value }));
+
+  combFolder.addButton({ title: 'Apply Pattern' }).on('click', () => {
+    void engine
+      .applyCombPattern(state.combPattern)
+      .then(() => {
+        engine.render();
+        syncFromEngine();
+      })
+      .catch((err) => {
+        onNotice?.(`Pattern failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  });
+
+  combFolder.addButton({ title: 'Import SVG file' }).on('click', () => {
+    promptTextFile(
+      '.svg,image/svg+xml',
+      async (svgText, filename) => {
+        const passes = await engine.importSvgPattern(svgText);
+        engine.render();
+        syncFromEngine();
+        onNotice?.(
+          `Applied ${filename} (${passes.length} ${passes.length === 1 ? 'pass' : 'passes'}).`,
+        );
+      },
+      (err) => {
+        onNotice?.(`SVG import failed: ${err instanceof Error ? err.message : String(err)}`);
+      },
+    );
+  });
+
+  combFolder.addButton({ title: 'Reset marbling' }).on('click', () => {
+    void engine
+      .resetMarbling()
+      .then(() => {
+        engine.render();
+        syncFromEngine();
+      })
+      .catch((err) => {
+        onNotice?.(`Reset failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  });
+
+  combFolder.addBlade({ view: 'separator' });
+
+  combFolder
+    .addBinding(state, 'curlNoiseScale', { label: 'Noise Scale', min: 1, max: 16, step: 1 })
+    .on('change', (ev) => applyPatch({ curlNoiseScale: ev.value }));
+
+  combFolder
+    .addBinding(state, 'curlNoiseStrength', { label: 'Noise Force', min: 0, max: 3.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ curlNoiseStrength: ev.value }));
+
+  combFolder.addButton({ title: 'Distort (D)' }).on('click', () => {
+    void engine
+      .applyCurlNoise({ steps: engine.isPaused() ? 2 : 0 })
+      .then(() => {
+        engine.render();
+        syncFromEngine();
+      })
+      .catch((err) => {
+        onNotice?.(`Curl noise failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  });
+
   // --- Ink Drops & Suminagashi ---
-  const dropFolder = pane.addFolder({ title: 'Ink Drops & Suminagashi', expanded: true });
+  const dropFolder = pane.addFolder({ title: 'Ink Drops & Suminagashi', expanded: false });
   dropFolder
     .addBinding(state, 'dropMode', {
       label: 'Drop Mode',
@@ -354,7 +472,7 @@ export function createControlPane(
     void engine.applyOp({ type: 'clear-obstacles' }).then(() => engine.render());
   });
 
-  // --- Display ---
+  // --- Display, Export & History ---
   const viewFolder = pane.addFolder({ title: 'Display & Export', expanded: true });
   viewFolder
     .addBinding(state, 'viewMode', {
@@ -389,13 +507,72 @@ export function createControlPane(
     .addBinding(state, 'tiledPreview', { label: '2×2 Tiled' })
     .on('change', (ev) => applyPatch({ tiledPreview: ev.value }));
 
-  viewFolder.addButton({ title: 'Save PNG' }).on('click', () => {
-    void engine.capturePNG({ size: Math.max(1024, engine.getConfig().inkRes) }).then((url) => {
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `marbling-${engine.getConfig().preset}-${Date.now()}.png`;
-      a.click();
+  viewFolder
+    .addBinding(state, 'exportDpi', {
+      label: 'Export DPI',
+      options: {
+        '72 DPI': 72,
+        '150 DPI': 150,
+        '300 DPI (Print)': 300,
+        '600 DPI': 600,
+      },
+    })
+    .on('change', (ev) => applyPatch({ exportDpi: ev.value }));
+
+  viewFolder.addButton({ title: 'Export PNG' }).on('click', () => {
+    void exportPngFile(engine, { tiled: false }).catch((err) => {
+      onNotice?.(`PNG export failed: ${err instanceof Error ? err.message : String(err)}`);
     });
+  });
+
+  viewFolder.addButton({ title: 'Export 2×2 PNG' }).on('click', () => {
+    void exportPngFile(engine, { tiled: true }).catch((err) => {
+      onNotice?.(`2×2 PNG export failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  });
+
+  viewFolder.addButton({ title: 'Export Recipe JSON' }).on('click', () => {
+    try {
+      exportRecipeFile(engine);
+    } catch (err) {
+      onNotice?.(`Recipe export failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  viewFolder.addButton({ title: 'Import Recipe JSON' }).on('click', () => {
+    promptTextFile(
+      '.json,application/json',
+      async (jsonText, filename) => {
+        await engine.importRecipeJson(jsonText);
+        engine.render();
+        syncFromEngine();
+        onNotice?.(`Loaded recipe ${filename}.`);
+      },
+      (err) => {
+        onNotice?.(`Recipe import failed: ${err instanceof Error ? err.message : String(err)}`);
+      },
+    );
+  });
+
+  const undoDepthBinding = viewFolder.addBinding(historyUi, 'undoDepth', {
+    label: 'Undo Stack',
+    readonly: true,
+  });
+
+  const undoPaneBtn = viewFolder.addButton({ title: 'Undo (Ctrl+Z)' });
+  undoPaneBtn.disabled = !engine.canUndo();
+  undoPaneBtn.on('click', () => {
+    void engine
+      .undo()
+      .then((restored) => {
+        if (restored) {
+          engine.render();
+          syncFromEngine();
+        }
+      })
+      .catch((err) => {
+        onNotice?.(`Undo failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
   });
 
   // --- Diagnostics ---
@@ -411,12 +588,32 @@ export function createControlPane(
   diagFolder.addBinding(diag, 'reinitTiles', { label: 'Reinit Tiles', readonly: true });
   diagFolder.addBinding(diag, 'nans', { label: 'NaN/Inf', readonly: true, format: (v) => v.toFixed(0) });
 
-  const syncFromEngine = () => {
+  const withSyncing = (fn: () => void) => {
+    const prev = syncing;
     syncing = true;
-    Object.assign(state, engine.getConfig());
-    syncPaletteEditFromState();
-    pane.refresh();
-    syncing = false;
+    try {
+      fn();
+    } finally {
+      syncing = prev;
+    }
+  };
+
+  const syncUndoState = () => {
+    historyUi.undoDepth = `${engine.getUndoDepth()}/${engine.getUndoCapacity()}`;
+    undoPaneBtn.disabled = !engine.canUndo();
+    withSyncing(() => {
+      undoDepthBinding.refresh();
+    });
+  };
+
+  const syncFromEngine = () => {
+    withSyncing(() => {
+      Object.assign(state, engine.getConfig());
+      syncPaletteEditFromState();
+      historyUi.undoDepth = `${engine.getUndoDepth()}/${engine.getUndoCapacity()}`;
+      undoPaneBtn.disabled = !engine.canUndo();
+      pane.refresh();
+    });
   };
 
   const updateDiagnostics = (m: SimMetrics) => {
@@ -432,13 +629,14 @@ export function createControlPane(
     diag.reinits = m.inkReinitCount;
     diag.reinitTiles = `${m.lastReinitTiles}/${totalTiles}`;
     diag.nans = m.nanCount;
-    syncing = true;
-    diagFolder.refresh();
-    syncing = false;
+    withSyncing(() => {
+      diagFolder.refresh();
+    });
   };
 
   return {
     syncFromEngine,
+    syncUndoState,
     updateDiagnostics,
     dispose: () => pane.dispose(),
   };

@@ -676,6 +676,78 @@ export function buildInteractiveCombPass(
   return pass;
 }
 
+const MAX_INTERACTIVE_COMB_POINTS = 128;
+
+/**
+ * Constructs a simultaneous multi-tine `CombPass` along a dragged polyline, offsetting each tine
+ * as a rigid rake perpendicular to the stroke chord so curved sweeps never self-intersect.
+ * Returns `null` when the polyline is shorter than `1e-4` tray units.
+ */
+export function buildInteractiveCombPolylinePass(
+  rawPoints: readonly [number, number][],
+  tineCount: number,
+  spacing: number,
+  radius: number,
+  speed = 1.0,
+  mode?: CombMode,
+): CombPass | null {
+  if (rawPoints.length < 2) return null;
+
+  const filtered: [number, number][] = [];
+  let totalLen = 0;
+  for (const pt of rawPoints) {
+    if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+    if (filtered.length === 0) {
+      filtered.push([pt[0], pt[1]]);
+      continue;
+    }
+    const prev = filtered[filtered.length - 1];
+    const d = Math.hypot(pt[0] - prev[0], pt[1] - prev[1]);
+    if (d >= 1e-4) {
+      filtered.push([pt[0], pt[1]]);
+      totalLen += d;
+    }
+  }
+  if (filtered.length < 2 || totalLen < 1e-4) return null;
+
+  // Decimate uniformly if the drag accumulated more than MAX_INTERACTIVE_COMB_POINTS vertices
+  let path = filtered;
+  if (filtered.length > MAX_INTERACTIVE_COMB_POINTS) {
+    path = [];
+    const lastIdx = filtered.length - 1;
+    for (let i = 0; i < MAX_INTERACTIVE_COMB_POINTS; i++) {
+      const idx = Math.round((i / (MAX_INTERACTIVE_COMB_POINTS - 1)) * lastIdx);
+      path.push(filtered[idx]);
+    }
+  }
+
+  // Rigid comb bar orientation: perpendicular to overall chord (fallback to first segment if closed loop)
+  const first = path[0];
+  const last = path[path.length - 1];
+  let dx = last[0] - first[0];
+  let dy = last[1] - first[1];
+  let chordLen = Math.hypot(dx, dy);
+  if (chordLen <= 1e-4) {
+    dx = path[1][0] - first[0];
+    dy = path[1][1] - first[1];
+    chordLen = Math.hypot(dx, dy);
+  }
+  const nx = chordLen > 1e-8 ? -dy / chordLen : 0;
+  const ny = chordLen > 1e-8 ? dx / chordLen : 1;
+
+  const offsets = getCombTineOffsets(tineCount, spacing);
+  const clampedRadius = Math.max(radius, 1e-4);
+  const strokes: CombStroke[] = offsets.map((off) => ({
+    points: path.map(([px, py]): [number, number] => [px + nx * off, py + ny * off]),
+    radius: clampedRadius,
+    speed,
+  }));
+
+  const pass: CombPass = { strokes, speed };
+  if (mode !== undefined) pass.mode = mode;
+  return pass;
+}
+
 // ---------------------------------------------------------------------------
 // Divergence-Free 2D Curl Noise (Bridson et al., SIGGRAPH 2007)
 // ---------------------------------------------------------------------------

@@ -134,12 +134,13 @@ export class SimulationEngine {
   private readonly recipeLog = new RecipeLog();
   private configListeners = new Set<(cfg: SimConfig) => void>();
   private noticeListeners = new Set<(message: string) => void>();
+  private undoListeners = new Set<() => void>();
 
   private exclusiveChain: Promise<void> = Promise.resolve();
   private busyCount = 0;
   private pendingInteractiveOps: Array<
-    | { kind: 'op'; op: RecipeOp }
-    | { kind: 'undo-checkpoint' }
+    | { kind: 'op'; op: RecipeOp; autoPigmentCursor?: number }
+    | { kind: 'undo-checkpoint'; autoPigmentCursor?: number }
     | { kind: 'try-add-obstacle'; obstacle: ParametricObstacle }
     | { kind: 'remove-obstacle-at'; x: number; y: number }
   > = [];
@@ -317,10 +318,16 @@ export class SimulationEngine {
       };
       for (const item of items) {
         if (item.kind === 'op') {
-          opBatch.push(item.op);
+          if (item.autoPigmentCursor !== undefined) {
+            await flushOpBatch();
+            this.pushUndoSnapshotUnlocked(item.autoPigmentCursor);
+            await this.applyOpUnlocked(item.op, true, false, NO_EXPLICIT_PALETTE, false);
+          } else {
+            opBatch.push(item.op);
+          }
         } else if (item.kind === 'undo-checkpoint') {
           await flushOpBatch();
-          this.pushUndoSnapshotUnlocked();
+          this.pushUndoSnapshotUnlocked(item.autoPigmentCursor);
         } else if (item.kind === 'try-add-obstacle') {
           await flushOpBatch();
           const reason = this.diagnoseAddObstacle(item.obstacle);
@@ -373,9 +380,9 @@ export class SimulationEngine {
    * Queues a single GPU undo checkpoint in strict FIFO order (used on pointerdown for drag tools
    * so an entire multi-frame stir or dye stroke undoes in one step).
    */
-  enqueueInteractiveUndoCheckpoint(): void {
+  enqueueInteractiveUndoCheckpoint(autoPigmentCursor?: number): void {
     if (this.destroyed) return;
-    this.pendingInteractiveOps.push({ kind: 'undo-checkpoint' });
+    this.pendingInteractiveOps.push({ kind: 'undo-checkpoint', autoPigmentCursor });
     this.scheduleInteractiveFlush();
   }
 
@@ -385,10 +392,14 @@ export class SimulationEngine {
    * so reads, steps, or resets never cut in line ahead of a stroke, while GPU backpressure
    * waits outside the lock so interactive stepping never freezes during a drag.
    */
-  enqueueInteractiveOps(ops: RecipeOp[]): void {
+  enqueueInteractiveOps(ops: RecipeOp[], autoPigmentCursor?: number): void {
     if (ops.length === 0 || this.destroyed) return;
-    for (const op of ops) {
-      this.pendingInteractiveOps.push({ kind: 'op', op });
+    for (let i = 0; i < ops.length; i++) {
+      this.pendingInteractiveOps.push({
+        kind: 'op',
+        op: ops[i],
+        autoPigmentCursor: i === 0 ? autoPigmentCursor : undefined,
+      });
     }
     this.scheduleInteractiveFlush();
   }
@@ -461,6 +472,18 @@ export class SimulationEngine {
     }
   }
 
+  /** Subscribes to GPU undo stack depth changes (push, pop, clear, resize). */
+  onUndoChange(listener: () => void): () => void {
+    this.undoListeners.add(listener);
+    return () => this.undoListeners.delete(listener);
+  }
+
+  private emitUndoChange(): void {
+    for (const listener of this.undoListeners) {
+      listener();
+    }
+  }
+
   getObstacles(): ParametricObstacle[] {
     return cloneObstacles(this.obstacles);
   }
@@ -522,6 +545,10 @@ export class SimulationEngine {
 
   getCachedTotalInkVolume(): number {
     return this.uiPreviewInkVolume;
+  }
+
+  getAutoPigmentCursor(): number {
+    return this.autoPigmentCursor;
   }
 
   peekNextDropPigment(): number {
@@ -739,6 +766,11 @@ export class SimulationEngine {
     return this.undoHistory.depth;
   }
 
+  /** Returns current GPU snapshot undo stack capacity for active resolution. */
+  getUndoCapacity(): number {
+    return this.undoHistory.capacity;
+  }
+
   /** True when at least one GPU undo snapshot is available. */
   canUndo(): boolean {
     return this.undoHistory.canUndo;
@@ -846,11 +878,13 @@ export class SimulationEngine {
       } catch (err) {
         release(!submitted);
         throw err;
+      } finally {
+        this.emitUndoChange();
       }
     });
   }
 
-  private pushUndoSnapshotUnlocked(): void {
+  private pushUndoSnapshotUnlocked(autoPigmentCursorOverride?: number): void {
     const encoder = this.gpu.device.createCommandEncoder({ label: 'history:push-snapshot' });
     this.undoHistory.pushSnapshot(
       encoder,
@@ -863,7 +897,7 @@ export class SimulationEngine {
         stepCount: this.stepCount,
         simTime: this.simTime,
         recipeOps: this.recipeLog.export(),
-        autoPigmentCursor: this.autoPigmentCursor,
+        autoPigmentCursor: autoPigmentCursorOverride ?? this.autoPigmentCursor,
         paletteSeedCounter: this.paletteSeedCounter,
         stoneSeedCounter: this.stoneSeedCounter,
         curlNoiseSeedCounter: this.curlNoiseSeedCounter,
@@ -871,6 +905,7 @@ export class SimulationEngine {
       },
     );
     this.gpu.device.queue.submit([encoder.finish()]);
+    this.emitUndoChange();
   }
 
   exportRecipe(): RecipeOp[] {
@@ -952,6 +987,7 @@ export class SimulationEngine {
       await this.gpu.device.queue.onSubmittedWorkDone();
       this.flowMap.reallocateInk(this.config.inkRes);
       this.undoHistory.resetDimensions(this.config.simRes, this.config.inkRes);
+      this.emitUndoChange();
       this.renderer.clearCache();
       this.clearKernelBindCaches();
       await this.loadPresetUnlocked(this.config.preset, false, false, false, false);
@@ -1043,6 +1079,7 @@ export class SimulationEngine {
       this.flowMap.reallocateInk(newInkRes);
     }
     this.undoHistory.resetDimensions(newRes, newInkRes);
+    this.emitUndoChange();
 
     this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
     this.renderer.clearCache();
@@ -2409,6 +2446,7 @@ export class SimulationEngine {
       }
       // Always start a replayed/imported recipe with a clean undo stack regardless of resolution
       this.undoHistory.clear(false);
+      this.emitUndoChange();
       let explicitBuoyancy = false;
       let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
       for (const op of ops) {

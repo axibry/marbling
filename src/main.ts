@@ -85,27 +85,6 @@ async function bootstrap(): Promise<void> {
     await engine.step(urlState.steps);
   }
 
-  const viewport = new CanvasViewport(viewportEl, canvas, cursorRing, engine);
-  const pane = createControlPane(paneHost, engine);
-
-  const syncAllUi = () => {
-    pane.syncFromEngine();
-    toolbar.sync();
-    viewport.syncCursorRing();
-    updateHud();
-  };
-
-  const toolbar = createToolbar(toolbarHost, engine, viewport, syncAllUi);
-
-  const updateHud = () => {
-    if (!hudStatus) return;
-    const cfg = engine.getConfig();
-    const adapterTag = gpu.adapterInfo.isFallbackAdapter ? 'SW' : 'GPU';
-    const advTag = cfg.advectionMode === 'lfm' ? 'LFM' : 'SL';
-    const optTag = cfg.opticalMode === 'turbulent' ? 'SoftKM' : 'KM';
-    hudStatus.textContent = `${cfg.simRes}²/${cfg.inkRes}² · ${advTag} · ${optTag} · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
-  };
-
   const statusToast = document.getElementById('status-toast');
   let toastTimer: number | null = null;
   const showNotice = (message: string) => {
@@ -127,6 +106,27 @@ async function bootstrap(): Promise<void> {
     }, 3500);
   };
 
+  const viewport = new CanvasViewport(viewportEl, canvas, cursorRing, engine);
+  const pane = createControlPane(paneHost, engine, showNotice);
+
+  const syncAllUi = () => {
+    pane.syncFromEngine();
+    toolbar.sync();
+    viewport.syncCursorRing();
+    updateHud();
+  };
+
+  const toolbar = createToolbar(toolbarHost, engine, viewport, syncAllUi, showNotice);
+
+  const updateHud = () => {
+    if (!hudStatus) return;
+    const cfg = engine.getConfig();
+    const adapterTag = gpu.adapterInfo.isFallbackAdapter ? 'SW' : 'GPU';
+    const advTag = cfg.advectionMode === 'lfm' ? 'LFM' : 'SL';
+    const optTag = cfg.opticalMode === 'turbulent' ? 'SoftKM' : 'KM';
+    hudStatus.textContent = `${cfg.simRes}²/${cfg.inkRes}² · ${advTag} · ${optTag} · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
+  };
+
   engine.onNotice(showNotice);
 
   engine.onConfigChange(() => {
@@ -134,6 +134,11 @@ async function bootstrap(): Promise<void> {
     toolbar.sync();
     viewport.syncCursorRing();
     updateHud();
+  });
+
+  engine.onUndoChange(() => {
+    toolbar.sync();
+    pane.syncUndoState();
   });
 
   attachDebugApi(engine, syncAllUi);

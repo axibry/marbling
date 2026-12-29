@@ -33,6 +33,8 @@ export interface MarblingDebugApi {
   exportRecipe(): RecipeOp[];
   undo(): Promise<boolean>;
   getUndoDepth(): number;
+  getUndoCapacity(): number;
+  canUndo(): boolean;
   getMetrics(): Promise<SimMetrics>;
   readField(field: InspectableField, rect?: FieldRect): Promise<number[]>;
   setViewMode(mode: ViewMode): void;
@@ -151,6 +153,12 @@ export function attachDebugApi(
     },
     getUndoDepth() {
       return engine.getUndoDepth();
+    },
+    getUndoCapacity() {
+      return engine.getUndoCapacity();
+    },
+    canUndo() {
+      return engine.canUndo();
     },
     async getMetrics() {
       return engine.getMetrics();

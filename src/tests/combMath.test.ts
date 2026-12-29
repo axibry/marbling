@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildInteractiveCombPass,
+  buildInteractiveCombPolylinePass,
   evalCurlNoisePotential,
   evalCurlNoiseVelocity,
   evalMixwellBoundaryVel,
@@ -236,6 +237,40 @@ describe('Mixwell cylindrical-tine RDF math', () => {
       expect(pass.strokes[i].points[1][0]).toBeCloseTo(0.8, 6);
       expect(pass.strokes[i].points[0][1]).toBeCloseTo(0.5 + offsets[i], 6);
     }
+
+    // Curved polyline: rigid rake normal perpendicular to overall chord translates all tines congruently
+    const wave: [number, number][] = [
+      [0.1, 0.5],
+      [0.1, 0.5], // duplicate should be filtered
+      [0.3, 0.62],
+      [0.5, 0.38],
+      [0.7, 0.5],
+    ];
+    const curved = buildInteractiveCombPolylinePass(wave, 3, 0.06, 0.01, 1.0, 'hybrid');
+    expect(curved).not.toBeNull();
+    expect(curved!.mode).toBe('hybrid');
+    expect(curved!.strokes).toHaveLength(3);
+    for (let i = 0; i < 3; i++) {
+      expect(curved!.strokes[i].points).toHaveLength(4);
+      expect(curved!.strokes[i].points[0][0]).toBeCloseTo(0.1, 6);
+      expect(curved!.strokes[i].points[1][1]).toBeCloseTo(0.62 + (i - 1) * 0.06, 6);
+      expect(curved!.strokes[i].points[3][0]).toBeCloseTo(0.7, 6);
+    }
+
+    // Degenerate / tiny click returns null
+    expect(buildInteractiveCombPolylinePass([[0.5, 0.5]], 5, 0.05, 0.01)).toBeNull();
+    expect(buildInteractiveCombPolylinePass([[0.5, 0.5], [0.50001, 0.5]], 5, 0.05, 0.01)).toBeNull();
+
+    // Very dense polylines are decimated safely while preserving endpoints
+    const dense: [number, number][] = [];
+    for (let k = 0; k < 300; k++) {
+      dense.push([0.1 + (k / 299) * 0.8, 0.5 + 0.05 * Math.sin((k / 299) * Math.PI * 2)]);
+    }
+    const decimated = buildInteractiveCombPolylinePass(dense, 4, 0.04, 0.008);
+    expect(decimated).not.toBeNull();
+    expect(decimated!.strokes[0].points.length).toBeLessThanOrEqual(128);
+    expect(decimated!.strokes[0].points[0][0]).toBeCloseTo(0.1, 6);
+    expect(decimated!.strokes[0].points.at(-1)![0]).toBeCloseTo(0.9, 6);
   });
 });
 

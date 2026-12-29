@@ -1,6 +1,6 @@
 import type { SimulationEngine } from '../sim/engine';
 import type { ToolMode } from '../sim/types';
-import type { CanvasViewport } from './viewport';
+import { isTypingTarget, type CanvasViewport } from './viewport';
 
 export interface ToolbarController {
   sync(): void;
@@ -11,19 +11,28 @@ export function createToolbar(
   engine: SimulationEngine,
   viewport: CanvasViewport,
   onSync: () => void,
+  onNotice?: (message: string) => void,
 ): ToolbarController {
   const buttons = new Map<string, HTMLButtonElement>();
+
+  const reportError = (prefix: string, err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`${prefix}:`, err);
+    onNotice?.(`${prefix}: ${msg}`);
+  };
 
   const addButton = (
     id: string,
     label: string,
     kbd: string,
     onClick: () => void,
+    title?: string,
   ): HTMLButtonElement => {
     const btn = document.createElement('button');
     btn.className = 'tool-btn';
     btn.type = 'button';
     btn.dataset.toolId = id;
+    if (title) btn.title = title;
     btn.innerHTML = `<span>${label}</span><span class="tool-kbd">${kbd}</span>`;
     btn.addEventListener('click', () => {
       onClick();
@@ -45,11 +54,72 @@ export function createToolbar(
     sync();
   };
 
+  const triggerDistort = () => {
+    void engine
+      .applyCurlNoise({ steps: engine.isPaused() ? 2 : 0 })
+      .then(() => {
+        engine.render();
+        onSync();
+      })
+      .catch((err) => reportError('Curl noise failed', err));
+  };
+
+  const triggerUndo = () => {
+    // Always invoke engine.undo() without a synchronous canUndo() short-circuit so queued
+    // interactive strokes in pendingInteractiveOps drain first before checking stack depth.
+    void engine
+      .undo()
+      .then((restored) => {
+        if (restored) {
+          engine.render();
+          onSync();
+        }
+      })
+      .catch((err) => reportError('Undo failed', err));
+  };
+
+  const triggerStep = () => {
+    engine.pause();
+    void engine
+      .step(1)
+      .then(() => {
+        engine.render();
+        onSync();
+      })
+      .catch((err) => reportError('Step failed', err));
+  };
+
+  const triggerReset = () => {
+    void engine
+      .reset()
+      .then(() => {
+        engine.render();
+        onSync();
+      })
+      .catch((err) => reportError('Reset failed', err));
+  };
+
+  const triggerToggleTile = () => {
+    const cfg = engine.getConfig();
+    void engine
+      .setConfig({ tiledPreview: !cfg.tiledPreview })
+      .then(() => {
+        engine.render();
+        onSync();
+      })
+      .catch((err) => reportError('Tile toggle failed', err));
+  };
+
   addButton('stir', 'Stir', '1', () => selectTool('stir'));
   addButton('dye', 'Dye', '2', () => selectTool('dye'));
   addButton('obstacle', 'Obstacle', '3', () => selectTool('obstacle'));
   addButton('drop', 'Drop', '4', () => selectTool('drop'));
   addButton('suminagashi', 'Sumi', '5', () => selectTool('suminagashi'));
+  addButton('comb', 'Comb', '6', () => selectTool('comb'));
+  addSep();
+
+  addButton('distort', 'Distort', 'D', triggerDistort, 'Inject divergence-free 2D Curl Noise (D)');
+  const undoBtn = addButton('undo', 'Undo', '⌘Z', triggerUndo, 'Undo last action (Ctrl/Cmd+Z)');
   addSep();
 
   const pauseBtn = addButton('pause', 'Pause', 'P', () => {
@@ -58,38 +128,20 @@ export function createToolbar(
     onSync();
   });
 
-  addButton('step', 'Step', '.', () => {
-    engine.pause();
-    void engine.step(1).then(() => {
-      engine.render();
-      onSync();
-    });
-  });
-
-  addButton('reset', 'Reset', 'R', () => {
-    void engine.reset().then(() => {
-      engine.render();
-      onSync();
-    });
-  });
+  addButton('step', 'Step', '.', triggerStep);
+  addButton('reset', 'Reset', 'R', triggerReset);
 
   addSep();
 
-  const tileBtn = addButton('tile', '2×2', 'T', () => {
-    const cfg = engine.getConfig();
-    void engine.setConfig({ tiledPreview: !cfg.tiledPreview }).then(() => {
-      engine.render();
-      onSync();
-    });
-  });
-
+  const tileBtn = addButton('tile', '2×2', 'T', triggerToggleTile);
   addButton('fit', 'Fit', '0', () => viewport.resetCamera());
 
   const sync = () => {
     const activeTool = viewport.getTool();
-    for (const tool of ['stir', 'dye', 'obstacle', 'drop', 'suminagashi'] as const) {
+    for (const tool of ['stir', 'dye', 'obstacle', 'drop', 'suminagashi', 'comb'] as const) {
       buttons.get(tool)?.classList.toggle('active', activeTool === tool);
     }
+    undoBtn.disabled = !engine.canUndo();
     const paused = engine.isPaused();
     pauseBtn.innerHTML = `<span>${paused ? 'Run' : 'Pause'}</span><span class="tool-kbd">P</span>`;
     pauseBtn.classList.toggle('active', paused);
@@ -97,10 +149,15 @@ export function createToolbar(
   };
 
   window.addEventListener('keydown', (e) => {
-    if (e.target instanceof HTMLElement) {
-      const tag = e.target.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (isTypingTarget(e.target)) return;
+
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      triggerUndo();
+      return;
     }
+
+    if (e.target instanceof HTMLElement && e.target.tagName === 'SELECT') return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
 
     switch (e.key.toLowerCase()) {
@@ -119,32 +176,26 @@ export function createToolbar(
       case '5':
         selectTool('suminagashi');
         break;
+      case '6':
+        selectTool('comb');
+        break;
+      case 'd':
+        triggerDistort();
+        break;
       case 'p':
         if (engine.isPaused()) engine.resume();
         else engine.pause();
         onSync();
         break;
       case '.':
-        engine.pause();
-        void engine.step(1).then(() => {
-          engine.render();
-          onSync();
-        });
+        triggerStep();
         break;
       case 'r':
-        void engine.reset().then(() => {
-          engine.render();
-          onSync();
-        });
+        triggerReset();
         break;
-      case 't': {
-        const cfg = engine.getConfig();
-        void engine.setConfig({ tiledPreview: !cfg.tiledPreview }).then(() => {
-          engine.render();
-          onSync();
-        });
+      case 't':
+        triggerToggleTile();
         break;
-      }
       case '0':
         viewport.resetCamera();
         break;

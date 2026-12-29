@@ -73,7 +73,8 @@ body,
   border-radius: 0;
 }
 
-#cursor-ring .cursor-shape-svg {
+#cursor-ring .cursor-shape-svg,
+#cursor-ring .cursor-comb-svg {
   display: block;
   width: 100%;
   height: 100%;
@@ -163,7 +164,7 @@ body,
   align-items: center;
   gap: 6px;
   white-space: nowrap;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 
 .tool-btn:hover {
@@ -175,6 +176,16 @@ body,
   background: rgba(86, 182, 194, 0.18);
   border-color: rgba(86, 182, 194, 0.5);
   color: #dff8fb;
+}
+
+.tool-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.tool-btn:disabled:hover {
+  background: transparent;
+  color: var(--text-muted);
 }
 
 .tool-kbd {
@@ -268,6 +279,12 @@ body,
 
 #status-toast[hidden] {
   display: none;
+}
+
+@media (max-width: 1024px) {
+  #status-toast {
+    bottom: calc(max(12px, env(safe-area-inset-bottom)) + 96px);
+  }
 }
 
 @media (max-width: 720px) {
