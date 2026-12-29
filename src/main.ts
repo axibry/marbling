@@ -8,6 +8,7 @@ import type { SimConfig } from './sim/types';
 import { CanvasViewport } from './ui/viewport';
 import { createToolbar } from './ui/toolbar';
 import { createControlPane } from './ui/pane';
+import { createTimelineDrawer } from './ui/timeline';
 
 const WORKFLOW_RECIPE_OVERRIDE_KEYS = new Set<string>([...RECIPE_STATE_KEYS, 'bcX', 'bcY']);
 
@@ -52,9 +53,10 @@ async function bootstrap(): Promise<void> {
   const cursorRing = document.getElementById('cursor-ring');
   const toolbarHost = document.getElementById('toolbar');
   const paneHost = document.getElementById('pane-host');
+  const leftRailHost = document.getElementById('left-rail');
   const hudStatus = document.getElementById('hud-status');
 
-  if (!canvas || !viewportEl || !cursorRing || !toolbarHost || !paneHost) {
+  if (!canvas || !viewportEl || !cursorRing || !toolbarHost || !paneHost || !leftRailHost) {
     throw new Error('Missing required DOM elements.');
   }
 
@@ -152,14 +154,23 @@ async function bootstrap(): Promise<void> {
   const viewport = new CanvasViewport(viewportEl, canvas, cursorRing, engine);
   const pane = createControlPane(paneHost, engine, showNotice);
 
+  let toolbar: ReturnType<typeof createToolbar>;
+  const timeline = createTimelineDrawer(leftRailHost, engine, showNotice, () => {
+    toolbar?.sync();
+  });
+
   const syncAllUi = () => {
     pane.syncFromEngine();
+    timeline.sync();
     toolbar.sync();
     viewport.syncCursorRing();
     updateHud();
   };
 
-  const toolbar = createToolbar(toolbarHost, engine, viewport, syncAllUi, showNotice);
+  toolbar = createToolbar(toolbarHost, engine, viewport, syncAllUi, showNotice, {
+    onToggleTimeline: () => timeline.toggle(),
+    isTimelineOpen: () => timeline.isOpen(),
+  });
 
   const updateHud = () => {
     if (!hudStatus) return;
@@ -182,6 +193,10 @@ async function bootstrap(): Promise<void> {
   engine.onUndoChange(() => {
     toolbar.sync();
     pane.syncUndoState();
+  });
+
+  engine.onTimelineChange(() => {
+    timeline.sync();
   });
 
   attachDebugApi(engine, syncAllUi);

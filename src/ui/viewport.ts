@@ -798,7 +798,8 @@ export class CanvasViewport {
 
   private bindEvents(): void {
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && !isTypingTarget(e.target)) {
+      const inLeftRail = e.target instanceof HTMLElement && e.target.closest('#left-rail') !== null;
+      if (e.code === 'Space' && !isTypingTarget(e.target) && !inLeftRail) {
         // Prevent Space from activating a focused toolbar button or Tweakpane checkbox
         e.preventDefault();
         this.spaceHeld = true;
@@ -1237,7 +1238,7 @@ const NON_TEXT_INPUT_TYPES = new Set([
 export function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
-  if (target.tagName === 'TEXTAREA') return true;
+  if (target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return true;
   if (target.tagName === 'INPUT') {
     const type = ((target as HTMLInputElement).type || 'text').toLowerCase();
     return !NON_TEXT_INPUT_TYPES.has(type);

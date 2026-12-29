@@ -1,6 +1,7 @@
 import type { GpuAdapterSummary, GpuDiagnosticError } from '../gpu/context';
 import type { SimulationEngine } from './engine';
 import { bytesToDataUrl } from './pngMetadata';
+import type { TimelineSnapshot } from './timeline';
 import type {
   CombMode,
   CombPass,
@@ -39,6 +40,17 @@ export interface MarblingDebugApi {
   runRecipe(ops: RecipeOp[]): Promise<SimMetrics>;
   importRecipeJson(jsonText: string): Promise<SimMetrics>;
   exportRecipe(): RecipeOp[];
+  getTimeline(): TimelineSnapshot;
+  editTimelineOp(
+    startIndex: number,
+    endIndex: number,
+    fieldKey: string,
+    value: string | number | boolean,
+  ): Promise<void>;
+  toggleTimelineOp(startIndex: number, endIndex: number, enabled?: boolean): Promise<void>;
+  deleteTimelineOp(startIndex: number, endIndex: number): Promise<void>;
+  moveTimelineRow(fromStart: number, fromEnd: number, insertBeforeIndex: number): Promise<void>;
+  scrubTimeline(headIndex: number | null): Promise<void>;
   undo(): Promise<boolean>;
   getUndoDepth(): number;
   getUndoCapacity(): number;
@@ -174,6 +186,34 @@ export function attachDebugApi(
     },
     exportRecipe() {
       return engine.exportRecipe();
+    },
+    getTimeline() {
+      return engine.getTimeline();
+    },
+    async editTimelineOp(startIndex, endIndex, fieldKey, value) {
+      await engine.editTimelineOp(startIndex, endIndex, fieldKey, value);
+      engine.render();
+      onUiSync();
+    },
+    async toggleTimelineOp(startIndex, endIndex, enabled) {
+      await engine.toggleTimelineOp(startIndex, endIndex, enabled);
+      engine.render();
+      onUiSync();
+    },
+    async deleteTimelineOp(startIndex, endIndex) {
+      await engine.deleteTimelineOp(startIndex, endIndex);
+      engine.render();
+      onUiSync();
+    },
+    async moveTimelineRow(fromStart, fromEnd, insertBeforeIndex) {
+      await engine.moveTimelineRow(fromStart, fromEnd, insertBeforeIndex);
+      engine.render();
+      onUiSync();
+    },
+    async scrubTimeline(headIndex) {
+      await engine.scrubTimeline(headIndex);
+      engine.render();
+      onUiSync();
     },
     async undo() {
       const restored = await engine.undo();

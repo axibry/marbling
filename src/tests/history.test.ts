@@ -297,6 +297,63 @@ describe('UndoHistory GPU snapshot stack (Milestone 4)', () => {
     expect(diffUndoKeptRecipeConfig(snap, liveWorkflow)).toEqual({
       combTines: 14,
     });
+
+    // 7. Timeline scope restores all non-resolution config fields while keeping simRes/inkRes
+    const liveTimeline = {
+      ...snapBase,
+      simRes: 128 as const,
+      inkRes: 256 as const,
+      preset: 'shear-jet' as const,
+      bcX: 'periodic' as const,
+      bcY: 'inflow' as const,
+      combTines: 20,
+      viscosity: 0.004,
+      velocityBrushMode: 'radial-out' as const,
+      paperColor: '#111111',
+      pigments: clonePigments(snapBase.pigments),
+    };
+    applyScopedUndoConfig(liveTimeline, snap, 'timeline', false);
+    expect(liveTimeline.simRes).toBe(128);
+    expect(liveTimeline.inkRes).toBe(256);
+    expect(liveTimeline.preset).toBe('stone');
+    expect(liveTimeline.bcX).toBe('walled');
+    expect(liveTimeline.bcY).toBe('walled');
+    expect(liveTimeline.combTines).toBe(snapBase.combTines);
+    expect(liveTimeline.viscosity).toBe(snapBase.viscosity);
+    expect(liveTimeline.velocityBrushMode).toBe(snapBase.velocityBrushMode);
+    expect(liveTimeline.paperColor).toBe('#f4efe6');
+  });
+
+  it('clones timelineDisabledIndices and timelineHeadIndex metadata cleanly across push/pop', () => {
+    const env = createFakeGpuAndState(8, 16);
+    const history = new UndoHistory(
+      env.gpu as unknown as ConstructorParameters<typeof UndoHistory>[0],
+      8,
+      16,
+      env.bufferFactory as unknown as ConstructorParameters<typeof UndoHistory>[3],
+    );
+    const meta = makeMeta(3, '#336699', 'walled', 'timeline');
+    meta.timelineDisabledIndices = [2, 5];
+    meta.timelineHeadIndex = 6;
+    history.pushSnapshot(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+      meta,
+    );
+    // Mutating caller array must not affect snapshot
+    meta.timelineDisabledIndices.push(9);
+    const popped = history.popAndRestore(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+    );
+    expect(popped!.meta.scope).toBe('timeline');
+    expect(popped!.meta.timelineDisabledIndices).toEqual([2, 5]);
+    expect(popped!.meta.timelineHeadIndex).toBe(6);
+    popped!.release(true);
   });
 
   it('pushes, restores bit-identical GPU buffers & deep-cloned metadata, and never schedules GPU destroy before release()', async () => {

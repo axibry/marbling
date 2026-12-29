@@ -32,7 +32,7 @@ export type UndoConfigSnapshot = {
  * - `'preset'`: preset switches (`loadPreset` / `setConfig({ preset })`) — reverts preset-owned fields only.
  * - `'workflow'`: one-click workflow switches (`applyWorkflow`) — reverts all workflow-owned physics/optics/palette/BC fields.
  */
-export type UndoRestoreScope = 'canvas' | 'palette' | 'preset' | 'workflow';
+export type UndoRestoreScope = 'canvas' | 'palette' | 'preset' | 'workflow' | 'timeline';
 
 export const PALETTE_UNDO_KEYS = ['pigments', 'paperColor', 'numColors'] as const;
 export const PRESET_UNDO_KEYS = [
@@ -76,6 +76,14 @@ export const WORKFLOW_UNDO_KEYS = [
   'combMode',
   'seed',
 ] as const;
+export const TIMELINE_UNDO_KEYS: readonly (keyof UndoConfigSnapshot)[] = [
+  'preset',
+  'bcX',
+  'bcY',
+  ...(RECIPE_STATE_KEYS.filter(
+    (k) => k !== 'simRes' && k !== 'inkRes',
+  ) as readonly (keyof UndoConfigSnapshot)[]),
+];
 
 export interface UndoMetadata {
   scope: UndoRestoreScope;
@@ -91,6 +99,8 @@ export interface UndoMetadata {
   stoneSeedCounter: number;
   curlNoiseSeedCounter: number;
   uiPreviewInkVolume: number;
+  timelineDisabledIndices?: number[];
+  timelineHeadIndex?: number | null;
 }
 
 export interface PoppedUndoRestore {
@@ -164,13 +174,15 @@ export function applyScopedUndoConfig(
   extraUndoKeys?: readonly (keyof UndoConfigSnapshot)[],
 ): void {
   const keys: readonly (keyof UndoConfigSnapshot)[] =
-    scope === 'workflow'
-      ? WORKFLOW_UNDO_KEYS
-      : scope === 'preset'
-        ? PRESET_UNDO_KEYS
-        : scope === 'palette'
-          ? PALETTE_UNDO_KEYS
-          : [];
+    scope === 'timeline'
+      ? TIMELINE_UNDO_KEYS
+      : scope === 'workflow'
+        ? WORKFLOW_UNDO_KEYS
+        : scope === 'preset'
+          ? PRESET_UNDO_KEYS
+          : scope === 'palette'
+            ? PALETTE_UNDO_KEYS
+            : [];
 
   const restoreKey = (key: keyof UndoConfigSnapshot) => {
     const val = snapCfg[key];
@@ -259,6 +271,10 @@ function cloneUndoMetadata(meta: UndoMetadata): UndoMetadata {
     stoneSeedCounter: meta.stoneSeedCounter,
     curlNoiseSeedCounter: meta.curlNoiseSeedCounter,
     uiPreviewInkVolume: meta.uiPreviewInkVolume,
+    ...(meta.timelineDisabledIndices !== undefined
+      ? { timelineDisabledIndices: [...meta.timelineDisabledIndices] }
+      : {}),
+    ...(meta.timelineHeadIndex !== undefined ? { timelineHeadIndex: meta.timelineHeadIndex } : {}),
   };
 }
 
