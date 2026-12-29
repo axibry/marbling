@@ -358,6 +358,15 @@ export class SimulationEngine {
     return this.busyCount > 0;
   }
 
+  /**
+   * True while an engine mutation or queued interactive GPU flush is still in flight;
+   * used by press-and-hold tools (Suminagashi contact growth, vortex/radial velocity hold)
+   * so pulses never pile up ahead of the GPU.
+   */
+  hasPendingInteractiveOps(): boolean {
+    return this.busyCount > 0 || this.pendingInteractiveOps.length > 0 || this.interactiveFlushActive;
+  }
+
   private async runExclusive<T>(fn: () => Promise<T>, drainInteractive = true): Promise<T> {
     this.busyCount++;
     const prev = this.exclusiveChain;

@@ -415,4 +415,61 @@ describe('Velocity-field brush & vector-field image import math (Milestone 6)', 
     const storageMatches = velocityFieldWgsl.match(/var<storage/g) ?? [];
     expect(storageMatches.length).toBeLessThanOrEqual(8);
   });
+
+  it('scales directional velocity brush drags invariant to pointer polling rate and rate-limits vortex/radial stamps', async () => {
+    const vf = await import('../sim/velocityField');
+    const radius = 0.06;
+    const baseStrength = 1.2;
+
+    // 1. Same total drag length (0.30) broken into 6 vs 60 vs 120 pointermove segments must sum identically
+    const dragLen = 0.3;
+    const sumForSteps = (steps: number) => {
+      let total = 0;
+      const seg = dragLen / steps;
+      for (let i = 0; i < steps; i++) {
+        total += vf.computeDirectionalBrushDragStrength(baseStrength, radius, seg);
+      }
+      return total;
+    };
+    const s6 = sumForSteps(6);
+    const s60 = sumForSteps(60);
+    const s120 = sumForSteps(120);
+    expect(s60).toBeCloseTo(s6, 5);
+    expect(s120).toBeCloseTo(s6, 5);
+
+    // Peak accumulated velocity along the drag center must stay calm (not 60x baseStrength!)
+    let peakVel60 = 0;
+    const seg60 = dragLen / 60;
+    for (let i = 0; i < 60; i++) {
+      const x0 = 0.35 + i * seg60;
+      const x1 = x0 + seg60;
+      const str = vf.computeDirectionalBrushDragStrength(baseStrength, radius, seg60);
+      const [vx] = evalVelocityBrushKernel(0.5, 0.5, x0, 0.5, x1, 0.5, radius, str, 'directional', 'walled', 'walled');
+      peakVel60 += vx;
+    }
+    expect(peakVel60).toBeGreaterThan(0.3);
+    expect(peakVel60).toBeLessThan(1.5);
+
+    // Huge single-step jump is capped cleanly; negligible jitter yields 0
+    expect(vf.computeDirectionalBrushDragStrength(baseStrength, radius, 1e-6)).toBe(0);
+    expect(vf.computeDirectionalBrushDragStrength(baseStrength, radius, 0.25)).toBeLessThanOrEqual(
+      baseStrength * 0.6 + 1e-9,
+    );
+
+    // 2. Vortex / radial stamps: calm click, gentler drag/hold, and gated by spacing or interval
+    const clickStr = vf.computeStampVelocityBrushStrength('click', baseStrength);
+    const dragStr = vf.computeStampVelocityBrushStrength('drag', baseStrength);
+    const holdStr = vf.computeStampVelocityBrushStrength('hold', baseStrength);
+    expect(clickStr).toBeGreaterThan(dragStr);
+    expect(dragStr).toBeGreaterThan(holdStr);
+    expect(clickStr).toBeLessThan(baseStrength * 0.6);
+    expect(holdStr).toBeGreaterThan(0);
+
+    // High-frequency tiny jitter (1px moves every 8ms) must NOT trigger a stamp until spacing or interval is met
+    expect(vf.shouldEmitVelocityStamp(0.002, radius, 8)).toBe(false);
+    expect(vf.shouldEmitVelocityStamp(0.015, radius, 40)).toBe(false);
+    expect(vf.shouldEmitVelocityStamp(radius * 0.5, radius, 10)).toBe(true);
+    expect(vf.shouldEmitVelocityStamp(0.001, radius, vf.VELOCITY_STAMP_MIN_INTERVAL_MS)).toBe(true);
+  });
 });
+

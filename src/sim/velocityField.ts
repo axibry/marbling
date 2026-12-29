@@ -92,6 +92,55 @@ export function flipVelocityBrushMode(mode: VelocityBrushMode): VelocityBrushMod
   return mode;
 }
 
+export const VELOCITY_STAMP_MIN_INTERVAL_MS = 90;
+export const VELOCITY_STAMP_SPACING_FRAC = 0.45;
+
+/**
+ * Scales an interactive `directional` velocity-brush drag segment by travel length relative to
+ * brush radius so total injected momentum stays invariant to mouse/trackpad polling rate and
+ * never spikes into turbulent noise.
+ */
+export function computeDirectionalBrushDragStrength(
+  baseStrength: number,
+  radius: number,
+  segLen: number,
+): number {
+  if (!Number.isFinite(baseStrength) || baseStrength <= 0 || !Number.isFinite(segLen) || segLen < 1e-4) {
+    return 0;
+  }
+  const r = Math.max(0.02, Number.isFinite(radius) ? radius : 0.06);
+  const scale = Math.min(0.6, (segLen / r) * 0.35);
+  return baseStrength * scale;
+}
+
+/**
+ * Returns calm, calibrated per-stamp strength for interactive `vortex-*` and `radial-*` brushes:
+ * initial click gives a crisp impulse, while drag/hold ticks stay gentle so overlapping stamps
+ * never blow up velocity.
+ */
+export function computeStampVelocityBrushStrength(
+  kind: 'click' | 'drag' | 'hold',
+  baseStrength: number,
+): number {
+  if (!Number.isFinite(baseStrength) || baseStrength <= 0) return 0;
+  if (kind === 'click') return baseStrength * 0.45;
+  if (kind === 'drag') return baseStrength * 0.22;
+  return baseStrength * 0.16;
+}
+
+/**
+ * Gates non-directional (`vortex-*` / `radial-*`) drag stamps so high-frequency pointer jitter
+ * cannot stack full-strength stamps on every pixel move.
+ */
+export function shouldEmitVelocityStamp(
+  accumDist: number,
+  radius: number,
+  elapsedMs: number,
+): boolean {
+  const r = Math.max(0.02, Number.isFinite(radius) ? radius : 0.06);
+  return accumDist >= r * VELOCITY_STAMP_SPACING_FRAC || elapsedMs >= VELOCITY_STAMP_MIN_INTERVAL_MS;
+}
+
 /**
  * Exact piecewise linear byte mapping: `0 -> -1`, `128 -> 0`, `255 -> +1`.
  */

@@ -4,7 +4,13 @@ import {
   getCombTineOffsets,
 } from '../sim/combMath';
 import { computeEffectiveDropParams } from '../sim/dropMath';
-import { flipVelocityBrushMode } from '../sim/velocityField';
+import {
+  VELOCITY_STAMP_MIN_INTERVAL_MS,
+  computeDirectionalBrushDragStrength,
+  computeStampVelocityBrushStrength,
+  flipVelocityBrushMode,
+  shouldEmitVelocityStamp,
+} from '../sim/velocityField';
 import {
   DEFAULT_AIRFOIL_ASPECT,
   DEFAULT_ELLIPSE_ASPECT,
@@ -379,6 +385,10 @@ export class CanvasViewport {
   private pointerInside = false;
   private lastCanvasU = 0;
   private lastCanvasV = 0;
+  private velLastStampTime = 0;
+  private velDragAccumDist = 0;
+  private velHoldTray: [number, number] = [0.5, 0.5];
+  private velHoldRafId: number | null = null;
 
   constructor(
     viewportEl: HTMLElement,
@@ -778,8 +788,56 @@ export class CanvasViewport {
     this.dragObstacleGrabOffset = [0, 0];
   }
 
+  private stopVelHoldLoop(): void {
+    if (this.velHoldRafId !== null) {
+      cancelAnimationFrame(this.velHoldRafId);
+      this.velHoldRafId = null;
+    }
+    this.velDragAccumDist = 0;
+  }
+
+  private startVelHoldLoop(): void {
+    this.stopVelHoldLoop();
+    const tick = () => {
+      if (!this.isDrawing || this.strokeTool !== 'velocity') {
+        this.velHoldRafId = null;
+        return;
+      }
+      const cfg = this.engine.getConfig();
+      const mode = this.eraseMode ? flipVelocityBrushMode(cfg.velocityBrushMode) : cfg.velocityBrushMode;
+      if (mode === 'directional') {
+        this.velHoldRafId = null;
+        return;
+      }
+      const now = performance.now();
+      if (now - this.velLastStampTime >= VELOCITY_STAMP_MIN_INTERVAL_MS && !this.engine.hasPendingInteractiveOps()) {
+        const strength = computeStampVelocityBrushStrength('hold', cfg.velocityFieldStrength);
+        if (strength > 0) {
+          this.velLastStampTime = now;
+          this.velDragAccumDist = 0;
+          this.enqueueOps([
+            {
+              type: 'velocity-brush',
+              x0: this.velHoldTray[0],
+              y0: this.velHoldTray[1],
+              x1: this.velHoldTray[0],
+              y1: this.velHoldTray[1],
+              radius: cfg.brushRadius,
+              strength,
+              mode,
+              ...(this.activeStrokeId > 0 ? { strokeId: this.activeStrokeId } : {}),
+            },
+          ]);
+        }
+      }
+      this.velHoldRafId = requestAnimationFrame(tick);
+    };
+    this.velHoldRafId = requestAnimationFrame(tick);
+  }
+
   private resetInputState(): void {
     this.clearObstacleDragState();
+    this.stopVelHoldLoop();
     this.activePointerId = null;
     this.isPanning = false;
     this.isDrawing = false;
@@ -949,8 +1007,12 @@ export class CanvasViewport {
       } else if (this.strokeTool === 'velocity') {
         if (cfg.velocityBrushMode !== 'directional') {
           this.stirUndoQueued = true;
+          this.velLastStampTime = performance.now();
+          this.velDragAccumDist = 0;
+          this.velHoldTray = [tx, ty];
           this.engine.enqueueInteractiveUndoCheckpoint();
           this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+          this.startVelHoldLoop();
         }
       } else {
         const ops = this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg);
@@ -1028,6 +1090,9 @@ export class CanvasViewport {
           );
           this.lastCanvasU = u1;
           this.lastCanvasV = v1;
+          if (this.strokeTool === 'velocity') {
+            this.velHoldTray = mapCanvasPointToTray(u1, v1, cfg.tiledPreview);
+          }
           const ops = this.buildDragOps(segments, this.strokeTool, this.eraseMode, cfg);
           if (ops.length > 0) {
             if ((this.strokeTool === 'stir' || this.strokeTool === 'velocity') && !this.stirUndoQueued) {
@@ -1091,6 +1156,7 @@ export class CanvasViewport {
       }
 
       this.clearObstacleDragState();
+      this.stopVelHoldLoop();
       this.activePointerId = null;
       this.isPanning = false;
       this.isDrawing = false;
@@ -1167,6 +1233,8 @@ export class CanvasViewport {
     }
     if (tool === 'velocity') {
       const mode = eraseMode ? flipVelocityBrushMode(cfg.velocityBrushMode) : cfg.velocityBrushMode;
+      const strength = computeStampVelocityBrushStrength('click', cfg.velocityFieldStrength);
+      if (strength <= 0) return [];
       return [
         {
           type: 'velocity-brush',
@@ -1175,7 +1243,7 @@ export class CanvasViewport {
           x1: x,
           y1: y,
           radius: cfg.brushRadius,
-          strength: cfg.velocityFieldStrength,
+          strength,
           mode,
           ...(this.activeStrokeId > 0 ? { strokeId: this.activeStrokeId } : {}),
         },
@@ -1207,18 +1275,47 @@ export class CanvasViewport {
         });
       } else if (tool === 'velocity') {
         const mode = eraseMode ? flipVelocityBrushMode(cfg.velocityBrushMode) : cfg.velocityBrushMode;
-        if (mode === 'directional' && Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0) < 1e-4) continue;
-        ops.push({
-          type: 'velocity-brush',
-          x0: seg.x0,
-          y0: seg.y0,
-          x1: seg.x1,
-          y1: seg.y1,
-          radius: cfg.brushRadius,
-          strength: cfg.velocityFieldStrength,
-          mode,
-          ...strokeMeta,
-        });
+        const segLen = Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0);
+        if (mode === 'directional') {
+          const strength = computeDirectionalBrushDragStrength(
+            cfg.velocityFieldStrength,
+            cfg.brushRadius,
+            segLen,
+          );
+          if (strength <= 0) continue;
+          ops.push({
+            type: 'velocity-brush',
+            x0: seg.x0,
+            y0: seg.y0,
+            x1: seg.x1,
+            y1: seg.y1,
+            radius: cfg.brushRadius,
+            strength,
+            mode,
+            ...strokeMeta,
+          });
+        } else {
+          this.velDragAccumDist += segLen;
+          const now = performance.now();
+          if (shouldEmitVelocityStamp(this.velDragAccumDist, cfg.brushRadius, now - this.velLastStampTime)) {
+            const strength = computeStampVelocityBrushStrength('drag', cfg.velocityFieldStrength);
+            if (strength > 0) {
+              this.velDragAccumDist = 0;
+              this.velLastStampTime = now;
+              ops.push({
+                type: 'velocity-brush',
+                x0: seg.x1,
+                y0: seg.y1,
+                x1: seg.x1,
+                y1: seg.y1,
+                radius: cfg.brushRadius,
+                strength,
+                mode,
+                ...strokeMeta,
+              });
+            }
+          }
+        }
       } else if (tool === 'dye') {
         ops.push({
           type: 'splat-dye',
