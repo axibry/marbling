@@ -2362,7 +2362,7 @@ export class SimulationEngine {
     this.solver.markSolidDirty();
 
     const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacles-project' });
-    this.encodeBoundaryAndProject(encoder);
+    this.encodeBoundaryAndProject(encoder, Math.max(this.config.mgpcgIters, 12), 2);
     this.flowMap.resetVelocityWindow(encoder, this.grid);
     this.flowMap.resetInkMaps(encoder, true, false);
     this.pendingVelWindowReset = false;
