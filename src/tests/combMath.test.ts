@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   MIXWELL_GPU_MAX_NEAR_STROKES,
+  VALID_COMB_PATTERNS,
   buildInteractiveCombPass,
   buildInteractiveCombPolylinePass,
   computePhysicalCombSubsteps,
@@ -18,7 +19,8 @@ import {
   mixwellWindowedBrushVel,
   type CombPass,
 } from '../sim/combMath';
-import { generateCombPattern } from '../sim/combPatterns';
+import { generateCombPattern, poincareGeodesicArc } from '../sim/combPatterns';
+import { validateCombPass } from '../sim/validation';
 
 describe('Mixwell cylindrical-tine RDF math', () => {
   it('tine insertion and removal are exact inverses outside the cylinder disk and preserve area', () => {
@@ -397,5 +399,145 @@ describe('Divergence-free 2D Curl Noise math', () => {
     expect(single.earlyOutPixels).toBeGreaterThan(single.sampledPixels * 0.7);
     expect(single.maxNearStrokes).toBe(1);
     expect(single.overflowPixels).toBe(0);
+  });
+});
+
+describe('Alternative combing tilings (truchet, hexagonal, hyperbolic)', () => {
+  it('registers truchet, hexagonal, and hyperbolic in VALID_COMB_PATTERNS (11 presets total)', () => {
+    expect(VALID_COMB_PATTERNS).toContain('truchet');
+    expect(VALID_COMB_PATTERNS).toContain('hexagonal');
+    expect(VALID_COMB_PATTERNS).toContain('hyperbolic');
+    expect(VALID_COMB_PATTERNS).toHaveLength(11);
+  });
+
+  it('poincareGeodesicArc stays strictly inside the disk and satisfies circle orthogonality', () => {
+    const center: [number, number] = [0.5, 0.5];
+    const diskR = 0.45;
+    const theta1 = 0.2;
+    const theta2 = 0.2 + (4 * Math.PI) / 7;
+    const arc = poincareGeodesicArc(theta1, theta2, center, diskR, 16, 0.04);
+    expect(arc.length).toBe(17);
+
+    // Every point stays strictly inside the disk
+    for (const [x, y] of arc) {
+      const dist = Math.hypot(x - center[0], y - center[1]);
+      expect(dist).toBeLessThan(diskR);
+    }
+
+    // Fit circle through first, middle, and last points in unit-disk coordinates and check |C|^2 - r^2 == 1
+    const toUnit = ([x, y]: [number, number]): [number, number] => [
+      (x - center[0]) / diskR,
+      (y - center[1]) / diskR,
+    ];
+    const [x1, y1] = toUnit(arc[0]);
+    const [x2, y2] = toUnit(arc[Math.floor(arc.length / 2)]);
+    const [x3, y3] = toUnit(arc[arc.length - 1]);
+    const d = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
+    expect(Math.abs(d)).toBeGreaterThan(1e-4);
+    const s1 = x1 * x1 + y1 * y1;
+    const s2 = x2 * x2 + y2 * y2;
+    const s3 = x3 * x3 + y3 * y3;
+    const cx = (s1 * (y2 - y3) + s2 * (y3 - y1) + s3 * (y1 - y2)) / d;
+    const cy = (s1 * (x3 - x2) + s2 * (x1 - x3) + s3 * (x2 - x1)) / d;
+    const rGeo = Math.hypot(x1 - cx, y1 - cy);
+    expect(cx * cx + cy * cy - rGeo * rGeo).toBeCloseTo(1.0, 4);
+
+    // Antipodal diameter case emits a straight line through center
+    const diam = poincareGeodesicArc(0, Math.PI, center, diskR, 8, 0.04);
+    expect(diam.length).toBe(9);
+    for (const [, y] of diam) {
+      expect(y).toBeCloseTo(center[1], 6);
+    }
+    expect(() => poincareGeodesicArc(Number.NaN, 0, center, diskR)).toThrow();
+    expect(() => poincareGeodesicArc(0, 1, center, 0)).toThrow();
+  });
+
+  it('generates valid, walled-compatible, GPU-cull-safe, area-preserving passes for all 3 tilings', () => {
+    const newPatterns = ['truchet', 'hexagonal', 'hyperbolic'] as const;
+    for (const name of newPatterns) {
+      const passes = generateCombPattern(name, 1.0);
+      expect(passes.length).toBeGreaterThanOrEqual(2);
+      const scaled = generateCombPattern(name, 1.5);
+      expect(scaled.length).toBe(passes.length);
+
+      for (let pIdx = 0; pIdx < passes.length; pIdx++) {
+        const pass = passes[pIdx];
+        expect(() => validateCombPass(pass, `${name}[${pIdx}]`)).not.toThrow();
+        expect(scaled[pIdx].strokes[0].radius).toBeGreaterThan(pass.strokes[0].radius);
+
+        for (const s of pass.strokes) {
+          for (const [x, y] of s.points) {
+            expect(x, `${name} x in [0,1]`).toBeGreaterThanOrEqual(0);
+            expect(x, `${name} x in [0,1]`).toBeLessThanOrEqual(1);
+            expect(y, `${name} y in [0,1]`).toBeGreaterThanOrEqual(0);
+            expect(y, `${name} y in [0,1]`).toBeLessThanOrEqual(1);
+          }
+        }
+
+        for (const bc of ['periodic', 'walled'] as const) {
+          const cull = measureMixwellPassCulling(pass, bc, bc, 64);
+          expect(cull.overflowPixels, `${name}[${pIdx}] ${bc} overflow`).toBe(0);
+          expect(cull.maxNearStrokes, `${name}[${pIdx}] ${bc} maxNear`).toBeLessThanOrEqual(
+            MIXWELL_GPU_MAX_NEAR_STROKES,
+          );
+        }
+      }
+
+      // Check area preservation (det(J) ≈ 1) on interior probes for the first pass across periodic & walled
+      const h = 1e-4;
+      const probes: [number, number][] = [
+        [0.42, 0.44],
+        [0.61, 0.53],
+      ];
+      for (const bc of ['periodic', 'walled'] as const) {
+        for (const [px, py] of probes) {
+          const [axp, ayp] = evalMixwellPassPullback(px + h, py, passes[0], bc, bc);
+          const [axm, aym] = evalMixwellPassPullback(px - h, py, passes[0], bc, bc);
+          const [bxp, byp] = evalMixwellPassPullback(px, py + h, passes[0], bc, bc);
+          const [bxm, bym] = evalMixwellPassPullback(px, py - h, passes[0], bc, bc);
+          const diff = (a: number, b: number) => (bc === 'periodic' ? a - b - Math.round(a - b) : a - b);
+          const det =
+            (diff(axp, axm) / (2 * h)) * (diff(byp, bym) / (2 * h)) -
+            (diff(bxp, bxm) / (2 * h)) * (diff(ayp, aym) / (2 * h));
+          expect(det, `${name} ${bc} det(J) at (${px},${py})`).toBeGreaterThan(0.95);
+          expect(det, `${name} ${bc} det(J) at (${px},${py})`).toBeLessThan(1.05);
+        }
+      }
+    }
+
+    // Hexagonal spokes must actually alternate both upward and downward
+    const hexSpokes = generateCombPattern('hexagonal', 1.0)[1].strokes;
+    const upCount = hexSpokes.filter((s) => s.points[1][1] > s.points[0][1]).length;
+    const downCount = hexSpokes.filter((s) => s.points[1][1] < s.points[0][1]).length;
+    expect(upCount).toBeGreaterThan(0);
+    expect(downCount).toBeGreaterThan(0);
+    expect(upCount + downCount).toBe(hexSpokes.length);
+  });
+
+  it('hyperbolic tiling exhibits exact 7-fold rotational symmetry around (0.5, 0.5)', () => {
+    const passes = generateCombPattern('hyperbolic', 1.0);
+    expect(passes).toHaveLength(3);
+    const angle = (2 * Math.PI) / 7;
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const rot = ([x, y]: [number, number]): [number, number] => {
+      const dx = x - 0.5;
+      const dy = y - 0.5;
+      return [0.5 + dx * cosA - dy * sinA, 0.5 + dx * sinA + dy * cosA];
+    };
+
+    for (const pass of passes) {
+      for (const stroke of pass.strokes) {
+        const match = pass.strokes.some(
+          (other) =>
+            other.points.length === stroke.points.length &&
+            stroke.points.every((pt, idx) => {
+              const rpt = rot(pt);
+              return Math.hypot(other.points[idx][0] - rpt[0], other.points[idx][1] - rpt[1]) < 1e-6;
+            }),
+        );
+        expect(match, `7-fold rotation match in ${pass.label}`).toBe(true);
+      }
+    }
   });
 });

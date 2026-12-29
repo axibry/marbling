@@ -98,6 +98,18 @@ describe('parseUrlState', () => {
     });
   });
 
+  it('parses Milestone 6 alternative combing tiling params', () => {
+    expect(parseUrlState('?combPattern=hyperbolic').configPatch).toEqual({
+      combPattern: 'hyperbolic',
+    });
+    expect(parseUrlState('?combPattern=truchet').configPatch).toEqual({
+      combPattern: 'truchet',
+    });
+    expect(parseUrlState('?combPattern=hexagonal').configPatch).toEqual({
+      combPattern: 'hexagonal',
+    });
+  });
+
   it('ignores invalid or out-of-range parameters safely', () => {
     const parsed = parseUrlState(
       '?preset=bogus&workflow=bogus&simRes=300&inkRes=999&advection=bogus&lfmWindow=99&reinitThreshold=-1&buoyancy=NaN&optical=bogus&dropMode=bogus&numDrops=0&paperColor=xyz&combMode=bogus&combPattern=bogus&combTines=0&curlNoiseScale=0&exportDpi=5&shearJetStrength=-1&shearJetBands=0&thicknessViscosity=-1&inkDiffusion=-1&obstacleAspect=0.01&bcX=nope&steps=-5&dt=99&view=nope',

@@ -228,6 +228,9 @@ export function createControlPane(
         Chrysanthemum: 'chrysanthemum',
         'Spiked (Star)': 'spiked',
         'Brushed (Fine)': 'brushed',
+        'Truchet (Weave)': 'truchet',
+        'Hexagonal (Honeycomb)': 'hexagonal',
+        'Hyperbolic (Poincaré)': 'hyperbolic',
       },
     })
     .on('change', (ev) => applyPatch({ combPattern: ev.value }));

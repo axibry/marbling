@@ -3,7 +3,7 @@
  * Inspired by Amanda Ghassaei's Digital Marbling (2022) pattern library and
  * Mixwell cylindrical-tine RDF composition (James & James, SIGGRAPH 2026).
  *
- * All 8 patterns return canonical `CombPass[]` arrays compatible with Analytic (Mixwell RDF),
+ * All 11 patterns return canonical `CombPass[]` arrays compatible with Analytic (Mixwell RDF),
  * Hybrid (RDF + Wake), and Physical (Moving Tines) execution modes, with all vertices strictly
  * inside `[0, 1]^2` so they tile cleanly on periodic domains AND comb uniformly on walled trays.
  */
@@ -83,8 +83,98 @@ function makeWavePolyline(
   return pts;
 }
 
+function wrapAnglePi(theta: number): number {
+  let d = theta % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d <= -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
 /**
- * Generates one of the 8 built-in marbling combing pattern presets.
+ * Generates a polyline along the exact Poincaré disk hyperbolic geodesic connecting boundary
+ * angles `theta1` and `theta2`, orthogonal to the boundary circle `|p - center| = diskRadius`.
+ */
+export function poincareGeodesicArc(
+  theta1: number,
+  theta2: number,
+  center: [number, number] = [0.5, 0.5],
+  diskRadius = 0.45,
+  segments = 16,
+  trimFrac = 0.04,
+): [number, number][] {
+  if (
+    !Number.isFinite(theta1) ||
+    !Number.isFinite(theta2) ||
+    !Number.isFinite(center[0]) ||
+    !Number.isFinite(center[1]) ||
+    !Number.isFinite(diskRadius) ||
+    diskRadius <= 0 ||
+    !Number.isFinite(segments) ||
+    !Number.isFinite(trimFrac)
+  ) {
+    throw new Error('poincareGeodesicArc requires finite coordinates/angles and positive diskRadius.');
+  }
+  const segCount = Math.max(2, Math.floor(segments));
+  const trim = Math.max(0, Math.min(0.45, trimFrac));
+  const dTheta = wrapAnglePi(theta2 - theta1);
+  const absD = Math.abs(dTheta);
+  const pts: [number, number][] = [];
+
+  if (absD < 1e-6 || Math.abs(absD - Math.PI) < 1e-6) {
+    const x1 = Math.cos(theta1);
+    const y1 = Math.sin(theta1);
+    const x2 = Math.cos(theta2);
+    const y2 = Math.sin(theta2);
+    for (let i = 0; i <= segCount; i++) {
+      const t = trim + (1 - 2 * trim) * (i / segCount);
+      pts.push([
+        center[0] + diskRadius * (x1 + (x2 - x1) * t),
+        center[1] + diskRadius * (y1 + (y2 - y1) * t),
+      ]);
+    }
+    return pts;
+  }
+
+  const mid = theta1 + dTheta * 0.5;
+  const alpha = absD * 0.5;
+  const cosA = Math.cos(alpha);
+  const cx = Math.cos(mid) / cosA;
+  const cy = Math.sin(mid) / cosA;
+  const rGeo = Math.tan(alpha);
+
+  const phi1 = Math.atan2(Math.sin(theta1) - cy, Math.cos(theta1) - cx);
+  const phi2 = Math.atan2(Math.sin(theta2) - cy, Math.cos(theta2) - cx);
+  const dPhi = wrapAnglePi(phi2 - phi1);
+
+  for (let i = 0; i <= segCount; i++) {
+    const t = trim + (1 - 2 * trim) * (i / segCount);
+    const phi = phi1 + dPhi * t;
+    pts.push([
+      center[0] + diskRadius * (cx + rGeo * Math.cos(phi)),
+      center[1] + diskRadius * (cy + rGeo * Math.sin(phi)),
+    ]);
+  }
+  return pts;
+}
+
+function makeQuarterArc(
+  cx: number,
+  cy: number,
+  radius: number,
+  startAngle: number,
+  endAngle: number,
+  segments = 8,
+): [number, number][] {
+  const pts: [number, number][] = [];
+  for (let i = 0; i <= segments; i++) {
+    const a = startAngle + ((endAngle - startAngle) * i) / segments;
+    pts.push([cx + radius * Math.cos(a), cy + radius * Math.sin(a)]);
+  }
+  return pts;
+}
+
+/**
+ * Generates one of the 11 built-in marbling combing pattern presets.
  */
 export function generateCombPattern(
   name: CombPatternName,
@@ -258,6 +348,152 @@ export function generateCombPattern(
       const pass1 = makeOpposingInfinitePass('x', 24, 0.004 * s, 'brushed-fine-horizontal', mode);
       const pass2 = makeStraightInfinitePass('y', 48, 0.5, -1, 0.0035 * s, 'brushed-fine-vertical', mode);
       return [pass1, pass2];
+    }
+
+    case 'truchet': {
+      // Smith-Truchet quarter-circle weave (4x4 periodic balanced tile grid)
+      const tiles = 4;
+      const h = 1 / tiles;
+      const rArc = h * 0.5;
+      const grid: readonly (readonly (0 | 1)[])[] = [
+        [0, 1, 1, 0],
+        [1, 0, 1, 1],
+        [0, 1, 0, 0],
+        [1, 0, 0, 1],
+      ];
+      const weaveA: CombStroke[] = [];
+      const weaveB: CombStroke[] = [];
+
+      for (let row = 0; row < tiles; row++) {
+        for (let col = 0; col < tiles; col++) {
+          const x0 = col * h;
+          const y0 = row * h;
+          const state = grid[row][col];
+          if (state === 0) {
+            weaveA.push({
+              points: makeQuarterArc(x0, y0, rArc, 0, Math.PI * 0.5, 8),
+              radius: clampRadius(0.011 * s),
+            });
+            weaveB.push({
+              points: makeQuarterArc(x0 + h, y0 + h, rArc, Math.PI, Math.PI * 1.5, 8),
+              radius: clampRadius(0.010 * s),
+            });
+          } else {
+            weaveA.push({
+              points: makeQuarterArc(x0 + h, y0, rArc, Math.PI * 0.5, Math.PI, 8),
+              radius: clampRadius(0.011 * s),
+            });
+            weaveB.push({
+              points: makeQuarterArc(x0, y0 + h, rArc, -Math.PI * 0.5, 0, 8),
+              radius: clampRadius(0.010 * s),
+            });
+          }
+        }
+      }
+      return [
+        withMode({ strokes: weaveA, label: 'truchet-weave-a' }),
+        withMode({ strokes: weaveB, label: 'truchet-weave-b' }),
+      ];
+    }
+
+    case 'hexagonal': {
+      // Regular 120-degree honeycomb lattice centered at (0.5, 0.5), strictly inside [0.04, 0.96]^2
+      const L = 0.10;
+      const w = Math.sqrt(3) * L;
+      const dy = 1.5 * L;
+      const cols = 5;
+      const rows = 5;
+      const xStart = 0.5 - 2.5 * w;
+      const yStart = 0.5 - 2.5 * dy - 0.25 * L;
+      const numVerts = cols * 2 + 1;
+
+      const zigzagRows: CombStroke[] = [];
+      for (let row = 0; row <= rows; row++) {
+        const yBase = yStart + row * dy;
+        const pts: [number, number][] = [];
+        for (let col = 0; col < numVerts; col++) {
+          const x = xStart + col * 0.5 * w;
+          const y = yBase + ((col + row) % 2 === 0 ? 0 : 0.5 * L);
+          pts.push([x, y]);
+        }
+        if (row % 2 === 1) pts.reverse();
+        zigzagRows.push({ points: pts, radius: clampRadius(0.010 * s) });
+      }
+
+      const spokes: CombStroke[] = [];
+      for (let row = 0; row < rows; row++) {
+        const yLow = yStart + row * dy + 0.5 * L;
+        const yHigh = yStart + (row + 1) * dy;
+        for (let col = 0; col < numVerts; col++) {
+          if ((col + row) % 2 !== 1) continue;
+          const x = xStart + col * 0.5 * w;
+          const upward = (((col >> 1) + row) & 1) === 0;
+          spokes.push({
+            points: upward
+              ? [
+                  [x, yLow],
+                  [x, yHigh],
+                ]
+              : [
+                  [x, yHigh],
+                  [x, yLow],
+                ],
+            radius: clampRadius(0.009 * s),
+          });
+        }
+      }
+
+      return [
+        withMode({ strokes: zigzagRows, label: 'hex-honeycomb-rows' }),
+        withMode({ strokes: spokes, label: 'hex-honeycomb-spokes' }),
+      ];
+    }
+
+    case 'hyperbolic': {
+      // 7-fold rotationally symmetric Poincaré disk geodesics centered at (0.5, 0.5)
+      const center: [number, number] = [0.5, 0.5];
+      const diskR = 0.45;
+      const n = 7;
+
+      const primary: CombStroke[] = [];
+      for (let k = 0; k < n; k++) {
+        const t1 = (k * 2 * Math.PI) / n;
+        const t2 = ((k + 2) * 2 * Math.PI) / n;
+        primary.push({
+          points: poincareGeodesicArc(t1, t2, center, diskR, 16, 0.04),
+          radius: clampRadius(0.011 * s),
+        });
+      }
+
+      const secondary: CombStroke[] = [];
+      for (let k = 0; k < n * 2; k++) {
+        const t1 = ((k + 2) * Math.PI) / n;
+        const t2 = (k * Math.PI) / n;
+        secondary.push({
+          points: poincareGeodesicArc(t1, t2, center, diskR, 12, 0.04),
+          radius: clampRadius(0.0085 * s),
+        });
+      }
+
+      const radial: CombStroke[] = [];
+      for (let k = 0; k < n; k++) {
+        const angle = ((k + 0.5) * 2 * Math.PI) / n;
+        const ca = Math.cos(angle);
+        const sa = Math.sin(angle);
+        radial.push({
+          points: [
+            [center[0] + 0.06 * ca, center[1] + 0.06 * sa],
+            [center[0] + 0.43 * ca, center[1] + 0.43 * sa],
+          ],
+          radius: clampRadius(0.0075 * s),
+        });
+      }
+
+      return [
+        withMode({ strokes: primary, label: 'hyperbolic-primary' }),
+        withMode({ strokes: secondary, label: 'hyperbolic-secondary' }),
+        withMode({ strokes: radial, label: 'hyperbolic-radial' }),
+      ];
     }
   }
 }
