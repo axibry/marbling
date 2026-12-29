@@ -304,5 +304,15 @@ describe('Divergence-free 2D Curl Noise math', () => {
       const div = (uxp - uxm) / (2 * h) + (uyp - uym) / (2 * h);
       expect(Math.abs(div)).toBeLessThan(1e-4);
     }
+
+    // Inflow axis: streamfunction vanishes at Dirichlet inlet x = 0 while staying divergence-free in taper band
+    expect(Math.abs(evalCurlNoisePotential(0.0, 0.45, scale, seed, 'inflow', 'walled'))).toBeLessThan(1e-7);
+    const [uxInlet] = evalCurlNoiseVelocity(0.0, 0.45, scale, strength, seed, 'inflow', 'walled');
+    expect(Math.abs(uxInlet)).toBeLessThan(1e-5);
+    const [uxIp] = evalCurlNoiseVelocity(0.03 + h, 0.5, scale, strength, seed, 'inflow', 'walled');
+    const [uxIm] = evalCurlNoiseVelocity(0.03 - h, 0.5, scale, strength, seed, 'inflow', 'walled');
+    const [, uyIp] = evalCurlNoiseVelocity(0.03, 0.5 + h, scale, strength, seed, 'inflow', 'walled');
+    const [, uyIm] = evalCurlNoiseVelocity(0.03, 0.5 - h, scale, strength, seed, 'inflow', 'walled');
+    expect(Math.abs((uxIp - uxIm) / (2 * h) + (uyIp - uyIm) / (2 * h))).toBeLessThan(1e-4);
   });
 });

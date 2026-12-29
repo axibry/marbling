@@ -66,9 +66,27 @@ describe('parseUrlState', () => {
     });
   });
 
+  it('parses Milestone 4 combing, curl-noise, and export DPI params', () => {
+    const parsed = parseUrlState(
+      '?combMode=hybrid&combPattern=birdwing2way&combTines=10&combSpacing=0.05&combTineRadius=0.015&combTineWidthScale=1.25&combWakeStrength=1.5&curlNoiseScale=6&curlNoiseStrength=1.1&exportDpi=600',
+    );
+    expect(parsed.configPatch).toEqual({
+      combMode: 'hybrid',
+      combPattern: 'birdwing2way',
+      combTines: 10,
+      combSpacing: 0.05,
+      combTineRadius: 0.015,
+      combTineWidthScale: 1.25,
+      combWakeStrength: 1.5,
+      curlNoiseScale: 6,
+      curlNoiseStrength: 1.1,
+      exportDpi: 600,
+    });
+  });
+
   it('ignores invalid or out-of-range parameters safely', () => {
     const parsed = parseUrlState(
-      '?preset=bogus&simRes=300&inkRes=999&advection=bogus&lfmWindow=99&reinitThreshold=-1&buoyancy=NaN&optical=bogus&dropMode=bogus&numDrops=0&paperColor=xyz&bcX=nope&steps=-5&dt=99&view=nope',
+      '?preset=bogus&simRes=300&inkRes=999&advection=bogus&lfmWindow=99&reinitThreshold=-1&buoyancy=NaN&optical=bogus&dropMode=bogus&numDrops=0&paperColor=xyz&combMode=bogus&combPattern=bogus&combTines=0&curlNoiseScale=0&exportDpi=5&bcX=nope&steps=-5&dt=99&view=nope',
     );
     expect(parsed.configPatch).toEqual({});
     expect(parsed.bcOverride).toEqual({});

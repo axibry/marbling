@@ -95,7 +95,23 @@ describe('inspect CLI argument validation & solver helper scaling', () => {
     expect(cli.views).toEqual(['dye', 'thickness']);
   });
 
-  it('rejects invalid presets, resolutions, boundaries, views, M2/M3 flags, and unknown flags', () => {
+  it('parses Milestone 4 combing and curl-noise flags', () => {
+    const cli = parseCli([
+      '--preset',
+      'stone',
+      '--combMode',
+      'hybrid',
+      '--combPattern',
+      'bouquet2way',
+      '--curlNoise',
+      '1.2',
+    ]);
+    expect(cli.combMode).toBe('hybrid');
+    expect(cli.combPattern).toBe('bouquet2way');
+    expect(cli.curlNoise).toBe(1.2);
+  });
+
+  it('rejects invalid presets, resolutions, boundaries, views, M2/M3/M4 flags, and unknown flags', () => {
     expect(() => parseCli(['--preset', 'bogus'])).toThrow(/Invalid --preset/);
     expect(() => parseCli(['--simRes', '300'])).toThrow(/Invalid --simRes/);
     expect(() => parseCli(['--inkRes', '300'])).toThrow(/Invalid --inkRes/);
@@ -109,6 +125,9 @@ describe('inspect CLI argument validation & solver helper scaling', () => {
     expect(() => parseCli(['--numDrops', '0'])).toThrow(/Invalid --numDrops/);
     expect(() => parseCli(['--dropRadius', '0'])).toThrow(/Invalid --dropRadius/);
     expect(() => parseCli(['--surfacePressure', '-1'])).toThrow(/Invalid --surfacePressure/);
+    expect(() => parseCli(['--combMode', 'bogus'])).toThrow(/Invalid --combMode/);
+    expect(() => parseCli(['--combPattern', 'bogus'])).toThrow(/Invalid --combPattern/);
+    expect(() => parseCli(['--curlNoise', '-1'])).toThrow(/Invalid --curlNoise/);
     expect(() => parseCli(['--bcX', 'open'])).toThrow(/Invalid --bcX/);
     expect(() => parseCli(['--bcY', 'open'])).toThrow(/Invalid --bcY/);
     expect(() => parseCli(['--views', 'dye,bogus'])).toThrow(/Invalid view/);

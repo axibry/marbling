@@ -2,6 +2,8 @@ import {
   MAX_PIGMENTS,
   isValidAdvectionMode,
   isValidBoundaryMode,
+  isValidCombMode,
+  isValidCombPattern,
   isValidDropMode,
   isValidInkRes,
   isValidOpticalMode,
@@ -150,6 +152,56 @@ export function parseUrlState(search: string): ParsedUrlState {
   const paperColor = parseHexColor(qs.get('paperColor'));
   if (paperColor !== undefined) {
     configPatch.paperColor = paperColor;
+  }
+
+  const combMode = qs.get('combMode');
+  if (isValidCombMode(combMode)) {
+    configPatch.combMode = combMode;
+  }
+
+  const combPattern = qs.get('combPattern');
+  if (isValidCombPattern(combPattern)) {
+    configPatch.combPattern = combPattern;
+  }
+
+  const combTines = parseNum(qs.get('combTines'));
+  if (combTines !== undefined && Number.isInteger(combTines) && combTines >= 1 && combTines <= 64) {
+    configPatch.combTines = combTines;
+  }
+
+  const combSpacing = parseNum(qs.get('combSpacing'));
+  if (combSpacing !== undefined && combSpacing > 0 && combSpacing <= 0.5) {
+    configPatch.combSpacing = combSpacing;
+  }
+
+  const combTineRadius = parseNum(qs.get('combTineRadius'));
+  if (combTineRadius !== undefined && combTineRadius >= 0.001 && combTineRadius <= 0.2) {
+    configPatch.combTineRadius = combTineRadius;
+  }
+
+  const combTineWidthScale = parseNum(qs.get('combTineWidthScale'));
+  if (combTineWidthScale !== undefined && combTineWidthScale >= 0.1 && combTineWidthScale <= 5.0) {
+    configPatch.combTineWidthScale = combTineWidthScale;
+  }
+
+  const combWakeStrength = parseNum(qs.get('combWakeStrength'));
+  if (combWakeStrength !== undefined && combWakeStrength >= 0 && combWakeStrength <= 10) {
+    configPatch.combWakeStrength = combWakeStrength;
+  }
+
+  const curlNoiseScale = parseNum(qs.get('curlNoiseScale'));
+  if (curlNoiseScale !== undefined && curlNoiseScale >= 1 && curlNoiseScale <= 32) {
+    configPatch.curlNoiseScale = curlNoiseScale;
+  }
+
+  const curlNoiseStrength = parseNum(qs.get('curlNoiseStrength'));
+  if (curlNoiseStrength !== undefined && curlNoiseStrength >= 0 && curlNoiseStrength <= 10) {
+    configPatch.curlNoiseStrength = curlNoiseStrength;
+  }
+
+  const exportDpi = parseNum(qs.get('exportDpi'));
+  if (exportDpi !== undefined && Number.isInteger(exportDpi) && exportDpi >= 72 && exportDpi <= 1200) {
+    configPatch.exportDpi = exportDpi;
   }
 
   const seed = parseNum(qs.get('seed'));

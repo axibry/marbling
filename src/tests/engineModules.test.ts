@@ -112,6 +112,107 @@ describe('validation.ts — config, pigment, obstacle, and recipe op validation'
     expect(() => validateRecipeOp({ type: 'step', count: -1 })).toThrow(/Invalid step count/);
     expect(() => validateRecipeOp({ type: 'unknown' } as unknown as RecipeOp)).toThrow(/Unknown recipe op type/);
   });
+
+  it('validates Milestone 4 comb and curl-noise config fields and recipe ops', () => {
+    expect(() =>
+      validateConfigPatch({
+        combMode: 'hybrid',
+        combTines: 12,
+        combSpacing: 0.04,
+        combTineRadius: 0.015,
+        combTineWidthScale: 1.5,
+        combWakeStrength: 1.8,
+        combPattern: 'bouquet2way',
+        curlNoiseStrength: 1.2,
+        curlNoiseScale: 6,
+        exportDpi: 300,
+      }),
+    ).not.toThrow();
+
+    expect(() => validateConfigPatch({ combMode: 'bogus' as 'analytic' })).toThrow(/Invalid combMode/);
+    expect(() => validateConfigPatch({ combPattern: 'bogus' as 'bouquet' })).toThrow(/Invalid combPattern/);
+    expect(() => validateConfigPatch({ combTines: 0 })).toThrow(/Invalid combTines/);
+    expect(() => validateConfigPatch({ combSpacing: 0 })).toThrow(/Invalid combSpacing/);
+    expect(() => validateConfigPatch({ combTineRadius: 0.5 })).toThrow(/Invalid combTineRadius/);
+    expect(() => validateConfigPatch({ combTineWidthScale: 0 })).toThrow(/Invalid combTineWidthScale/);
+    expect(() => validateConfigPatch({ combWakeStrength: -1 })).toThrow(/Invalid combWakeStrength/);
+    expect(() => validateConfigPatch({ curlNoiseStrength: -0.5 })).toThrow(/Invalid curlNoiseStrength/);
+    expect(() => validateConfigPatch({ curlNoiseScale: 0 })).toThrow(/Invalid curlNoiseScale/);
+    expect(() => validateConfigPatch({ exportDpi: 10 })).toThrow(/Invalid exportDpi/);
+
+    expect(() =>
+      validateRecipeOp({
+        type: 'comb-pass',
+        mode: 'analytic',
+        pass: {
+          strokes: [{ points: [[0.1, 0.5], [0.9, 0.5]], radius: 0.012 }],
+        },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateRecipeOp({
+        type: 'comb-pass',
+        pass: { strokes: [] },
+      }),
+    ).toThrow(/strokes/);
+    expect(() =>
+      validateRecipeOp({
+        type: 'comb-pass',
+        pass: { strokes: [{ points: [[0.1, 0.5]], radius: 0.01 }] },
+      }),
+    ).toThrow(/points/);
+    expect(() =>
+      validateRecipeOp({
+        type: 'comb-pass',
+        pass: {
+          label: 123 as unknown as string,
+          strokes: [{ points: [[0.1, 0.5], [0.9, 0.5]], radius: 0.01 }],
+        },
+      }),
+    ).toThrow(/label/);
+    expect(() =>
+      validateRecipeOp({
+        type: 'comb-pass',
+        pass: {
+          strokes: [
+            {
+              points: Array.from({ length: 8193 }, (_, idx) => [idx / 8193, 0.5] as [number, number]),
+              radius: 0.01,
+            },
+          ],
+        },
+      }),
+    ).toThrow(/8192/);
+    expect(() =>
+      validateRecipeOp({
+        type: 'comb-pattern',
+        name: 'brushed',
+        mode: 'hybrid',
+        tineWidthScale: 1.2,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateRecipeOp({
+        type: 'comb-pattern',
+        name: 'invalid' as 'bouquet',
+      }),
+    ).toThrow(/comb-pattern\.name/);
+    expect(() =>
+      validateRecipeOp({
+        type: 'curl-noise',
+        strength: 1.0,
+        scale: 4,
+        seed: 7,
+        steps: 2,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateRecipeOp({
+        type: 'curl-noise',
+        strength: -1,
+      }),
+    ).toThrow(/curl-noise\.strength/);
+  });
 });
 
 describe('recipeLog.ts — canonical history, step coalescing, and explicit flag tracking', () => {

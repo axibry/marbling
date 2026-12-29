@@ -48,6 +48,15 @@ export const RECIPE_STATE_KEYS = [
   'dropSurfactant',
   'surfacePressure',
   'suminagashiRings',
+  'combMode',
+  'combTines',
+  'combSpacing',
+  'combTineRadius',
+  'combTineWidthScale',
+  'combWakeStrength',
+  'combPattern',
+  'curlNoiseStrength',
+  'curlNoiseScale',
 ] as const;
 
 export function buildInitialRecipe(config: SimConfig, name: PresetName): RecipeOp[] {

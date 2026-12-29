@@ -755,16 +755,25 @@ function evalGradientNoise2D(
 }
 
 function wallRamp(coord: number, bc: BoundaryMode): [number, number] {
-  if (bc !== 'walled') return [1.0, 0.0];
+  if (bc === 'periodic') return [1.0, 0.0];
   const d = WALL_CURL_TAPER_WIDTH;
-  if (coord <= 0 || coord >= 1) return [0.0, 0.0];
+  if (bc === 'walled') {
+    if (coord <= 0 || coord >= 1) return [0.0, 0.0];
+    if (coord < d) {
+      const t = coord / d;
+      return [fade(t), fadeDeriv(t) / d];
+    }
+    if (coord > 1.0 - d) {
+      const t = (1.0 - coord) / d;
+      return [fade(t), -fadeDeriv(t) / d];
+    }
+    return [1.0, 0.0];
+  }
+  // Inflow axis: taper smoothly to 0 at Dirichlet inlet coord == 0; open at outflow coord == 1
+  if (coord <= 0) return [0.0, 0.0];
   if (coord < d) {
     const t = coord / d;
     return [fade(t), fadeDeriv(t) / d];
-  }
-  if (coord > 1.0 - d) {
-    const t = (1.0 - coord) / d;
-    return [fade(t), -fadeDeriv(t) / d];
   }
   return [1.0, 0.0];
 }

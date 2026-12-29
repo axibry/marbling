@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import {
   VALID_ADVECTION_MODES,
   VALID_BOUNDARY_MODES,
+  VALID_COMB_MODES,
+  VALID_COMB_PATTERNS,
   VALID_DROP_MODES,
   VALID_INK_RES,
   VALID_OPTICAL_MODES,
@@ -13,6 +15,8 @@ import {
   defaultMaxDivergenceLimit,
   isValidAdvectionMode,
   isValidBoundaryMode,
+  isValidCombMode,
+  isValidCombPattern,
   isValidDropMode,
   isValidInkRes,
   isValidOpticalMode,
@@ -21,6 +25,8 @@ import {
   isValidViewMode,
   type AdvectionMode,
   type BoundaryMode,
+  type CombMode,
+  type CombPatternName,
   type DropMode,
   type InkRes,
   type OpticalMode,
@@ -45,6 +51,9 @@ interface CliArgs {
   numDrops?: number;
   dropRadius?: number;
   surfacePressure?: number;
+  combMode?: CombMode;
+  combPattern?: CombPatternName;
+  curlNoise?: number;
   bcX?: BoundaryMode;
   bcY?: BoundaryMode;
   steps: number;
@@ -253,6 +262,32 @@ export function parseCli(argv: string[]): CliArgs {
         args.size = val;
         break;
       }
+      case '--combMode': {
+        const val = requireValue(flag, ++i);
+        if (!isValidCombMode(val)) {
+          throw new Error(`Invalid --combMode "${val}". Expected one of: ${VALID_COMB_MODES.join(', ')}`);
+        }
+        args.combMode = val;
+        break;
+      }
+      case '--combPattern': {
+        const val = requireValue(flag, ++i);
+        if (!isValidCombPattern(val)) {
+          throw new Error(
+            `Invalid --combPattern "${val}". Expected one of: ${VALID_COMB_PATTERNS.join(', ')}`,
+          );
+        }
+        args.combPattern = val;
+        break;
+      }
+      case '--curlNoise': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isFinite(val) || val < 0 || val > 10) {
+          throw new Error(`Invalid --curlNoise "${val}". Expected a number in [0, 10].`);
+        }
+        args.curlNoise = val;
+        break;
+      }
       default:
         throw new Error(`Unknown CLI flag: "${flag}"`);
     }
@@ -282,6 +317,7 @@ async function main(): Promise<void> {
       ...(cli.numDrops !== undefined ? { numDrops: String(cli.numDrops) } : {}),
       ...(cli.dropRadius !== undefined ? { dropRadius: String(cli.dropRadius) } : {}),
       ...(cli.surfacePressure !== undefined ? { surfacePressure: String(cli.surfacePressure) } : {}),
+      ...(cli.combMode ? { combMode: cli.combMode } : {}),
       ...(cli.bcX ? { bcX: cli.bcX } : {}),
       ...(cli.bcY ? { bcY: cli.bcY } : {}),
       ...(cli.tiled ? { tiled: '1' } : {}),
@@ -295,6 +331,22 @@ async function main(): Promise<void> {
       const ops = JSON.parse(raw) as RecipeOp[];
       metrics = await page.evaluate(async (recipe) => window.__marbling!.runRecipe(recipe), ops);
     } else {
+      if (cli.combPattern) {
+        await page.evaluate(
+          async ({ pattern, mode }) => {
+            await window.__marbling!.applyCombPattern(pattern, { mode });
+          },
+          { pattern: cli.combPattern, mode: cli.combMode },
+        );
+      }
+      if (cli.curlNoise !== undefined && cli.curlNoise > 0) {
+        await page.evaluate(
+          async (strength) => {
+            await window.__marbling!.applyCurlNoise({ strength });
+          },
+          cli.curlNoise,
+        );
+      }
       metrics = await page.evaluate(async (n) => window.__marbling!.step(n), cli.steps);
     }
 

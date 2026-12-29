@@ -11,6 +11,8 @@ import {
   MAX_PIGMENTS,
   VALID_ADVECTION_MODES,
   VALID_BOUNDARY_MODES,
+  VALID_COMB_MODES,
+  VALID_COMB_PATTERNS,
   VALID_DROP_MODES,
   VALID_INK_RES,
   VALID_OBSTACLE_SHAPES,
@@ -21,6 +23,8 @@ import {
   VALID_WALL_SLIP_MODES,
   isValidAdvectionMode,
   isValidBoundaryMode,
+  isValidCombMode,
+  isValidCombPattern,
   isValidDropMode,
   isValidHexColor,
   isValidInkRes,
@@ -30,6 +34,7 @@ import {
   isValidSimRes,
   isValidViewMode,
   isValidWallSlipMode,
+  type CombPass,
   type PigmentSpec,
   type RecipeOp,
   type SimConfig,
@@ -315,6 +320,141 @@ export function validateConfigPatch(patch: Partial<SimConfig>): void {
   ) {
     throw new Error(`Invalid suminagashiRings "${String(patch.suminagashiRings)}". Expected an integer in [1, 32].`);
   }
+  if ('combMode' in raw && !isValidCombMode(patch.combMode)) {
+    throw new Error(
+      `Invalid combMode "${String(patch.combMode)}". Expected one of: ${VALID_COMB_MODES.join(', ')}`,
+    );
+  }
+  if (
+    'combTines' in raw &&
+    (!Number.isInteger(patch.combTines) || (patch.combTines as number) < 1 || (patch.combTines as number) > 64)
+  ) {
+    throw new Error(`Invalid combTines "${String(patch.combTines)}". Expected an integer in [1, 64].`);
+  }
+  if (
+    'combSpacing' in raw &&
+    (typeof patch.combSpacing !== 'number' ||
+      !Number.isFinite(patch.combSpacing) ||
+      patch.combSpacing <= 0 ||
+      patch.combSpacing > 0.5)
+  ) {
+    throw new Error(`Invalid combSpacing "${String(patch.combSpacing)}". Expected a number in (0, 0.5].`);
+  }
+  if (
+    'combTineRadius' in raw &&
+    (typeof patch.combTineRadius !== 'number' ||
+      !Number.isFinite(patch.combTineRadius) ||
+      patch.combTineRadius < 0.001 ||
+      patch.combTineRadius > 0.2)
+  ) {
+    throw new Error(`Invalid combTineRadius "${String(patch.combTineRadius)}". Expected a number in [0.001, 0.2].`);
+  }
+  if (
+    'combTineWidthScale' in raw &&
+    (typeof patch.combTineWidthScale !== 'number' ||
+      !Number.isFinite(patch.combTineWidthScale) ||
+      patch.combTineWidthScale < 0.1 ||
+      patch.combTineWidthScale > 5.0)
+  ) {
+    throw new Error(`Invalid combTineWidthScale "${String(patch.combTineWidthScale)}". Expected a number in [0.1, 5.0].`);
+  }
+  if (
+    'combWakeStrength' in raw &&
+    (typeof patch.combWakeStrength !== 'number' ||
+      !Number.isFinite(patch.combWakeStrength) ||
+      patch.combWakeStrength < 0 ||
+      patch.combWakeStrength > 10)
+  ) {
+    throw new Error(`Invalid combWakeStrength "${String(patch.combWakeStrength)}". Expected a number in [0, 10].`);
+  }
+  if ('combPattern' in raw && !isValidCombPattern(patch.combPattern)) {
+    throw new Error(
+      `Invalid combPattern "${String(patch.combPattern)}". Expected one of: ${VALID_COMB_PATTERNS.join(', ')}`,
+    );
+  }
+  if (
+    'curlNoiseStrength' in raw &&
+    (typeof patch.curlNoiseStrength !== 'number' ||
+      !Number.isFinite(patch.curlNoiseStrength) ||
+      patch.curlNoiseStrength < 0 ||
+      patch.curlNoiseStrength > 10)
+  ) {
+    throw new Error(`Invalid curlNoiseStrength "${String(patch.curlNoiseStrength)}". Expected a number in [0, 10].`);
+  }
+  if (
+    'curlNoiseScale' in raw &&
+    (typeof patch.curlNoiseScale !== 'number' ||
+      !Number.isFinite(patch.curlNoiseScale) ||
+      patch.curlNoiseScale < 1 ||
+      patch.curlNoiseScale > 32)
+  ) {
+    throw new Error(`Invalid curlNoiseScale "${String(patch.curlNoiseScale)}". Expected a number in [1, 32].`);
+  }
+  if (
+    'exportDpi' in raw &&
+    (!Number.isInteger(patch.exportDpi) || (patch.exportDpi as number) < 72 || (patch.exportDpi as number) > 1200)
+  ) {
+    throw new Error(`Invalid exportDpi "${String(patch.exportDpi)}". Expected an integer in [72, 1200].`);
+  }
+}
+
+export function validateCombPass(pass: unknown, label = 'comb-pass.pass'): void {
+  if (!pass || typeof pass !== 'object' || Array.isArray(pass)) {
+    throw new Error(`Invalid ${label}: expected a CombPass object.`);
+  }
+  const p = pass as Partial<CombPass>;
+  if (!Array.isArray(p.strokes) || p.strokes.length === 0) {
+    throw new Error(`Invalid ${label}.strokes: expected a non-empty array of strokes.`);
+  }
+  if (p.strokes.length > 512) {
+    throw new Error(`Invalid ${label}.strokes length (${p.strokes.length}). Maximum allowed is 512.`);
+  }
+  if (p.mode !== undefined && !isValidCombMode(p.mode)) {
+    throw new Error(`Invalid ${label}.mode "${String(p.mode)}". Expected one of: ${VALID_COMB_MODES.join(', ')}`);
+  }
+  if (p.speed !== undefined) {
+    const sp = assertFiniteNumber(p.speed, `${label}.speed`);
+    if (sp <= 0) throw new Error(`Invalid ${label}.speed "${sp}". Expected a positive finite number.`);
+  }
+  if (p.label !== undefined && typeof p.label !== 'string') {
+    throw new Error(`Invalid ${label}.label "${String(p.label)}". Expected a string.`);
+  }
+  let totalPoints = 0;
+  for (let i = 0; i < p.strokes.length; i++) {
+    const s = p.strokes[i] as unknown as Record<string, unknown> | null;
+    if (!s || typeof s !== 'object' || Array.isArray(s)) {
+      throw new Error(`Invalid ${label}.strokes[${i}]: expected a CombStroke object.`);
+    }
+    if (!Array.isArray(s.points) || s.points.length < 2) {
+      throw new Error(`Invalid ${label}.strokes[${i}].points: expected at least 2 [x, y] points.`);
+    }
+    if (s.points.length > 8192) {
+      throw new Error(`Invalid ${label}.strokes[${i}].points length (${s.points.length}). Maximum allowed is 8192.`);
+    }
+    totalPoints += s.points.length;
+    if (totalPoints > 65536) {
+      throw new Error(`Invalid ${label} total vertex count (${totalPoints}). Maximum allowed per pass is 65536.`);
+    }
+    for (let j = 0; j < s.points.length; j++) {
+      const pt = s.points[j];
+      if (!Array.isArray(pt) || pt.length !== 2) {
+        throw new Error(`Invalid ${label}.strokes[${i}].points[${j}]: expected [x, y] tuple.`);
+      }
+      assertFiniteNumber(pt[0], `${label}.strokes[${i}].points[${j}][0]`);
+      assertFiniteNumber(pt[1], `${label}.strokes[${i}].points[${j}][1]`);
+    }
+    const r = assertFiniteNumber(s.radius, `${label}.strokes[${i}].radius`);
+    if (r <= 0 || r > 0.25) {
+      throw new Error(`Invalid ${label}.strokes[${i}].radius "${r}". Expected a number in (0, 0.25].`);
+    }
+    if (s.speed !== undefined) {
+      const sp = assertFiniteNumber(s.speed, `${label}.strokes[${i}].speed`);
+      if (sp <= 0) throw new Error(`Invalid ${label}.strokes[${i}].speed "${sp}". Expected a positive number.`);
+    }
+    if (s.infinite !== undefined && typeof s.infinite !== 'boolean') {
+      throw new Error(`Invalid ${label}.strokes[${i}].infinite "${String(s.infinite)}". Expected a boolean.`);
+    }
+  }
 }
 
 export function validateRecipeOp(op: RecipeOp): void {
@@ -422,6 +562,54 @@ export function validateRecipeOp(op: RecipeOp): void {
       if (op.seed !== undefined) assertFiniteNumber(op.seed, 'generate-stone.seed');
       if (op.clearFirst !== undefined && typeof op.clearFirst !== 'boolean') {
         throw new Error(`Invalid generate-stone.clearFirst "${String(op.clearFirst)}". Expected a boolean.`);
+      }
+      return;
+    }
+    case 'comb-pass': {
+      validateCombPass(op.pass, 'comb-pass.pass');
+      if (op.mode !== undefined && !isValidCombMode(op.mode)) {
+        throw new Error(`Invalid comb-pass.mode "${String(op.mode)}". Expected one of: ${VALID_COMB_MODES.join(', ')}`);
+      }
+      return;
+    }
+    case 'comb-pattern': {
+      if (!isValidCombPattern(op.name)) {
+        throw new Error(
+          `Invalid comb-pattern.name "${String(op.name)}". Expected one of: ${VALID_COMB_PATTERNS.join(', ')}`,
+        );
+      }
+      if (op.mode !== undefined && !isValidCombMode(op.mode)) {
+        throw new Error(`Invalid comb-pattern.mode "${String(op.mode)}". Expected one of: ${VALID_COMB_MODES.join(', ')}`);
+      }
+      if (op.tineWidthScale !== undefined) {
+        const s = assertFiniteNumber(op.tineWidthScale, 'comb-pattern.tineWidthScale');
+        if (s < 0.1 || s > 5.0) {
+          throw new Error(`Invalid comb-pattern.tineWidthScale "${s}". Expected a number in [0.1, 5.0].`);
+        }
+      }
+      return;
+    }
+    case 'curl-noise': {
+      if (op.strength !== undefined) {
+        const st = assertFiniteNumber(op.strength, 'curl-noise.strength');
+        if (st < 0 || st > 10) {
+          throw new Error(`Invalid curl-noise.strength "${st}". Expected a number in [0, 10].`);
+        }
+      }
+      if (op.scale !== undefined) {
+        const sc = assertFiniteNumber(op.scale, 'curl-noise.scale');
+        if (sc < 1 || sc > 32) {
+          throw new Error(`Invalid curl-noise.scale "${sc}". Expected a number in [1, 32].`);
+        }
+      }
+      if (op.seed !== undefined) {
+        assertFiniteNumber(op.seed, 'curl-noise.seed');
+      }
+      if (op.steps !== undefined) {
+        const steps = assertFiniteNumber(op.steps, 'curl-noise.steps');
+        if (!Number.isInteger(steps) || steps < 0 || steps > 200) {
+          throw new Error(`Invalid curl-noise.steps "${steps}". Expected an integer in [0, 200].`);
+        }
       }
       return;
     }

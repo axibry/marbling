@@ -7,6 +7,9 @@ import { MetricsCollector } from './metrics';
 import { FluidRenderer } from './renderer';
 import { FlowMapSystem } from './flowMap';
 import { DropSystem } from './drops';
+import { CombSystem } from './combs';
+import { generateCombPattern } from './combPatterns';
+import { parseSvgCombingPattern } from './svgCombing';
 import {
   evalKubelkaMunkRgb,
   generateMarblingPalette,
@@ -59,6 +62,9 @@ import {
   computeViscositySorParams,
   isValidPreset,
   isValidViewMode,
+  type CombMode,
+  type CombPass,
+  type CombPatternName,
   type FieldRect,
   type InspectableField,
   type ParametricObstacle,
@@ -85,6 +91,7 @@ export class SimulationEngine {
   private readonly renderer: FluidRenderer;
   private readonly flowMap: FlowMapSystem;
   private readonly dropSystem: DropSystem;
+  private readonly combSystem: CombSystem;
   private readonly rng: SeededRng;
 
   private readonly bcKernels: Record<'bc_u' | 'bc_v', ComputeKernel>;
@@ -143,10 +150,11 @@ export class SimulationEngine {
   private solidCpu: Float32Array;
   private solidCount = 0;
 
-  // Milestone 3 pigment/drop cursors and UI-only ink volume preview
+  // Milestone 3 & 4 deterministic cursors and UI-only ink volume preview
   private autoPigmentCursor = 0;
   private paletteSeedCounter = 1;
   private stoneSeedCounter = 1;
+  private curlNoiseSeedCounter = 0;
   private uiPreviewInkVolume = 0;
 
   private constructor(
@@ -158,6 +166,7 @@ export class SimulationEngine {
     renderer: FluidRenderer,
     flowMap: FlowMapSystem,
     dropSystem: DropSystem,
+    combSystem: CombSystem,
     bcKernels: SimulationEngine['bcKernels'],
     advectKernels: SimulationEngine['advectKernels'],
     viscKernels: SimulationEngine['viscKernels'],
@@ -172,6 +181,7 @@ export class SimulationEngine {
     this.renderer = renderer;
     this.flowMap = flowMap;
     this.dropSystem = dropSystem;
+    this.combSystem = combSystem;
     this.rng = new SeededRng(config.seed);
     this.solidCpu = new Float32Array(grid.n * grid.n);
 
@@ -207,6 +217,7 @@ export class SimulationEngine {
       renderer,
       flowMap,
       dropSystem,
+      combSystem,
       bcKernels,
       advectKernels,
       viscKernels,
@@ -218,6 +229,7 @@ export class SimulationEngine {
       FluidRenderer.create(gpu),
       FlowMapSystem.create(gpu, config.simRes, config.inkRes),
       DropSystem.create(gpu, config.simRes),
+      CombSystem.create(gpu),
       ComputeKernel.createMany(gpu, 'mac_bc.wgsl', macBcWgsl, ['bc_u', 'bc_v'] as const),
       ComputeKernel.createMany(gpu, 'advect.wgsl', advectWgsl, ['advect_u', 'advect_v'] as const),
       ComputeKernel.createMany(gpu, 'viscosity.wgsl', viscosityWgsl, ['diffuse_u', 'diffuse_v'] as const),
@@ -246,6 +258,7 @@ export class SimulationEngine {
       renderer,
       flowMap,
       dropSystem,
+      combSystem,
       bcKernels,
       advectKernels,
       viscKernels,
@@ -547,6 +560,7 @@ export class SimulationEngine {
     this.rng.reseed(this.config.seed);
     this.paletteSeedCounter = 1;
     this.stoneSeedCounter = 1;
+    this.curlNoiseSeedCounter = 0;
     this.recipeLog.push({ type: 'config', patch: { seed: this.config.seed } });
     this.emitConfig();
   }
@@ -606,6 +620,78 @@ export class SimulationEngine {
     });
   }
 
+  /** Executes a single simultaneous multi-tine comb pass in analytic, hybrid, or physical mode. */
+  async applyCombPass(pass: CombPass, mode?: CombMode): Promise<void> {
+    await this.applyOp({ type: 'comb-pass', pass, mode }, true);
+  }
+
+  /** Applies one of the 8 built-in traditional/modern marbling pattern presets. */
+  async applyCombPattern(
+    name?: CombPatternName,
+    opts: { mode?: CombMode; tineWidthScale?: number } = {},
+  ): Promise<void> {
+    await this.runExclusive(async () => {
+      await this.applyOpUnlocked(
+        {
+          type: 'comb-pattern',
+          name: name ?? this.config.combPattern,
+          mode: opts.mode,
+          tineWidthScale: opts.tineWidthScale,
+        },
+        true,
+      );
+      await this.gpu.device.queue.onSubmittedWorkDone();
+    });
+  }
+
+  /**
+   * Parses an SVG combing pattern document into ordered simultaneous passes and executes them.
+   * Records self-contained `comb-pass` ops into the recipe log so exported JSON recipes replay cleanly.
+   */
+  async importSvgPattern(
+    svgText: string,
+    opts: { tineWidthScale?: number; mode?: CombMode } = {},
+  ): Promise<CombPass[]> {
+    return this.runExclusive(async () => {
+      const scale = opts.tineWidthScale ?? this.config.combTineWidthScale;
+      const passes = parseSvgCombingPattern(svgText, scale);
+      const ops: RecipeOp[] = passes.map((pass) => ({
+        type: 'comb-pass',
+        pass,
+        mode: opts.mode ?? pass.mode ?? this.config.combMode,
+      }));
+      await this.applyOpBatchUnlocked(ops, true, false);
+      await this.gpu.device.queue.onSubmittedWorkDone();
+      return passes;
+    });
+  }
+
+  /** Injects divergence-free 2D curl-noise velocity distortion (and optional advection steps). */
+  async applyCurlNoise(
+    opts: { strength?: number; scale?: number; seed?: number; steps?: number } = {},
+  ): Promise<void> {
+    await this.applyOp(
+      {
+        type: 'curl-noise',
+        strength: opts.strength,
+        scale: opts.scale,
+        seed: opts.seed,
+        steps: opts.steps,
+      },
+      true,
+    );
+  }
+
+  /**
+   * Resets marbling strokes/velocity cleanly while preserving the active palette, paper color,
+   * and boundary settings (reloads the current preset base).
+   */
+  async resetMarbling(): Promise<void> {
+    await this.runExclusive(() =>
+      this.loadPresetUnlocked(this.config.preset, true, false, false, false),
+    );
+  }
+
   exportRecipe(): RecipeOp[] {
     return this.recipeLog.export();
   }
@@ -643,6 +729,9 @@ export class SimulationEngine {
     if (patch.seed !== undefined) {
       this.config.seed = this.config.seed >>> 0;
       this.rng.reseed(this.config.seed);
+      this.paletteSeedCounter = 1;
+      this.stoneSeedCounter = 1;
+      this.curlNoiseSeedCounter = 0;
     }
 
     // Always upload live Kubelka-Munk palette uniform immediately (zero re-simulation for color/opacity/optical changes)
@@ -775,6 +864,7 @@ export class SimulationEngine {
     }
     this.flowMap.clearBindCaches();
     this.dropSystem.clearBindCaches();
+    this.combSystem.clearBindCaches();
   }
 
   private writeSimParams(dt: number): void {
@@ -883,6 +973,7 @@ export class SimulationEngine {
     this.autoPigmentCursor = 0;
     this.paletteSeedCounter = 1;
     this.stoneSeedCounter = 1;
+    this.curlNoiseSeedCounter = 0;
 
     applyPresetConfigDefaults(
       this.config,
@@ -1866,6 +1957,67 @@ export class SimulationEngine {
         break;
       }
 
+      case 'comb-pass': {
+        const mode = op.mode ?? op.pass.mode ?? this.config.combMode;
+        await this.executeCombPassUnlocked(op.pass, mode);
+        loggedOverride = {
+          type: 'comb-pass',
+          pass: structuredClone(op.pass),
+          mode,
+        };
+        break;
+      }
+
+      case 'comb-pattern': {
+        const mode = op.mode ?? this.config.combMode;
+        const tineWidthScale = op.tineWidthScale ?? this.config.combTineWidthScale;
+        const passes = generateCombPattern(op.name, tineWidthScale, mode);
+        for (const pass of passes) {
+          await this.executeCombPassUnlocked(pass, pass.mode ?? mode);
+        }
+        loggedOverride = {
+          type: 'comb-pattern',
+          name: op.name,
+          mode,
+          tineWidthScale,
+        };
+        break;
+      }
+
+      case 'curl-noise': {
+        const strength = op.strength ?? this.config.curlNoiseStrength;
+        const scale = op.scale ?? this.config.curlNoiseScale;
+        const seed =
+          op.seed !== undefined
+            ? Math.trunc(op.seed) | 0
+            : (this.config.seed + ++this.curlNoiseSeedCounter * 7919) | 0;
+        const steps = op.steps ?? 0;
+
+        this.combSystem.submitCurlNoise(
+          this.grid,
+          this.config,
+          strength,
+          scale,
+          seed,
+          (encoder) => {
+            this.encodeBoundaryAndProject(encoder);
+            this.flowMap.resetVelocityWindow(encoder, this.grid);
+            this.pendingVelWindowReset = false;
+          },
+        );
+        if (steps > 0) {
+          await this.stepUnlocked(steps, this.config.dt, false);
+        }
+        loggedOverride = {
+          type: 'curl-noise',
+          strength,
+          scale,
+          seed,
+          steps,
+        };
+        break;
+      }
+
       case 'set-palette': {
         const prevDensities = this.config.pigments.map((p) => p.density);
         this.config.pigments = clonePigments(op.pigments);
@@ -2176,12 +2328,43 @@ export class SimulationEngine {
     return out;
   }
 
+  private async executeCombPassUnlocked(pass: CombPass, mode: CombMode): Promise<void> {
+    if (mode === 'analytic') {
+      this.combSystem.submitAnalyticCombPass(pass, this.grid, this.flowMap, this.config);
+      return;
+    }
+    if (mode === 'hybrid') {
+      this.combSystem.submitAnalyticCombPass(pass, this.grid, this.flowMap, this.config);
+      this.combSystem.submitHybridWakeImpulse(pass, this.grid, this.config, (encoder) => {
+        this.encodeBoundaryAndProject(encoder);
+        this.flowMap.resetVelocityWindow(encoder, this.grid);
+        this.pendingVelWindowReset = false;
+      });
+      return;
+    }
+    // Physical mode: immersed-boundary moving cylindrical tines stepping through the fluid solver
+    await this.combSystem.runPhysicalCombPass(
+      pass,
+      this.grid,
+      this.config,
+      (subDt) => {
+        const encoder = this.gpu.device.createCommandEncoder({ label: `combs:physical-step:${this.stepCount}` });
+        this.encodeStep(encoder, subDt);
+        this.gpu.device.queue.submit([encoder.finish()]);
+      },
+      () => {
+        this.pendingVelWindowReset = true;
+      },
+    );
+  }
+
   destroy(): void {
     this.destroyed = true;
     this.pendingInteractiveOps.length = 0;
     this.metricsCollector.destroy();
     this.solver.destroy();
     this.dropSystem.destroy();
+    this.combSystem.destroy();
     this.flowMap.destroy();
     this.grid.destroy();
     this.renderer.destroy();
