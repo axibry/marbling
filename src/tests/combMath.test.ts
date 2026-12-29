@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MIXWELL_GPU_MAX_NEAR_STROKES,
   buildInteractiveCombPass,
   buildInteractiveCombPolylinePass,
   computePhysicalCombSubsteps,
@@ -9,6 +10,7 @@ import {
   evalMixwellPassPullback,
   evalMixwellSegmentReverseDrift,
   getCombTineOffsets,
+  measureMixwellPassCulling,
   mixwellBrushMatrix,
   mixwellRdLine1D,
   mixwellTineInsertionMap,
@@ -370,5 +372,30 @@ describe('Divergence-free 2D Curl Noise math', () => {
     const tinyStroke = computePhysicalCombSubsteps(0.04, 0.02, 64, dt);
     expect(tinyStroke.substeps).toBe(4);
     expect(tinyStroke.subDt).toBeGreaterThanOrEqual(0.2 * dt - 1e-12);
+  });
+
+  it('deterministically bounds GPU AABB near-list culling work on dense brushed combs without timing flakes', () => {
+    const passes = generateCombPattern('brushed', 1.0, 'analytic');
+    expect(passes.length).toBeGreaterThanOrEqual(2);
+    for (const pass of passes) {
+      const m = measureMixwellPassCulling(pass, 'walled', 'walled', 64);
+      expect(m.totalStrokes).toBeGreaterThanOrEqual(24);
+      // Every pixel stays strictly inside the GPU near-list fast path (no full-scan overflow)
+      expect(m.overflowPixels).toBe(0);
+      expect(m.maxNearStrokes).toBeLessThanOrEqual(MIXWELL_GPU_MAX_NEAR_STROKES);
+      // Spatial AABB culling reduces active bristles per pixel far below scanning all bristles
+      expect(m.meanNearStrokes).toBeLessThan(m.totalStrokes * 0.4);
+    }
+
+    // Localized single tine early-outs the vast majority of tray pixels
+    const single = measureMixwellPassCulling(
+      { strokes: [{ points: [[0.2, 0.5], [0.8, 0.5]], radius: 0.008 }] },
+      'walled',
+      'walled',
+      64,
+    );
+    expect(single.earlyOutPixels).toBeGreaterThan(single.sampledPixels * 0.7);
+    expect(single.maxNearStrokes).toBe(1);
+    expect(single.overflowPixels).toBe(0);
   });
 });
