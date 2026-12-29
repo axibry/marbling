@@ -150,7 +150,7 @@ describe('SVG combing pattern importer', () => {
 });
 
 describe('Built-in marbling combing pattern presets', () => {
-  it('generates valid in-bounds multi-pass CombPass arrays for all 8 named patterns and evaluates cleanly on periodic & walled trays', () => {
+  it('generates valid in-bounds multi-pass CombPass arrays for all 11 named patterns and evaluates cleanly on periodic & walled trays', () => {
     expect(VALID_COMB_PATTERNS).toEqual([
       'bouquet',
       'bouquet2way',
@@ -160,6 +160,9 @@ describe('Built-in marbling combing pattern presets', () => {
       'chrysanthemum',
       'spiked',
       'brushed',
+      'truchet',
+      'hexagonal',
+      'hyperbolic',
     ]);
 
     expect(() => generateCombPattern('bouquet', NaN)).toThrow();

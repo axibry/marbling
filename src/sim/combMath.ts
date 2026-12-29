@@ -25,6 +25,9 @@ export const VALID_COMB_PATTERNS = [
   'chrysanthemum',
   'spiked',
   'brushed',
+  'truchet',
+  'hexagonal',
+  'hyperbolic',
 ] as const;
 export type CombPatternName = (typeof VALID_COMB_PATTERNS)[number];
 

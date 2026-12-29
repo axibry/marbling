@@ -219,4 +219,62 @@ describe('Thin-film Kubelka-Munk optical model (Milestone 3)', () => {
     expect(k25.kr).toBeGreaterThan(k0.kr * 0.45);
     expect(k25.kg).toBeGreaterThan(k0.kg * 0.4);
   });
+
+  it('defines 5 curated 8-pigment palettes and computes thin-film Kubelka-Munk swatch previews', async () => {
+    const km = await import('../sim/kubelkaMunk');
+    const curated = (km as unknown as {
+      CURATED_PALETTES: Array<{
+        id: string;
+        name: string;
+        paperColor: string;
+        numColors: number;
+        pigments: PigmentSpec[];
+      }>;
+    }).CURATED_PALETTES;
+    const previewFn = (km as unknown as {
+      computePigmentSwatchPreview: (
+        spec: Pick<PigmentSpec, 'color' | 'opacity'>,
+        paperColor: string,
+      ) => { thinHex: string; midHex: string; thickHex: string };
+    }).computePigmentSwatchPreview;
+
+    expect(curated.map((p) => p.id)).toEqual([
+      'traditional-ebru',
+      'suminagashi-ink',
+      'jovian-ochre',
+      'indigo-gold',
+      'botanical',
+    ]);
+    for (const preset of curated) {
+      expect(preset.name.length).toBeGreaterThan(0);
+      expect(isValidHexColor(preset.paperColor)).toBe(true);
+      expect(preset.numColors).toBeGreaterThanOrEqual(2);
+      expect(preset.numColors).toBeLessThanOrEqual(MAX_PIGMENTS);
+      expect(preset.pigments).toHaveLength(MAX_PIGMENTS);
+      for (const spec of preset.pigments) {
+        expect(isValidHexColor(spec.color)).toBe(true);
+        expect(spec.opacity).toBeGreaterThanOrEqual(0);
+        expect(spec.opacity).toBeLessThanOrEqual(1);
+        expect(spec.density).toBeGreaterThanOrEqual(-1);
+        expect(spec.density).toBeLessThanOrEqual(1);
+        expect(spec.viscosity).toBeGreaterThanOrEqual(0);
+        expect(spec.viscosity).toBeLessThanOrEqual(2);
+        expect(spec.surfactant).toBeGreaterThanOrEqual(0);
+        expect(spec.surfactant).toBeLessThanOrEqual(3);
+      }
+    }
+
+    const preview = previewFn({ color: '#174061', opacity: 0.65 }, '#f4efe6');
+    expect(preview.thinHex).toMatch(/^#[0-9a-f]{6}$/);
+    expect(preview.midHex).toMatch(/^#[0-9a-f]{6}$/);
+    expect(preview.thickHex).toMatch(/^#[0-9a-f]{6}$/);
+
+    const paperRgb = hexToRgbNormalized('#f4efe6');
+    const dist = (hex: string) => {
+      const rgb = hexToRgbNormalized(hex);
+      return Math.hypot(rgb[0] - paperRgb[0], rgb[1] - paperRgb[1], rgb[2] - paperRgb[2]);
+    };
+    expect(dist(preview.thinHex)).toBeLessThan(dist(preview.midHex));
+    expect(dist(preview.midHex)).toBeLessThan(dist(preview.thickHex));
+  });
 });

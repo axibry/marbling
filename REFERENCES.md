@@ -127,3 +127,30 @@ A running log of papers, blog posts, and algorithms informing this digital marbl
   - Exact discrete MAC Weber-gauge boundary extraction (`lfm_compute_outflow_sl` + `lfm_build_outflow_gauge` in `src/sim/shaders/lfm_velocity.wgsl`, CPU reference `buildOutflowWeberGauge` in `src/sim/flowMapMath.ts`) integrating tangential increments $(m_t - v_{\text{SL}})$ along open outflow edges (with periodic loop closure, cyclic arc handling on obstructed periodic exits, and shared corner anchoring on double-outflow domains; `diagnoseDomainTopology` in `src/sim/obstacles.ts` enforces a single connected open outflow arc so 1D boundary integration is exact on every admissible domain) and feeding `p_out` into `compute_div_rhs` / `project_u` / `project_v` (`src/sim/shaders/divergence_project.wgsl`) so Covector/LFM projection cancels $-\nabla \varphi$ and enforces physical ambient pressure without spurious exit boundary layers.
   - Energy-stable open-boundary backflow pressure $p_{\text{DK}} = -\frac{1}{2}(N \Delta t)|\mathbf{u}|^2 \Theta_0(\mathbf{u}\cdot\mathbf{n})$ (in discrete MAC grid pressure units, full $\beta = 1.0$, overflow-guarded and 5-point binomial filtered `[1, 4, 6, 4, 1]/16` to eliminate high-wavenumber Nyquist ringing) combined with resolution-independent exterior ambient decay on backflow characteristics (`src/sim/shaders/lfm_velocity.wgsl`, `src/sim/shaders/advect.wgsl`) to prevent exiting von Kármán vortices from igniting reverse backflow jets.
 
+---
+
+## Implemented in Milestone 6
+
+### Cyril Soler & Sébastien Truchet — *Smith–Truchet Dual-Arc Tilings* (1704 / 1987)
+- **Source:** Truchet, S. (1704). *Mémoire sur les combinaisons*; Smith, C. S. (1987). *The tiling patterns of Sébastien Truchet and the topology of structural hierarchy*. Leonardo 20(4), 373–385.
+- **Ideas adopted:**
+  - Balanced 4×4 periodic Smith–Truchet quarter-circle arc combing preset (`truchet`) and 120° regular honeycomb lattice (`hexagonal`) compiled cleanly into multi-pass direction-preserving Mixwell cylindrical-tine `CombPass` strokes (`src/sim/combPatterns.ts`).
+
+### Henri Poincaré — *Poincaré Disk Hyperbolic Geodesics*
+- **Source:** Standard conformal Poincaré disk model of the hyperbolic plane $\mathbb{H}^2$, where geodesics are orthogonal Euclidean circle arcs intersecting the disk boundary at right angles.
+- **Ideas adopted:**
+  - Exact orthogonal circular arc helper (`poincareGeodesicArc` in `src/sim/combPatterns.ts`) generating a 7-fold rotationally symmetric `hyperbolic` combing tiling preset (`src/sim/combPatterns.ts`).
+
+### Direct Velocity Brushes & Image-Encoded Vector Fields
+- **Source:** Real-time flow-map RG vector encoding (`u = 2R - 1, v = 2G - 1`, alpha-premultiplied box downsampling) and Bridson et al. (SIGGRAPH 2007) luminance streamfunction curl $(\partial_y L, -\partial_x L)$.
+- **Ideas adopted:**
+  - Smooth singularity-free $C^\infty$ direct velocity brushes (`directional`, `vortex-cw`, `vortex-ccw`, plus midpoint-centered divergence-free 4-lobe starburst streamfunction curl $\psi(\mathbf{x}) = 1.5\,dx\,dy\,(dx^2 - dy^2)e^{-(dx^2+dy^2)}$ for `radial-out`/`radial-in`), analytic preset velocity fields (`vortex-lattice`, `swirl-ring`, `radial-burst`), and arbitrary 2D image-to-velocity-field decoding injected through the MAC MGPCG projection pipeline (`src/sim/velocityField.ts`, `src/sim/shaders/velocity_field.wgsl`).
+
+### Non-Destructive Procedural Operation Timeline & Offline Tiled Print Export
+- **Source:** Non-destructive parametric DAG/stack replay workflows (common in procedural graphics and digital paint tools) and viewport-tiled WebGPU offscreen rendering.
+- **Ideas adopted:**
+  - Pure operation timeline model over the canonical `RecipeOp[]` log with locked setup prefix, coalesced `stir`/`velocity-brush` row collapsing, inline parameter editing, mute/unmute, reorder, delete, and auto-pausing scrub playback backed by single-step `'timeline'` undo (`src/sim/timeline.ts`, `src/ui/timeline.ts`, `src/sim/history.ts`).
+  - Gap-free top-to-bottom `uvRect`-transformed tiled offscreen print export (`2K–8K`, reusable per-dimension GPU readback cache, optional higher-`inkRes` recipe replay with lossless live session restore, and embedded `pHYs` DPI metadata) (`src/sim/offlineExport.ts`, `src/sim/renderer.ts`, `src/sim/shaders/render.wgsl`).
+  - Visual thin-film Kubelka–Munk pigment palette dock rendering live paper-to-masstone gradient wells (`h = 0.25, 0.75, 1.8`) with zero-history live uniform preview and 5 curated palettes (`src/sim/kubelkaMunk.ts`, `src/ui/paletteDock.ts`).
+
+

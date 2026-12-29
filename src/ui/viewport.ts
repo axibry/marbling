@@ -4,6 +4,7 @@ import {
   getCombTineOffsets,
 } from '../sim/combMath';
 import { computeEffectiveDropParams } from '../sim/dropMath';
+import { flipVelocityBrushMode } from '../sim/velocityField';
 import {
   DEFAULT_AIRFOIL_ASPECT,
   DEFAULT_ELLIPSE_ASPECT,
@@ -348,6 +349,7 @@ export class CanvasViewport {
   private strokeTool: ToolMode = 'stir';
   private strokePigment = 0;
   private stirUndoQueued = false;
+  private activeStrokeId = 0;
   private combTiled = false;
   private combStartU = 0;
   private combStartV = 0;
@@ -736,6 +738,11 @@ export class CanvasViewport {
           this.updateAirfoilPreviewAspect(cfg.obstacleAspect, false);
         }
       }
+    } else if (activeTool === 'velocity') {
+      trayRadius = cfg.brushRadius;
+      const isDir = cfg.velocityBrushMode === 'directional';
+      borderColor = isDir ? 'rgba(240, 180, 90, 0.9)' : 'rgba(86, 182, 194, 0.95)';
+      borderStyle = isDir ? 'solid' : 'dashed';
     } else {
       trayRadius = cfg.brushRadius;
     }
@@ -792,7 +799,8 @@ export class CanvasViewport {
 
   private bindEvents(): void {
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && !isTypingTarget(e.target)) {
+      const inLeftRail = e.target instanceof HTMLElement && e.target.closest('#left-rail') !== null;
+      if (e.code === 'Space' && !isTypingTarget(e.target) && !inLeftRail) {
         // Prevent Space from activating a focused toolbar button or Tweakpane checkbox
         e.preventDefault();
         this.spaceHeld = true;
@@ -830,7 +838,8 @@ export class CanvasViewport {
       if (this.activePointerId !== null) return;
 
       const isPanAction = e.button === 1 || this.spaceHeld;
-      const supportsRightClick = this.tool === 'obstacle' || this.tool === 'drop';
+      const supportsRightClick =
+        this.tool === 'obstacle' || this.tool === 'drop' || this.tool === 'velocity';
       if (!isPanAction && e.button !== 0 && !(e.button === 2 && supportsRightClick)) {
         return;
       }
@@ -855,6 +864,10 @@ export class CanvasViewport {
       this.isDrawing = true;
       this.strokeTool = this.tool;
       this.stirUndoQueued = false;
+      this.activeStrokeId =
+        this.strokeTool === 'stir' || this.strokeTool === 'velocity' || this.strokeTool === 'dye'
+          ? this.engine.allocateStrokeId()
+          : 0;
       this.eraseMode = e.button === 2 || e.altKey;
       const prevAutoPigmentCursor = this.engine.getAutoPigmentCursor();
       if (this.strokeTool === 'dye') {
@@ -933,6 +946,12 @@ export class CanvasViewport {
       } else if (this.strokeTool === 'dye') {
         this.engine.enqueueInteractiveUndoCheckpoint(prevAutoPigmentCursor);
         this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+      } else if (this.strokeTool === 'velocity') {
+        if (cfg.velocityBrushMode !== 'directional') {
+          this.stirUndoQueued = true;
+          this.engine.enqueueInteractiveUndoCheckpoint();
+          this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+        }
       } else {
         const ops = this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg);
         const passCursor =
@@ -1011,7 +1030,7 @@ export class CanvasViewport {
           this.lastCanvasV = v1;
           const ops = this.buildDragOps(segments, this.strokeTool, this.eraseMode, cfg);
           if (ops.length > 0) {
-            if (this.strokeTool === 'stir' && !this.stirUndoQueued) {
+            if ((this.strokeTool === 'stir' || this.strokeTool === 'velocity') && !this.stirUndoQueued) {
               this.stirUndoQueued = true;
               this.engine.enqueueInteractiveUndoCheckpoint();
             }
@@ -1076,6 +1095,7 @@ export class CanvasViewport {
       this.isPanning = false;
       this.isDrawing = false;
       this.stirUndoQueued = false;
+      this.activeStrokeId = 0;
       this.combPath = [];
       this.combScreenPath = [];
       if (!this.spaceHeld) {
@@ -1108,6 +1128,7 @@ export class CanvasViewport {
           y,
           radius: cfg.brushRadius,
           pigment: this.strokePigment,
+          ...(this.activeStrokeId > 0 ? { strokeId: this.activeStrokeId } : {}),
         },
       ];
     }
@@ -1144,16 +1165,33 @@ export class CanvasViewport {
         },
       ];
     }
+    if (tool === 'velocity') {
+      const mode = eraseMode ? flipVelocityBrushMode(cfg.velocityBrushMode) : cfg.velocityBrushMode;
+      return [
+        {
+          type: 'velocity-brush',
+          x0: x,
+          y0: y,
+          x1: x,
+          y1: y,
+          radius: cfg.brushRadius,
+          strength: cfg.velocityFieldStrength,
+          mode,
+          ...(this.activeStrokeId > 0 ? { strokeId: this.activeStrokeId } : {}),
+        },
+      ];
+    }
     return [];
   }
 
   private buildDragOps(
     segments: TraySegment[],
     tool: ToolMode,
-    _eraseMode: boolean,
+    eraseMode: boolean,
     cfg: ReturnType<SimulationEngine['getConfig']>,
   ): RecipeOp[] {
     const ops: RecipeOp[] = [];
+    const strokeMeta = this.activeStrokeId > 0 ? { strokeId: this.activeStrokeId } : {};
     for (const seg of segments) {
       if (tool === 'stir') {
         if (Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0) < 1e-4) continue;
@@ -1165,6 +1203,21 @@ export class CanvasViewport {
           y1: seg.y1,
           radius: cfg.brushRadius,
           strength: cfg.stirStrength,
+          ...strokeMeta,
+        });
+      } else if (tool === 'velocity') {
+        const mode = eraseMode ? flipVelocityBrushMode(cfg.velocityBrushMode) : cfg.velocityBrushMode;
+        if (mode === 'directional' && Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0) < 1e-4) continue;
+        ops.push({
+          type: 'velocity-brush',
+          x0: seg.x0,
+          y0: seg.y0,
+          x1: seg.x1,
+          y1: seg.y1,
+          radius: cfg.brushRadius,
+          strength: cfg.velocityFieldStrength,
+          mode,
+          ...strokeMeta,
         });
       } else if (tool === 'dye') {
         ops.push({
@@ -1175,6 +1228,7 @@ export class CanvasViewport {
           y1: seg.y1,
           radius: cfg.brushRadius,
           pigment: this.strokePigment,
+          ...strokeMeta,
         });
       }
     }
@@ -1196,7 +1250,7 @@ const NON_TEXT_INPUT_TYPES = new Set([
 export function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
-  if (target.tagName === 'TEXTAREA') return true;
+  if (target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return true;
   if (target.tagName === 'INPUT') {
     const type = ((target as HTMLInputElement).type || 'text').toLowerCase();
     return !NON_TEXT_INPUT_TYPES.has(type);

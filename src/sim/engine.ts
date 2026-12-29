@@ -9,6 +9,20 @@ import { FlowMapSystem } from './flowMap';
 import { DropSystem } from './drops';
 import { CombSystem } from './combs';
 import { TurbulenceSystem } from './turbulence';
+import { VelocityFieldSystem } from './velocityField';
+import { computePrintExportPlan, preparePrintReplayRecipe } from './offlineExport';
+import {
+  applyTimelineRowEdit,
+  buildActivePlaybackRecipe,
+  buildTimelineRows,
+  computeLockedPrefixLength,
+  deleteTimelineRange,
+  moveTimelineRow,
+  normalizeScrubHeadIndex,
+  toggleTimelineRange,
+  type TimelineSnapshot,
+  type TimelineUiSnapshot,
+} from './timeline';
 import { buildWorkflowRecipe, sanitizeWorkflowOverrides } from './workflows';
 import {
   UndoHistory,
@@ -55,7 +69,9 @@ import {
 import {
   NO_EXPLICIT_PALETTE,
   NO_EXPLICIT_TURBULENCE,
+  RECIPE_STATE_KEYS,
   RecipeLog,
+  TOOL_ONLY_CONFIG_KEYS,
   nextExplicitBuoyancy,
   nextExplicitPalette,
   nextExplicitTurbulence,
@@ -85,6 +101,7 @@ import {
   type CombPass,
   type CombPatternName,
   type FieldRect,
+  type InkRes,
   type InspectableField,
   type ParametricObstacle,
   type PigmentSpec,
@@ -92,6 +109,7 @@ import {
   type RecipeOp,
   type SimConfig,
   type SimMetrics,
+  type VelocityFieldSpec,
   type ViewMode,
   type WorkflowName,
 } from './types';
@@ -101,6 +119,8 @@ import advectWgsl from './shaders/advect.wgsl?raw';
 import viscosityWgsl from './shaders/viscosity.wgsl?raw';
 import divProjectWgsl from './shaders/divergence_project.wgsl?raw';
 import interactWgsl from './shaders/interact.wgsl?raw';
+
+const RECIPE_CONFIG_KEYS = new Set<string>([...RECIPE_STATE_KEYS, 'bcX', 'bcY', 'preset']);
 
 export class SimulationEngine {
   readonly gpu: GpuContext;
@@ -113,6 +133,7 @@ export class SimulationEngine {
   private readonly dropSystem: DropSystem;
   private readonly combSystem: CombSystem;
   private readonly turbulence: TurbulenceSystem;
+  private readonly velocityField: VelocityFieldSystem;
   private readonly undoHistory: UndoHistory;
   private readonly rng: SeededRng;
 
@@ -150,9 +171,15 @@ export class SimulationEngine {
   private fps = 60;
   private paused = false;
   private readonly recipeLog = new RecipeLog();
+  private timelineDisabledIndices = new Set<number>();
+  private timelineHeadIndex: number | null = null;
   private configListeners = new Set<(cfg: SimConfig) => void>();
   private noticeListeners = new Set<(message: string) => void>();
   private undoListeners = new Set<() => void>();
+  private timelineListeners = new Set<(hint?: 'step-tick' | 'full') => void>();
+  private nextStrokeId = 1;
+  private nextScrubBatchSeq = 1;
+  private activeScrubBatchId = 0;
 
   private exclusiveChain: Promise<void> = Promise.resolve();
   private busyCount = 0;
@@ -175,6 +202,8 @@ export class SimulationEngine {
   private interactiveRenderDirty = false;
   private pendingVelWindowReset = false;
   private suspendUndoReset = false;
+  private suppressConfigEmit = false;
+  private pendingPaletteRestore = false;
   private dragObstacleSessionId = 0;
   private dragObstacleTargetIndex = -1;
   private dragObstacleOrigin: [number, number] = [0.5, 0.5];
@@ -209,6 +238,7 @@ export class SimulationEngine {
     dropSystem: DropSystem,
     combSystem: CombSystem,
     turbulence: TurbulenceSystem,
+    velocityField: VelocityFieldSystem,
     bcKernels: SimulationEngine['bcKernels'],
     advectKernels: SimulationEngine['advectKernels'],
     viscKernels: SimulationEngine['viscKernels'],
@@ -225,6 +255,7 @@ export class SimulationEngine {
     this.dropSystem = dropSystem;
     this.combSystem = combSystem;
     this.turbulence = turbulence;
+    this.velocityField = velocityField;
     this.undoHistory = new UndoHistory(gpu, grid.n, flowMap.inkRes);
     this.rng = new SeededRng(config.seed);
     this.solidCpu = new Float32Array(grid.n * grid.n);
@@ -263,6 +294,7 @@ export class SimulationEngine {
       dropSystem,
       combSystem,
       turbulence,
+      velocityField,
       bcKernels,
       advectKernels,
       viscKernels,
@@ -276,6 +308,7 @@ export class SimulationEngine {
       DropSystem.create(gpu, config.simRes),
       CombSystem.create(gpu),
       TurbulenceSystem.create(gpu, config.simRes),
+      VelocityFieldSystem.create(gpu),
       ComputeKernel.createMany(gpu, 'mac_bc.wgsl', macBcWgsl, ['bc_u', 'bc_v'] as const),
       ComputeKernel.createMany(gpu, 'advect.wgsl', advectWgsl, ['advect_u', 'advect_v'] as const),
       ComputeKernel.createMany(gpu, 'viscosity.wgsl', viscosityWgsl, ['diffuse_u', 'diffuse_v'] as const),
@@ -306,6 +339,7 @@ export class SimulationEngine {
       dropSystem,
       combSystem,
       turbulence,
+      velocityField,
       bcKernels,
       advectKernels,
       viscKernels,
@@ -339,7 +373,20 @@ export class SimulationEngine {
       return await fn();
     } finally {
       this.busyCount--;
+      const shouldRestorePalette =
+        this.busyCount === 0 && this.pendingPaletteRestore && !this.destroyed;
+      if (shouldRestorePalette) {
+        this.pendingPaletteRestore = false;
+      }
       release();
+      if (shouldRestorePalette) {
+        this.renderer.updatePalette(
+          this.config.pigments,
+          this.config.paperColor,
+          this.config.opticalMode,
+        );
+        this.render();
+      }
     }
   }
 
@@ -473,12 +520,15 @@ export class SimulationEngine {
                 type: 'set-obstacles',
                 obstacles: cloneObstacles(this.obstacles),
               };
+              this.activeScrubBatchId = 0;
+              this.truncateTimelineToHeadIfScrubbed();
               if (this.dragObstacleActive) {
-                this.recipeLog.replaceOrPushDragObstacles(logOp);
+                this.recipeLog.replaceOrPushDragObstacles(logOp, !this.isTrailingOpMuted());
               } else {
                 this.recipeLog.push(logOp);
                 this.dragObstacleActive = true;
               }
+              this.emitTimelineChange();
               this.markStateDirty();
             }
           }
@@ -724,6 +774,93 @@ export class SimulationEngine {
     }
   }
 
+  /** Subscribes to non-destructive timeline recipe/mute/scrub updates. */
+  onTimelineChange(listener: (hint?: 'step-tick' | 'full') => void): () => void {
+    this.timelineListeners.add(listener);
+    return () => this.timelineListeners.delete(listener);
+  }
+
+  private emitTimelineChange(hint: 'step-tick' | 'full' = 'full'): void {
+    if (this.suppressConfigEmit) return;
+    for (const listener of this.timelineListeners) {
+      listener(hint);
+    }
+  }
+
+  allocateStrokeId(): number {
+    return this.nextStrokeId++;
+  }
+
+  private bumpStrokeIdAbove(ops: readonly RecipeOp[]): void {
+    for (const op of ops) {
+      if (op.type === 'stir' || op.type === 'velocity-brush' || op.type === 'splat-dye') {
+        if (op.strokeId !== undefined && op.strokeId >= this.nextStrokeId) {
+          this.nextStrokeId = op.strokeId + 1;
+        }
+      }
+    }
+  }
+
+  private isTrailingOpMuted(): boolean {
+    const len = this.recipeLog.length;
+    return len > 0 && this.timelineDisabledIndices.has(len - 1);
+  }
+
+  private clearTimelinePlaybackState(): void {
+    this.timelineDisabledIndices.clear();
+    this.timelineHeadIndex = null;
+  }
+
+  private truncateTimelineToHeadIfScrubbed(): void {
+    if (this.timelineHeadIndex === null) return;
+    const ops = this.recipeLog.export();
+    const keepCount = Math.max(0, Math.min(ops.length, this.timelineHeadIndex + 1));
+    const removed = ops.length - keepCount;
+    this.recipeLog.replace(ops.slice(0, keepCount));
+    for (const idx of [...this.timelineDisabledIndices]) {
+      if (idx >= keepCount) this.timelineDisabledIndices.delete(idx);
+    }
+    this.timelineHeadIndex = null;
+    if (removed > 0) {
+      this.emitNotice(
+        `Discarded ${removed} future timeline ${removed === 1 ? 'op' : 'ops'} after editing from scrubbed point.`,
+      );
+    }
+  }
+
+  getTrailingStepTick(): { index: number; count: number; dt: number | undefined } | null {
+    if (this.timelineHeadIndex !== null || this.isTrailingOpMuted()) return null;
+    return this.recipeLog.peekTrailingStepInfo();
+  }
+
+  getTimelineUiSnapshot(): TimelineUiSnapshot {
+    const ops = this.recipeLog.peekOps();
+    const disabledSorted = [...this.timelineDisabledIndices].sort((a, b) => a - b);
+    const rows = buildTimelineRows(ops, this.timelineDisabledIndices, this.timelineHeadIndex, {
+      stripVectors: true,
+    });
+    return {
+      rows,
+      disabledIndices: disabledSorted,
+      headIndex: this.timelineHeadIndex,
+      lockedPrefixLength: computeLockedPrefixLength(ops),
+      opCount: ops.length,
+    };
+  }
+
+  getTimeline(): TimelineSnapshot {
+    const ops = this.recipeLog.export();
+    const disabledSorted = [...this.timelineDisabledIndices].sort((a, b) => a - b);
+    const rows = buildTimelineRows(ops, this.timelineDisabledIndices, this.timelineHeadIndex);
+    return {
+      ops,
+      rows,
+      disabledIndices: disabledSorted,
+      headIndex: this.timelineHeadIndex,
+      lockedPrefixLength: computeLockedPrefixLength(ops),
+    };
+  }
+
   getObstacles(): ParametricObstacle[] {
     return cloneObstacles(this.obstacles);
   }
@@ -810,6 +947,7 @@ export class SimulationEngine {
 
   private emitConfig(): void {
     this.markStateDirty();
+    if (this.suppressConfigEmit) return;
     const snap = this.getConfig();
     for (const listener of this.configListeners) {
       listener(snap);
@@ -831,6 +969,7 @@ export class SimulationEngine {
     if (!this.paused) {
       this.paused = true;
       this.diagnosticsVersion++;
+      this.emitTimelineChange('full');
     }
   }
 
@@ -858,7 +997,10 @@ export class SimulationEngine {
     this.stoneSeedCounter = 1;
     this.curlNoiseSeedCounter = 0;
     this.resetDragObstacleBurst();
+    this.truncateTimelineToHeadIfScrubbed();
+    this.activeScrubBatchId = 0;
     this.recipeLog.push({ type: 'config', patch: { seed: this.config.seed } });
+    this.emitTimelineChange();
     this.emitConfig();
   }
 
@@ -870,6 +1012,34 @@ export class SimulationEngine {
     }
     this.config.viewMode = mode;
     this.emitConfig();
+  }
+
+  /** Updates only the GPU Kubelka-Munk palette uniform and renders immediately (no config/recipe/undo mutation). */
+  previewPalette(pigments: readonly PigmentSpec[], paperColor?: string): void {
+    if (this.destroyed || this.isBusy()) return;
+    this.pendingPaletteRestore = false;
+    this.renderer.updatePalette(
+      pigments,
+      paperColor ?? this.config.paperColor,
+      this.config.opticalMode,
+    );
+    this.render();
+  }
+
+  /** Restores the committed `config` palette uniform to the renderer after a cancelled preview. */
+  cancelPalettePreview(): void {
+    if (this.destroyed) return;
+    if (this.isBusy()) {
+      this.pendingPaletteRestore = true;
+      return;
+    }
+    this.pendingPaletteRestore = false;
+    this.renderer.updatePalette(
+      this.config.pigments,
+      this.config.paperColor,
+      this.config.opticalMode,
+    );
+    this.render();
   }
 
   /**
@@ -996,6 +1166,11 @@ export class SimulationEngine {
     );
   }
 
+  /** Injects an arbitrary 2D vector field (e.g. from image import or preset) into the MAC velocity grid. */
+  async applyVelocityField(field: VelocityFieldSpec): Promise<void> {
+    await this.applyOp({ type: 'apply-velocity-field', field }, true);
+  }
+
   /**
    * Resets marbling strokes/velocity cleanly while preserving the active palette, paper color,
    * and boundary settings (reloads the current preset base). Undoable via the snapshot stack.
@@ -1096,13 +1271,14 @@ export class SimulationEngine {
           }
         }
 
-        // Restore only config fields owned by this snapshot's scope (plus workflow override keys and BCs if needed for obstacle validity)
+        // Restore only config fields owned by this snapshot's scope (plus workflow override keys, postActionConfig for timeline scope, and BCs if needed for obstacle validity)
         applyScopedUndoConfig(
           this.config,
           restored.config,
           restored.scope,
           forceRestoreBcs,
           restored.extraUndoKeys,
+          restored.postActionConfig,
         );
         const bcDiffersFromSnap =
           this.config.bcX !== restored.config.bcX || this.config.bcY !== restored.config.bcY;
@@ -1134,10 +1310,27 @@ export class SimulationEngine {
 
         this.stepCount = restored.stepCount;
         this.simTime = restored.simTime;
+        this.timelineDisabledIndices = new Set(restored.timelineDisabledIndices ?? []);
+        this.timelineHeadIndex = restored.timelineHeadIndex ?? null;
+        this.activeScrubBatchId = 0;
         this.recipeLog.replace(restored.recipeOps);
+        this.bumpStrokeIdAbove(restored.recipeOps);
         const keptPatch = diffUndoKeptRecipeConfig(restored.config, this.config);
         if (Object.keys(keptPatch).length > 0) {
-          this.recipeLog.push({ type: 'config', patch: keptPatch });
+          if (this.timelineHeadIndex !== null) {
+            const opsWithKept = this.recipeLog.export();
+            const insertIdx = Math.max(0, Math.min(opsWithKept.length, this.timelineHeadIndex + 1));
+            opsWithKept.splice(insertIdx, 0, { type: 'config', patch: keptPatch });
+            const shifted = new Set<number>();
+            for (const d of this.timelineDisabledIndices) {
+              shifted.add(d >= insertIdx ? d + 1 : d);
+            }
+            this.timelineDisabledIndices = shifted;
+            this.recipeLog.replace(opsWithKept);
+            this.timelineHeadIndex = insertIdx >= opsWithKept.length - 1 ? null : insertIdx;
+          } else {
+            this.recipeLog.push({ type: 'config', patch: keptPatch });
+          }
         }
         this.autoPigmentCursor = restored.autoPigmentCursor;
         if (restored.scope !== 'canvas') {
@@ -1151,6 +1344,7 @@ export class SimulationEngine {
         release(true);
         this.markStateDirty();
         this.emitConfig();
+        this.emitTimelineChange();
         return true;
       } catch (err) {
         release(!submitted);
@@ -1185,6 +1379,8 @@ export class SimulationEngine {
         stoneSeedCounter: this.stoneSeedCounter,
         curlNoiseSeedCounter: this.curlNoiseSeedCounter,
         uiPreviewInkVolume: this.uiPreviewInkVolume,
+        timelineDisabledIndices: [...this.timelineDisabledIndices],
+        timelineHeadIndex: this.timelineHeadIndex,
       },
     );
     this.gpu.device.queue.submit([encoder.finish()]);
@@ -1192,7 +1388,463 @@ export class SimulationEngine {
   }
 
   exportRecipe(): RecipeOp[] {
-    return this.recipeLog.export();
+    return buildActivePlaybackRecipe(
+      this.recipeLog.export(),
+      this.timelineDisabledIndices,
+      this.timelineHeadIndex,
+    );
+  }
+
+  private async yieldToEventLoop(): Promise<void> {
+    if (typeof MessageChannel === 'function') {
+      await new Promise<void>((resolve) => {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          ch.port1.close();
+          ch.port2.close();
+          resolve();
+        };
+        ch.port2.postMessage(null);
+      });
+      return;
+    }
+    await Promise.resolve();
+  }
+
+  private async executeReplayOpsUnlocked(
+    ops: readonly RecipeOp[],
+    opts: {
+      signal?: AbortSignal;
+      abortMessage: string;
+      onProgress?: (done: number, total: number) => void;
+    },
+  ): Promise<void> {
+    const REPLAY_STEP_CHUNK = 8;
+    let totalUnits = 0;
+    for (const op of ops) {
+      totalUnits +=
+        op.type === 'step' ? Math.max(1, Math.ceil(Math.floor(op.count) / REPLAY_STEP_CHUNK)) : 1;
+    }
+    let doneUnits = 0;
+    let explicitBuoyancy = false;
+    let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
+    let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
+
+    for (let i = 0; i < ops.length; i++) {
+      if (opts.signal?.aborted) {
+        throw new Error(opts.abortMessage);
+      }
+      const op = ops[i];
+      const nextOp = ops[i + 1];
+      if (op.type === 'step') {
+        let remaining = Math.floor(op.count);
+        if (remaining <= 0) {
+          doneUnits++;
+          opts.onProgress?.(doneUnits, totalUnits);
+        } else {
+          while (remaining > 0) {
+            if (opts.signal?.aborted) {
+              throw new Error(opts.abortMessage);
+            }
+            const chunk = Math.min(remaining, REPLAY_STEP_CHUNK);
+            await this.applyOpUnlocked(
+              { type: 'step', count: chunk, ...(op.dt !== undefined ? { dt: op.dt } : {}) },
+              false,
+              false,
+              NO_EXPLICIT_PALETTE,
+              false,
+              NO_EXPLICIT_TURBULENCE,
+              false,
+              true,
+            );
+            remaining -= chunk;
+            doneUnits++;
+            opts.onProgress?.(doneUnits, totalUnits);
+            if (opts.signal) {
+              await this.yieldToEventLoop();
+            }
+          }
+        }
+      } else {
+        const skipPresetReload =
+          op.type === 'config' && (nextOp?.type === 'preset' || nextOp?.type === 'workflow');
+        const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
+        const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
+        const preserveTurbulence =
+          op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
+        await this.applyOpUnlocked(
+          op,
+          false,
+          preserveBuoyancy,
+          preservePalette,
+          false,
+          preserveTurbulence,
+          skipPresetReload,
+          true,
+        );
+        doneUnits++;
+        opts.onProgress?.(doneUnits, totalUnits);
+        if (opts.signal) {
+          await this.yieldToEventLoop();
+        }
+      }
+      explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
+      explicitPalette = nextExplicitPalette(explicitPalette, op);
+      explicitTurbulence = nextExplicitTurbulence(explicitTurbulence, op);
+    }
+  }
+
+  /**
+   * Replays `nextOps` filtered by `nextDisabled` and `nextHead` atomically, backing up live GPU
+   * state (`dye`, `u`, `v`, `p`, `mapStats`) so failures/cancellations roll back cleanly and
+   * successful edits push (or coalesce, for scrubs) a `'timeline'` undo snapshot.
+   */
+  private async replayTimelineUnlocked(
+    nextOps: readonly RecipeOp[],
+    nextDisabled: ReadonlySet<number>,
+    nextHead: number | null,
+    pushUndo = true,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+    scrubMeta?: { isScrub: boolean; coalescingScrub: boolean },
+  ): Promise<void> {
+    if (opts?.signal?.aborted) {
+      throw new Error('Timeline replay cancelled.');
+    }
+    const activeOps = buildActivePlaybackRecipe(nextOps, nextDisabled, nextHead);
+    for (const op of activeOps) {
+      validateRecipeOp(op);
+    }
+
+    const backupConfig = this.getConfig();
+    const backupObstacles = cloneObstacles(this.obstacles);
+    const backupRecipe = this.recipeLog.export();
+    const backupDisabled = new Set(this.timelineDisabledIndices);
+    const backupHead = this.timelineHeadIndex;
+    const backupStepCount = this.stepCount;
+    const backupSimTime = this.simTime;
+    const backupAutoPigmentCursor = this.autoPigmentCursor;
+    const backupPaletteSeedCounter = this.paletteSeedCounter;
+    const backupStoneSeedCounter = this.stoneSeedCounter;
+    const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
+    const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
+    const backupPendingVelWindowReset = this.pendingVelWindowReset;
+    const backupN = this.grid.n;
+    const backupM = this.flowMap.inkRes;
+
+    const allocatedBackups: StorageBuffer[] = [];
+    let backupDye: StorageBuffer;
+    let backupU: StorageBuffer;
+    let backupV: StorageBuffer;
+    let backupP: StorageBuffer;
+    let backupMapStats: StorageBuffer;
+    try {
+      backupDye = new StorageBuffer(this.gpu, 'timeline:backup:dye', backupM * backupM * 2, 16);
+      allocatedBackups.push(backupDye);
+      backupU = new StorageBuffer(this.gpu, 'timeline:backup:u', (backupN + 1) * backupN, 4);
+      allocatedBackups.push(backupU);
+      backupV = new StorageBuffer(this.gpu, 'timeline:backup:v', backupN * (backupN + 1), 4);
+      allocatedBackups.push(backupV);
+      backupP = new StorageBuffer(this.gpu, 'timeline:backup:p', backupN * backupN, 4);
+      allocatedBackups.push(backupP);
+      backupMapStats = new StorageBuffer(this.gpu, 'timeline:backup:mapStats', 8, 4);
+      allocatedBackups.push(backupMapStats);
+    } catch (err) {
+      for (const buf of allocatedBackups) buf.destroy();
+      throw err;
+    }
+
+    {
+      const capEnc = this.gpu.device.createCommandEncoder({ label: 'timeline:backup-capture' });
+      backupDye.copyFrom(capEnc, this.flowMap.dye.read);
+      backupU.copyFrom(capEnc, this.grid.u.read);
+      backupV.copyFrom(capEnc, this.grid.v.read);
+      backupP.copyFrom(capEnc, this.grid.p);
+      this.flowMap.copyMapStatsTo(capEnc, backupMapStats);
+      this.gpu.device.queue.submit([capEnc.finish()]);
+    }
+
+    let backupSynced = false;
+    this.suspendUndoReset = true;
+    this.suppressConfigEmit = true;
+    try {
+      if (activeOps.length === 0) {
+        this.obstacles = [];
+        this.solidCpu.fill(0);
+        this.solidCount = 0;
+        this.grid.solid.write(this.solidCpu);
+        this.solver.markSolidDirty();
+        const clearEnc = this.gpu.device.createCommandEncoder({ label: 'timeline:clear-empty' });
+        this.grid.clearAll(clearEnc);
+        this.flowMap.dye.clearBoth(clearEnc);
+        this.flowMap.resetVelocityWindow(clearEnc, this.grid);
+        this.flowMap.resetInkMaps(clearEnc, true, true);
+        this.flowMap.encodeRefreshInkStats(clearEnc, this.config);
+        this.gpu.device.queue.submit([clearEnc.finish()]);
+        this.pendingVelWindowReset = false;
+        this.stepCount = 0;
+        this.simTime = 0;
+        this.uiPreviewInkVolume = 0;
+      }
+
+      await this.executeReplayOpsUnlocked(activeOps, {
+        signal: opts?.signal,
+        abortMessage: 'Timeline replay cancelled.',
+        onProgress: opts?.onProgress,
+      });
+
+      const postActionConfig = extractUndoConfigSnapshot(this.config);
+      if (this.grid.n !== backupN || this.flowMap.inkRes !== backupM) {
+        this.undoHistory.resetDimensions(this.grid.n, this.flowMap.inkRes);
+        this.activeScrubBatchId = 0;
+      } else if (scrubMeta?.coalescingScrub) {
+        const topHead = this.undoHistory.peekTopMeta()?.timelineHeadIndex ?? null;
+        if (nextHead === topHead) {
+          this.undoHistory.discardTop();
+          this.activeScrubBatchId = 0;
+        } else {
+          this.undoHistory.updateTopPostActionConfig(postActionConfig);
+        }
+      } else if (pushUndo) {
+        const isScrub = Boolean(scrubMeta?.isScrub);
+        const scrubBatchId = isScrub ? this.nextScrubBatchSeq++ : 0;
+        this.activeScrubBatchId = scrubBatchId;
+        const snapEnc = this.gpu.device.createCommandEncoder({
+          label: 'history:push-timeline-snapshot',
+        });
+        this.undoHistory.pushSnapshot(snapEnc, backupDye, backupU, backupV, {
+          scope: 'timeline',
+          config: extractUndoConfigSnapshot(backupConfig),
+          postActionConfig,
+          ...(isScrub ? { isScrub: true, scrubBatchId } : {}),
+          obstacles: backupObstacles,
+          stepCount: backupStepCount,
+          simTime: backupSimTime,
+          recipeOps: backupRecipe,
+          autoPigmentCursor: backupAutoPigmentCursor,
+          paletteSeedCounter: backupPaletteSeedCounter,
+          stoneSeedCounter: backupStoneSeedCounter,
+          curlNoiseSeedCounter: backupCurlNoiseSeedCounter,
+          uiPreviewInkVolume: backupUiPreviewInkVolume,
+          timelineDisabledIndices: [...backupDisabled],
+          timelineHeadIndex: backupHead,
+        });
+        this.gpu.device.queue.submit([snapEnc.finish()]);
+      }
+
+      await this.gpu.device.queue.onSubmittedWorkDone();
+      backupSynced = true;
+
+      this.recipeLog.replace(nextOps);
+      this.bumpStrokeIdAbove(nextOps);
+      this.timelineDisabledIndices = new Set(nextDisabled);
+      this.timelineHeadIndex = nextHead;
+
+      this.suppressConfigEmit = false;
+      this.emitNotice('');
+      this.emitConfig();
+      this.emitUndoChange();
+      this.emitTimelineChange();
+    } catch (err) {
+      this.config = {
+        ...backupConfig,
+        pigments: clonePigments(backupConfig.pigments),
+      };
+      if (this.grid.n !== backupN) {
+        await this.reallocateGrid(backupConfig.simRes, backupConfig.inkRes, false);
+      } else if (this.flowMap.inkRes !== backupM) {
+        await this.gpu.device.queue.onSubmittedWorkDone();
+        this.flowMap.reallocateInk(backupConfig.inkRes);
+        this.renderer.clearCache();
+        this.clearKernelBindCaches();
+      }
+      this.rng.reseed(this.config.seed);
+      this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
+      this.writeSimParams(this.config.dt);
+      this.renderer.updatePalette(
+        this.config.pigments,
+        this.config.paperColor,
+        this.config.opticalMode,
+      );
+
+      this.obstacles = cloneObstacles(backupObstacles);
+      this.solidCount = rasterizeObstacles(
+        this.obstacles,
+        this.solidCpu,
+        this.grid.n,
+        this.config.bcX,
+        this.config.bcY,
+      );
+      this.grid.solid.write(this.solidCpu);
+      this.solver.markSolidDirty();
+
+      const restoreEnc = this.gpu.device.createCommandEncoder({
+        label: 'timeline:rollback-restore',
+      });
+      this.flowMap.dye.read.copyFrom(restoreEnc, backupDye);
+      this.grid.u.read.copyFrom(restoreEnc, backupU);
+      this.grid.v.read.copyFrom(restoreEnc, backupV);
+      this.encodePostStateRestore(restoreEnc, false);
+      this.grid.p.copyFrom(restoreEnc, backupP);
+      this.flowMap.restoreMapStatsReinitCount(restoreEnc, backupMapStats);
+      this.pendingVelWindowReset = backupPendingVelWindowReset;
+      this.gpu.device.queue.submit([restoreEnc.finish()]);
+
+      this.stepCount = backupStepCount;
+      this.simTime = backupSimTime;
+      this.recipeLog.replace(backupRecipe);
+      this.timelineDisabledIndices = backupDisabled;
+      this.timelineHeadIndex = backupHead;
+      this.autoPigmentCursor = backupAutoPigmentCursor;
+      this.paletteSeedCounter = backupPaletteSeedCounter;
+      this.stoneSeedCounter = backupStoneSeedCounter;
+      this.curlNoiseSeedCounter = backupCurlNoiseSeedCounter;
+      this.uiPreviewInkVolume = backupUiPreviewInkVolume;
+
+      await this.gpu.device.queue.onSubmittedWorkDone();
+      backupSynced = true;
+      this.suppressConfigEmit = false;
+      this.markStateDirty();
+      this.emitConfig();
+      this.emitTimelineChange();
+      throw err;
+    } finally {
+      this.suppressConfigEmit = false;
+      this.suspendUndoReset = false;
+      this.clearDragObstacleSession();
+      const destroyBackups = () => {
+        for (const buf of allocatedBackups) buf.destroy();
+      };
+      if (backupSynced) {
+        destroyBackups();
+      } else {
+        void this.gpu.device.queue.onSubmittedWorkDone().then(destroyBackups, destroyBackups);
+      }
+    }
+  }
+
+  /** Edits a parameter on timeline range `[startIndex..endIndex]` and replays non-destructively. */
+  async editTimelineOp(
+    startIndex: number,
+    endIndex: number,
+    fieldKey: string,
+    value: string | number | boolean,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void> {
+    return this.runExclusive(async () => {
+      const nextOps = applyTimelineRowEdit(
+        this.recipeLog.export(),
+        startIndex,
+        endIndex,
+        fieldKey,
+        value,
+      );
+      this.activeScrubBatchId = 0;
+      await this.replayTimelineUnlocked(
+        nextOps,
+        this.timelineDisabledIndices,
+        this.timelineHeadIndex,
+        true,
+        opts,
+      );
+    });
+  }
+
+  /** Mutes or unmutes timeline range `[startIndex..endIndex]` and replays non-destructively. */
+  async toggleTimelineOp(
+    startIndex: number,
+    endIndex: number,
+    enabled?: boolean,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void> {
+    return this.runExclusive(async () => {
+      const ops = this.recipeLog.export();
+      const nextDisabled = toggleTimelineRange(
+        ops,
+        this.timelineDisabledIndices,
+        startIndex,
+        endIndex,
+        enabled,
+      );
+      this.activeScrubBatchId = 0;
+      await this.replayTimelineUnlocked(ops, nextDisabled, this.timelineHeadIndex, true, opts);
+    });
+  }
+
+  /** Deletes unlocked timeline range `[startIndex..endIndex]` and replays non-destructively. */
+  async deleteTimelineOp(
+    startIndex: number,
+    endIndex: number,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void> {
+    return this.runExclusive(async () => {
+      const res = deleteTimelineRange(
+        this.recipeLog.export(),
+        this.timelineDisabledIndices,
+        this.timelineHeadIndex,
+        startIndex,
+        endIndex,
+      );
+      this.activeScrubBatchId = 0;
+      await this.replayTimelineUnlocked(res.ops, res.disabledIndices, res.headIndex, true, opts);
+    });
+  }
+
+  /** Moves unlocked timeline range `[fromStart..fromEnd]` before `insertBeforeIndex` and replays. */
+  async moveTimelineRow(
+    fromStart: number,
+    fromEnd: number,
+    insertBeforeIndex: number,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void> {
+    return this.runExclusive(async () => {
+      const res = moveTimelineRow(
+        this.recipeLog.export(),
+        this.timelineDisabledIndices,
+        this.timelineHeadIndex,
+        fromStart,
+        fromEnd,
+        insertBeforeIndex,
+      );
+      this.activeScrubBatchId = 0;
+      await this.replayTimelineUnlocked(res.ops, res.disabledIndices, res.headIndex, true, opts);
+    });
+  }
+
+  /** Scrubs playback head to `headIndex` (snapped to row boundary; `null` returns to live tip). */
+  async scrubTimeline(
+    headIndex: number | null,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void> {
+    return this.runExclusive(async () => {
+      const ops = this.recipeLog.export();
+      const nextHead = normalizeScrubHeadIndex(ops, headIndex);
+      if (nextHead === this.timelineHeadIndex) return;
+      const wasPaused = this.paused;
+      if (nextHead !== null) {
+        this.pause();
+      }
+      const top = this.undoHistory.peekTopMeta();
+      const coalescingScrub =
+        this.activeScrubBatchId > 0 &&
+        top?.scope === 'timeline' &&
+        top.isScrub === true &&
+        top.scrubBatchId === this.activeScrubBatchId;
+      try {
+        await this.replayTimelineUnlocked(
+          ops,
+          this.timelineDisabledIndices,
+          nextHead,
+          !coalescingScrub,
+          opts,
+          { isScrub: true, coalescingScrub },
+        );
+      } catch (err) {
+        if (!wasPaused) {
+          this.resume();
+        }
+        throw err;
+      }
+    });
   }
 
   /**
@@ -1212,6 +1864,7 @@ export class SimulationEngine {
     patch: Partial<SimConfig>,
     record: boolean,
     pushUndo = record,
+    skipPresetReload = false,
   ): Promise<void> {
     validateConfigPatch(patch);
     this.resetDragObstacleBurst();
@@ -1270,7 +1923,7 @@ export class SimulationEngine {
 
     let didResetGrid = false;
     if (this.config.simRes !== prevRes) {
-      await this.reallocateGrid(this.config.simRes, this.config.inkRes);
+      await this.reallocateGrid(this.config.simRes, this.config.inkRes, !skipPresetReload);
       didResetGrid = true;
     } else if (this.config.inkRes !== prevInkRes) {
       await this.gpu.device.queue.onSubmittedWorkDone();
@@ -1281,7 +1934,9 @@ export class SimulationEngine {
       }
       this.renderer.clearCache();
       this.clearKernelBindCaches();
-      await this.loadPresetUnlocked(this.config.preset, false, false, false, false, false);
+      if (!skipPresetReload) {
+        await this.loadPresetUnlocked(this.config.preset, false, false, false, false, false);
+      }
       didResetGrid = true;
     } else if (patch.preset !== undefined && patch.preset !== prevPreset) {
       await this.loadPresetUnlocked(this.config.preset, false, false, false, false, false);
@@ -1353,9 +2008,23 @@ export class SimulationEngine {
 
     if (record) {
       if (didResetGrid) {
+        this.activeScrubBatchId = 0;
         this.recipeLog.resetFromPreset(this.config, this.config.preset);
+        this.clearTimelinePlaybackState();
+        this.emitTimelineChange();
       } else {
-        this.recipeLog.push({ type: 'config', patch });
+        const recipePatchKeys = Object.keys(patch).filter((k) => RECIPE_CONFIG_KEYS.has(k));
+        if (recipePatchKeys.length > 0) {
+          const isToolOnlyWhileScrubbed =
+            this.timelineHeadIndex !== null &&
+            recipePatchKeys.every((k) => TOOL_ONLY_CONFIG_KEYS.has(k));
+          if (!isToolOnlyWhileScrubbed) {
+            this.activeScrubBatchId = 0;
+            this.truncateTimelineToHeadIfScrubbed();
+            this.recipeLog.push({ type: 'config', patch });
+            this.emitTimelineChange();
+          }
+        }
       }
     }
     this.emitConfig();
@@ -1424,6 +2093,7 @@ export class SimulationEngine {
     this.dropSystem.clearBindCaches();
     this.combSystem.clearBindCaches();
     this.turbulence.clearBindCaches();
+    this.velocityField.clearBindCaches();
   }
 
   private writeSimParams(dt: number): void {
@@ -1560,6 +2230,7 @@ export class SimulationEngine {
     record: boolean,
     pushUndo = false,
     overrides?: Partial<SimConfig>,
+    skipBackup = false,
   ): Promise<void> {
     if (!isValidWorkflow(name)) {
       throw new Error(`Invalid workflow "${String(name)}". Expected one of: ${VALID_WORKFLOWS.join(', ')}`);
@@ -1579,9 +2250,47 @@ export class SimulationEngine {
       validateRecipeOp(op);
     }
 
+    if (skipBackup && !pushUndo) {
+      try {
+        let explicitBuoyancy = false;
+        let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
+        let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
+        for (const op of ops) {
+          const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
+          const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
+          const preserveTurbulence = op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
+          await this.applyOpUnlocked(
+            op,
+            false,
+            preserveBuoyancy,
+            preservePalette,
+            false,
+            preserveTurbulence,
+          );
+          explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
+          explicitPalette = nextExplicitPalette(explicitPalette, op);
+          explicitTurbulence = nextExplicitTurbulence(explicitTurbulence, op);
+        }
+        await this.gpu.device.queue.onSubmittedWorkDone();
+        if (record) {
+          this.recipeLog.resetFromWorkflow(this.config, name, wfSeed, overrides);
+          this.activeScrubBatchId = 0;
+          this.clearTimelinePlaybackState();
+          this.emitTimelineChange();
+        }
+        this.emitNotice('');
+        this.emitConfig();
+        return;
+      } finally {
+        this.clearDragObstacleSession();
+      }
+    }
+
     const backupConfig = this.getConfig();
     const backupObstacles = cloneObstacles(this.obstacles);
     const backupRecipe = this.recipeLog.export();
+    const backupDisabled = [...this.timelineDisabledIndices];
+    const backupHead = this.timelineHeadIndex;
     const backupStepCount = this.stepCount;
     const backupSimTime = this.simTime;
     const backupAutoPigmentCursor = this.autoPigmentCursor;
@@ -1646,6 +2355,8 @@ export class SimulationEngine {
           stoneSeedCounter: backupStoneSeedCounter,
           curlNoiseSeedCounter: backupCurlNoiseSeedCounter,
           uiPreviewInkVolume: backupUiPreviewInkVolume,
+          timelineDisabledIndices: backupDisabled,
+          timelineHeadIndex: backupHead,
         });
         this.gpu.device.queue.submit([snapEnc.finish()]);
         this.emitUndoChange();
@@ -1655,6 +2366,9 @@ export class SimulationEngine {
       backupSynced = true;
       if (record) {
         this.recipeLog.resetFromWorkflow(this.config, name, wfSeed, overrides);
+        this.activeScrubBatchId = 0;
+        this.clearTimelinePlaybackState();
+        this.emitTimelineChange();
       }
       this.emitNotice('');
       this.emitConfig();
@@ -1864,6 +2578,9 @@ export class SimulationEngine {
     this.simTime = 0;
     if (record) {
       this.recipeLog.resetFromPreset(this.config, name);
+      this.activeScrubBatchId = 0;
+      this.clearTimelinePlaybackState();
+      this.emitTimelineChange();
     }
     this.emitNotice('');
     this.emitConfig();
@@ -2310,7 +3027,10 @@ export class SimulationEngine {
     this.lastStepMs = steps > 0 ? elapsed / steps : 0;
 
     if (record && steps > 0) {
-      this.recipeLog.recordStep(steps, dt, this.config.dt);
+      this.truncateTimelineToHeadIfScrubbed();
+      this.activeScrubBatchId = 0;
+      this.recipeLog.recordStep(steps, dt, this.config.dt, !this.isTrailingOpMuted());
+      this.emitTimelineChange();
     }
     return this.getMetricsUnlocked();
   }
@@ -2324,7 +3044,11 @@ export class SimulationEngine {
     const encoder = this.gpu.device.createCommandEncoder({ label: `frame:${this.stepCount}` });
     this.encodeStep(encoder, dt);
     this.gpu.device.queue.submit([encoder.finish()]);
-    this.recipeLog.recordStep(1, dt, dt);
+    const wasScrubbed = this.timelineHeadIndex !== null;
+    this.truncateTimelineToHeadIfScrubbed();
+    this.activeScrubBatchId = 0;
+    const coalesced = this.recipeLog.recordStep(1, dt, dt, !this.isTrailingOpMuted());
+    this.emitTimelineChange(!wasScrubbed && coalesced ? 'step-tick' : 'full');
   }
 
   private submitStirDispatch(op: Extract<RecipeOp, { type: 'stir' }>): void {
@@ -2458,6 +3182,7 @@ export class SimulationEngine {
     };
     if (op.x1 !== undefined) logged.x1 = op.x1;
     if (op.y1 !== undefined) logged.y1 = op.y1;
+    if (op.strokeId !== undefined) logged.strokeId = op.strokeId;
     return logged;
   }
 
@@ -2623,6 +3348,10 @@ export class SimulationEngine {
         while (i < ops.length && ops[i].type === 'stir') {
           i++;
         }
+        if (record) {
+          this.truncateTimelineToHeadIfScrubbed();
+          this.activeScrubBatchId = 0;
+        }
         for (let k = runStart; k < i; k++) {
           const cur = ops[k] as Extract<RecipeOp, { type: 'stir' }>;
           const isLast = k === i - 1;
@@ -2645,6 +3374,47 @@ export class SimulationEngine {
         continue;
       }
 
+      if (op.type === 'velocity-brush') {
+        this.resetDragObstacleBurst();
+        explicitBuoyancy = false;
+        explicitPalette = { ...NO_EXPLICIT_PALETTE };
+        explicitTurbulence = { ...NO_EXPLICIT_TURBULENCE };
+        const runStart = i;
+        while (i < ops.length && ops[i].type === 'velocity-brush') {
+          i++;
+        }
+        if (record) {
+          this.truncateTimelineToHeadIfScrubbed();
+          this.activeScrubBatchId = 0;
+        }
+        for (let k = runStart; k < i; k++) {
+          const cur = ops[k] as Extract<RecipeOp, { type: 'velocity-brush' }>;
+          const isLast = k === i - 1;
+          this.velocityField.submitVelocityBrush(
+            this.grid,
+            boundaryModeToInt(this.config.bcX),
+            boundaryModeToInt(this.config.bcY),
+            cur,
+          );
+          if (record) {
+            const logged: Extract<RecipeOp, { type: 'velocity-brush' }> = { ...cur };
+            if (!isLast) {
+              logged.project = false;
+            } else {
+              delete logged.project;
+            }
+            this.recipeLog.push(logged);
+          }
+        }
+        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:velocity-brush-project' });
+        const polish = this.config.mgpcgIters > 0 ? Math.min(2, this.config.mgpcgIters) : 0;
+        this.encodeBoundaryAndProject(encoder, this.config.mgpcgIters, polish);
+        this.flowMap.resetVelocityWindow(encoder, this.grid);
+        this.pendingVelWindowReset = false;
+        this.gpu.device.queue.submit([encoder.finish()]);
+        continue;
+      }
+
       if (op.type === 'splat-dye') {
         this.resetDragObstacleBurst();
         explicitBuoyancy = false;
@@ -2653,6 +3423,10 @@ export class SimulationEngine {
         const runStart = i;
         while (i < ops.length && ops[i].type === 'splat-dye') {
           i++;
+        }
+        if (record) {
+          this.truncateTimelineToHeadIfScrubbed();
+          this.activeScrubBatchId = 0;
         }
         for (let k = runStart; k < i; k++) {
           const cur = ops[k] as Extract<RecipeOp, { type: 'splat-dye' }>;
@@ -2698,6 +3472,7 @@ export class SimulationEngine {
       i++;
     }
     if (ops.length > 0) {
+      if (record) this.emitTimelineChange();
       this.markStateDirty();
     }
   }
@@ -2709,6 +3484,8 @@ export class SimulationEngine {
     preservePaletteOnPreset: ExplicitPaletteFlags = NO_EXPLICIT_PALETTE,
     pushUndo = false,
     preserveTurbulenceOnPreset: ExplicitTurbulenceFlags = NO_EXPLICIT_TURBULENCE,
+    skipPresetReload = false,
+    skipWorkflowBackup = false,
   ): Promise<void> {
     validateRecipeOp(op);
     this.resetDragObstacleBurst();
@@ -2742,6 +3519,47 @@ export class SimulationEngine {
         } else {
           this.pendingVelWindowReset = true;
         }
+        break;
+      }
+
+      case 'velocity-brush': {
+        this.velocityField.submitVelocityBrush(
+          this.grid,
+          boundaryModeToInt(this.config.bcX),
+          boundaryModeToInt(this.config.bcY),
+          op,
+        );
+        if (op.project !== false) {
+          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:velocity-brush-project' });
+          const polish = this.config.mgpcgIters > 0 ? Math.min(2, this.config.mgpcgIters) : 0;
+          this.encodeBoundaryAndProject(encoder, this.config.mgpcgIters, polish);
+          this.flowMap.resetVelocityWindow(encoder, this.grid);
+          this.pendingVelWindowReset = false;
+          this.gpu.device.queue.submit([encoder.finish()]);
+        } else {
+          this.pendingVelWindowReset = true;
+        }
+        break;
+      }
+
+      case 'apply-velocity-field': {
+        this.velocityField.submitInjectVelocityField(
+          this.grid,
+          boundaryModeToInt(this.config.bcX),
+          boundaryModeToInt(this.config.bcY),
+          op.field,
+          (encoder) => {
+            const iters = Math.max(this.config.mgpcgIters, 10);
+            const polish = iters > 0 ? Math.min(2, iters) : 0;
+            this.encodeBoundaryAndProject(encoder, iters, polish);
+            this.flowMap.resetVelocityWindow(encoder, this.grid);
+            this.pendingVelWindowReset = false;
+          },
+        );
+        loggedOverride = {
+          type: 'apply-velocity-field',
+          field: structuredClone(op.field),
+        };
         break;
       }
 
@@ -3030,7 +3848,10 @@ export class SimulationEngine {
           this.gpu.device.queue.submit([encoder.finish()]);
         }
         if (record) {
+          this.truncateTimelineToHeadIfScrubbed();
+          this.activeScrubBatchId = 0;
           this.recipeLog.push(op);
+          this.emitTimelineChange();
         }
         this.emitConfig();
         return;
@@ -3076,7 +3897,7 @@ export class SimulationEngine {
       }
 
       case 'config': {
-        await this.setConfigUnlocked(op.patch, record, pushUndo);
+        await this.setConfigUnlocked(op.patch, record, pushUndo, skipPresetReload);
         return;
       }
 
@@ -3110,13 +3931,23 @@ export class SimulationEngine {
       }
 
       case 'workflow': {
-        await this.applyWorkflowUnlocked(op.name, op.seed, record, pushUndo, op.overrides);
+        await this.applyWorkflowUnlocked(
+          op.name,
+          op.seed,
+          record,
+          pushUndo,
+          op.overrides,
+          skipWorkflowBackup,
+        );
         return;
       }
     }
 
     if (record) {
-      this.recipeLog.recordAppliedOp(op, loggedOverride, this.config.dt);
+      this.truncateTimelineToHeadIfScrubbed();
+      this.activeScrubBatchId = 0;
+      this.recipeLog.recordAppliedOp(op, loggedOverride, this.config.dt, !this.isTrailingOpMuted());
+      this.emitTimelineChange();
     }
     this.markStateDirty();
   }
@@ -3140,6 +3971,8 @@ export class SimulationEngine {
       const backupConfig = this.getConfig();
       const backupObstacles = cloneObstacles(this.obstacles);
       const backupRecipe = this.recipeLog.export();
+      const backupDisabled = new Set(this.timelineDisabledIndices);
+      const backupHead = this.timelineHeadIndex;
       const backupStepCount = this.stepCount;
       const backupSimTime = this.simTime;
       const backupAutoPigmentCursor = this.autoPigmentCursor;
@@ -3230,6 +4063,8 @@ export class SimulationEngine {
         this.stepCount = backupStepCount;
         this.simTime = backupSimTime;
         this.recipeLog.replace(backupRecipe);
+        this.timelineDisabledIndices = backupDisabled;
+        this.timelineHeadIndex = backupHead;
         this.autoPigmentCursor = backupAutoPigmentCursor;
         this.paletteSeedCounter = backupPaletteSeedCounter;
         this.stoneSeedCounter = backupStoneSeedCounter;
@@ -3242,6 +4077,7 @@ export class SimulationEngine {
         this.emitNotice('');
         this.emitConfig();
         this.emitUndoChange();
+        this.emitTimelineChange();
         throw err;
       } finally {
         this.suspendUndoReset = false;
@@ -3259,12 +4095,15 @@ export class SimulationEngine {
       }
 
       // Recipe succeeded: reset or clear undo stack cleanly for the newly loaded recipe
+      this.activeScrubBatchId = 0;
+      this.bumpStrokeIdAbove(this.recipeLog.peekOps());
       if (this.grid.n !== backupN || this.flowMap.inkRes !== backupM) {
         this.undoHistory.resetDimensions(this.grid.n, this.flowMap.inkRes);
       } else {
         this.undoHistory.clear(false);
       }
       this.emitUndoChange();
+      this.emitTimelineChange();
       return this.getMetricsUnlocked();
     });
   }
@@ -3330,6 +4169,248 @@ export class SimulationEngine {
       return bytesToDataUrl(injected, 'image/png');
     }
     return rawDataUrl;
+  }
+
+  /**
+   * Renders a high-resolution (up to 8K) tiled PNG with injected `pHYs` DPI metadata.
+   * When `replayInkRes` differs from the live `inkRes`, atomically backs up the live session
+   * (`dye`, `u`, `v`, `p`, and `mapStats.inkReinitCount`), replays the active recipe at the target
+   * resolution (keeping the live undo stack untouched and suppressing intermediate UI emits),
+   * renders all tiles, and unconditionally restores the live state in `finally`. Like `undo()`,
+   * restoring rebakes the flow-map/LFM windows to identity on top of the restored fields.
+   */
+  async exportPrintPNG(opts: {
+    size: number;
+    dpi?: number;
+    tiled?: boolean;
+    replayInkRes?: InkRes | 'current';
+    tileSize?: number;
+    viewMode?: ViewMode;
+    onProgress?: (phase: 'replay' | 'render', done: number, total: number) => void;
+    signal?: AbortSignal;
+  }): Promise<{
+    bytes: Uint8Array;
+    width: number;
+    height: number;
+    dpi: number;
+    replayInkRes: InkRes;
+    tilesRendered: number;
+  }> {
+    if (opts.viewMode !== undefined && !isValidViewMode(opts.viewMode)) {
+      throw new Error(
+        `Invalid viewMode "${String(opts.viewMode)}". Expected one of: ${VALID_VIEW_MODES.join(', ')}`,
+      );
+    }
+    return this.runExclusive(async () => {
+      if (opts.signal?.aborted) {
+        throw new Error('Print export cancelled.');
+      }
+      const dpi = opts.dpi ?? this.config.exportDpi;
+      const limits = {
+        maxStorageBufferBindingSize: this.gpu.device.limits.maxStorageBufferBindingSize,
+        maxTextureDimension2D: this.gpu.device.limits.maxTextureDimension2D,
+      };
+      const plan = computePrintExportPlan(
+        {
+          size: opts.size,
+          dpi,
+          tileSize: opts.tileSize,
+          currentInkRes: this.flowMap.inkRes,
+          replayInkRes: opts.replayInkRes,
+        },
+        limits,
+      );
+      const viewMode = opts.viewMode ?? this.config.viewMode;
+      const tiled = opts.tiled ?? this.config.tiledPreview;
+      const viewGain = this.config.viewGain;
+
+      const liveRecipe = plan.needsReplay ? this.exportRecipe() : [];
+      if (!plan.needsReplay || liveRecipe.length === 0) {
+        const rawBytes = await this.renderer.captureTiledPngBytes(
+          this.grid,
+          this.flowMap,
+          viewMode,
+          tiled,
+          this.config.bcX,
+          this.config.bcY,
+          viewGain,
+          plan,
+          (done, total) => opts.onProgress?.('render', done, total),
+          opts.signal,
+        );
+        const bytes = injectPngDpi(rawBytes, plan.dpi);
+        return {
+          bytes,
+          width: plan.size,
+          height: plan.size,
+          dpi: plan.dpi,
+          replayInkRes: this.flowMap.inkRes,
+          tilesRendered: plan.tiles.length,
+        };
+      }
+
+      const backupConfig = this.getConfig();
+      const backupObstacles = cloneObstacles(this.obstacles);
+      const backupRecipe = this.recipeLog.export();
+      const backupStepCount = this.stepCount;
+      const backupSimTime = this.simTime;
+      const backupAutoPigmentCursor = this.autoPigmentCursor;
+      const backupPaletteSeedCounter = this.paletteSeedCounter;
+      const backupStoneSeedCounter = this.stoneSeedCounter;
+      const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
+      const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
+      const backupPendingVelWindowReset = this.pendingVelWindowReset;
+      const backupN = this.grid.n;
+      const backupM = this.flowMap.inkRes;
+
+      const allocatedBackups: StorageBuffer[] = [];
+      let backupDye: StorageBuffer;
+      let backupU: StorageBuffer;
+      let backupV: StorageBuffer;
+      let backupP: StorageBuffer;
+      let backupMapStats: StorageBuffer;
+      try {
+        backupDye = new StorageBuffer(this.gpu, 'print:backup:dye', backupM * backupM * 2, 16);
+        allocatedBackups.push(backupDye);
+        backupU = new StorageBuffer(this.gpu, 'print:backup:u', (backupN + 1) * backupN, 4);
+        allocatedBackups.push(backupU);
+        backupV = new StorageBuffer(this.gpu, 'print:backup:v', backupN * (backupN + 1), 4);
+        allocatedBackups.push(backupV);
+        backupP = new StorageBuffer(this.gpu, 'print:backup:p', backupN * backupN, 4);
+        allocatedBackups.push(backupP);
+        backupMapStats = new StorageBuffer(this.gpu, 'print:backup:mapStats', 8, 4);
+        allocatedBackups.push(backupMapStats);
+      } catch (err) {
+        for (const buf of allocatedBackups) {
+          buf.destroy();
+        }
+        throw err;
+      }
+
+      {
+        const capEnc = this.gpu.device.createCommandEncoder({ label: 'print:backup-capture' });
+        backupDye.copyFrom(capEnc, this.flowMap.dye.read);
+        backupU.copyFrom(capEnc, this.grid.u.read);
+        backupV.copyFrom(capEnc, this.grid.v.read);
+        backupP.copyFrom(capEnc, this.grid.p);
+        this.flowMap.copyMapStatsTo(capEnc, backupMapStats);
+        this.gpu.device.queue.submit([capEnc.finish()]);
+      }
+
+      let backupSynced = false;
+      this.suspendUndoReset = true;
+      this.suppressConfigEmit = true;
+      try {
+        const replayOps = preparePrintReplayRecipe(liveRecipe, plan.replayInkRes);
+        for (const op of replayOps) {
+          validateRecipeOp(op);
+        }
+
+        await this.executeReplayOpsUnlocked(replayOps, {
+          signal: opts.signal,
+          abortMessage: 'Print export cancelled.',
+          onProgress: (done, total) => opts.onProgress?.('replay', done, total),
+        });
+        await this.gpu.device.queue.onSubmittedWorkDone();
+
+        const rawBytes = await this.renderer.captureTiledPngBytes(
+          this.grid,
+          this.flowMap,
+          viewMode,
+          tiled,
+          this.config.bcX,
+          this.config.bcY,
+          viewGain,
+          plan,
+          (done, total) => opts.onProgress?.('render', done, total),
+          opts.signal,
+        );
+        const bytes = injectPngDpi(rawBytes, plan.dpi);
+        return {
+          bytes,
+          width: plan.size,
+          height: plan.size,
+          dpi: plan.dpi,
+          replayInkRes: plan.replayInkRes,
+          tilesRendered: plan.tiles.length,
+        };
+      } finally {
+        try {
+          this.config = {
+            ...backupConfig,
+            pigments: clonePigments(backupConfig.pigments),
+          };
+          if (this.grid.n !== backupN) {
+            await this.reallocateGrid(backupConfig.simRes, backupConfig.inkRes, false);
+          } else if (this.flowMap.inkRes !== backupM) {
+            await this.gpu.device.queue.onSubmittedWorkDone();
+            this.flowMap.reallocateInk(backupConfig.inkRes);
+            this.renderer.clearCache();
+            this.clearKernelBindCaches();
+          }
+          this.rng.reseed(this.config.seed);
+          this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
+          this.writeSimParams(this.config.dt);
+          this.renderer.updatePalette(
+            this.config.pigments,
+            this.config.paperColor,
+            this.config.opticalMode,
+          );
+
+          this.obstacles = cloneObstacles(backupObstacles);
+          this.solidCount = rasterizeObstacles(
+            this.obstacles,
+            this.solidCpu,
+            this.grid.n,
+            this.config.bcX,
+            this.config.bcY,
+          );
+          this.grid.solid.write(this.solidCpu);
+          this.solver.markSolidDirty();
+
+          const restoreEnc = this.gpu.device.createCommandEncoder({
+            label: 'print:rollback-restore',
+          });
+          this.flowMap.dye.read.copyFrom(restoreEnc, backupDye);
+          this.grid.u.read.copyFrom(restoreEnc, backupU);
+          this.grid.v.read.copyFrom(restoreEnc, backupV);
+          this.encodePostStateRestore(restoreEnc, false);
+          this.grid.p.copyFrom(restoreEnc, backupP);
+          this.flowMap.restoreMapStatsReinitCount(restoreEnc, backupMapStats);
+          this.pendingVelWindowReset = backupPendingVelWindowReset;
+          this.gpu.device.queue.submit([restoreEnc.finish()]);
+
+          this.stepCount = backupStepCount;
+          this.simTime = backupSimTime;
+          this.recipeLog.replace(backupRecipe);
+          this.autoPigmentCursor = backupAutoPigmentCursor;
+          this.paletteSeedCounter = backupPaletteSeedCounter;
+          this.stoneSeedCounter = backupStoneSeedCounter;
+          this.curlNoiseSeedCounter = backupCurlNoiseSeedCounter;
+          this.uiPreviewInkVolume = backupUiPreviewInkVolume;
+
+          await this.gpu.device.queue.onSubmittedWorkDone();
+          backupSynced = true;
+          this.suppressConfigEmit = false;
+          this.markStateDirty();
+          this.emitConfig();
+        } finally {
+          this.suppressConfigEmit = false;
+          this.suspendUndoReset = false;
+          this.clearDragObstacleSession();
+          const destroyBackups = () => {
+            for (const buf of allocatedBackups) {
+              buf.destroy();
+            }
+          };
+          if (backupSynced) {
+            destroyBackups();
+          } else {
+            void this.gpu.device.queue.onSubmittedWorkDone().then(destroyBackups, destroyBackups);
+          }
+        }
+      }
+    });
   }
 
   async getMetrics(): Promise<SimMetrics> {
@@ -3518,6 +4599,7 @@ export class SimulationEngine {
     this.dropSystem.destroy();
     this.combSystem.destroy();
     this.turbulence.destroy();
+    this.velocityField.destroy();
     this.flowMap.destroy();
     this.grid.destroy();
     this.renderer.destroy();

@@ -74,7 +74,28 @@ export const RECIPE_STATE_KEYS = [
   'combPattern',
   'curlNoiseStrength',
   'curlNoiseScale',
+  'velocityBrushMode',
+  'velocityFieldStrength',
 ] as const;
+
+export const TOOL_ONLY_CONFIG_KEYS = new Set<string>([
+  'activePigment',
+  'dropMode',
+  'numDrops',
+  'dropRadius',
+  'dropThickness',
+  'suminagashiRings',
+  'combMode',
+  'combTines',
+  'combSpacing',
+  'combTineRadius',
+  'combTineWidthScale',
+  'combPattern',
+  'curlNoiseStrength',
+  'curlNoiseScale',
+  'velocityBrushMode',
+  'velocityFieldStrength',
+]);
 
 export function buildInitialRecipe(config: SimConfig, name: PresetName): RecipeOp[] {
   const patch: Partial<SimConfig> = {
@@ -198,6 +219,24 @@ export function nextExplicitTurbulence(
 export class RecipeLog {
   private ops: RecipeOp[] = [];
 
+  get length(): number {
+    return this.ops.length;
+  }
+
+  /** Zero-clone read-only view of the live op array for read-only UI projections. */
+  peekOps(): readonly RecipeOp[] {
+    return this.ops;
+  }
+
+  /** O(1) zero-allocation summary of the trailing `step` op (if present). */
+  peekTrailingStepInfo(): { index: number; count: number; dt: number | undefined } | null {
+    if (this.ops.length === 0) return null;
+    const idx = this.ops.length - 1;
+    const last = this.ops[idx];
+    if (last.type !== 'step') return null;
+    return { index: idx, count: last.count, dt: last.dt };
+  }
+
   resetFromPreset(config: SimConfig, name: PresetName): void {
     this.ops = buildInitialRecipe(config, name);
   }
@@ -211,10 +250,13 @@ export class RecipeLog {
     this.ops = buildWorkflowInitialRecipe(config, name, seed, overrides);
   }
 
-  /** Replaces the trailing `set-obstacles` op during an interactive obstacle drag (or appends if absent). */
-  replaceOrPushDragObstacles(op: Extract<RecipeOp, { type: 'set-obstacles' }>): void {
+  /** Replaces the trailing `set-obstacles` op during an interactive obstacle drag (or appends if absent or disallowed). */
+  replaceOrPushDragObstacles(
+    op: Extract<RecipeOp, { type: 'set-obstacles' }>,
+    allowReplace = true,
+  ): void {
     const last = this.ops[this.ops.length - 1];
-    if (last && last.type === 'set-obstacles') {
+    if (allowReplace && last && last.type === 'set-obstacles') {
       this.ops[this.ops.length - 1] = structuredClone(op);
     } else {
       this.ops.push(structuredClone(op));
@@ -225,24 +267,31 @@ export class RecipeLog {
     this.ops.push(structuredClone(op));
   }
 
-  recordStep(count: number, dt: number, defaultDt: number): void {
+  /** Records steps; returns true when coalesced into the trailing `step` op, false when appended or ignored. */
+  recordStep(count: number, dt: number, defaultDt: number, allowCoalesce = true): boolean {
     const steps = Math.floor(count);
-    if (steps <= 0) return;
+    if (steps <= 0) return false;
     const last = this.ops[this.ops.length - 1];
-    if (last && last.type === 'step' && Math.abs((last.dt ?? defaultDt) - dt) < 1e-9) {
+    if (allowCoalesce && last && last.type === 'step' && Math.abs((last.dt ?? defaultDt) - dt) < 1e-9) {
       last.count += steps;
-    } else {
-      this.ops.push({ type: 'step', count: steps, dt });
+      return true;
     }
+    this.ops.push({ type: 'step', count: steps, dt });
+    return false;
   }
 
-  recordAppliedOp(op: RecipeOp, loggedOverride: RecipeOp | null, defaultDt: number): void {
+  recordAppliedOp(
+    op: RecipeOp,
+    loggedOverride: RecipeOp | null,
+    defaultDt: number,
+    allowCoalesce = true,
+  ): void {
     if (op.type === 'step') {
-      this.recordStep(Math.floor(op.count), op.dt ?? defaultDt, defaultDt);
+      this.recordStep(Math.floor(op.count), op.dt ?? defaultDt, defaultDt, allowCoalesce);
       return;
     }
     const logged = structuredClone(loggedOverride ?? op);
-    if (logged.type === 'stir' && logged.project === true) {
+    if ((logged.type === 'stir' || logged.type === 'velocity-brush') && logged.project === true) {
       delete logged.project;
     }
     this.ops.push(logged);

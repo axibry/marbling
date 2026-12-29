@@ -6,12 +6,20 @@ export interface ToolbarController {
   sync(): void;
 }
 
+export interface ToolbarOptions {
+  onToggleTimeline?: () => void;
+  isTimelineOpen?: () => boolean;
+  onTogglePalette?: () => void;
+  isPaletteOpen?: () => boolean;
+}
+
 export function createToolbar(
   host: HTMLElement,
   engine: SimulationEngine,
   viewport: CanvasViewport,
   onSync: () => void,
   onNotice?: (message: string) => void,
+  options?: ToolbarOptions,
 ): ToolbarController {
   const buttons = new Map<string, HTMLButtonElement>();
 
@@ -122,6 +130,13 @@ export function createToolbar(
   addButton('drop', 'Drop', '4', () => selectTool('drop'));
   addButton('suminagashi', 'Sumi', '5', () => selectTool('suminagashi'));
   addButton('comb', 'Comb', '6', () => selectTool('comb'));
+  addButton(
+    'velocity',
+    'Vel',
+    '7',
+    () => selectTool('velocity'),
+    'Direct velocity-field brush (Right/Alt flips vortex/radial sign) (7)',
+  );
   addSep();
 
   addButton('distort', 'Distort', 'D', triggerDistort, 'Inject divergence-free 2D Curl Noise (D)');
@@ -142,9 +157,39 @@ export function createToolbar(
   const tileBtn = addButton('tile', '2×2', 'T', triggerToggleTile);
   addButton('fit', 'Fit', '0', () => viewport.resetCamera());
 
+  let paletteBtn: HTMLButtonElement | null = null;
+  let timelineBtn: HTMLButtonElement | null = null;
+  if (options?.onTogglePalette || options?.onToggleTimeline) {
+    addSep();
+    if (options.onTogglePalette) {
+      paletteBtn = addButton(
+        'palette',
+        'Colors',
+        'C',
+        () => {
+          options.onTogglePalette?.();
+          sync();
+        },
+        'Toggle pigment palette dock (C)',
+      );
+    }
+    if (options.onToggleTimeline) {
+      timelineBtn = addButton(
+        'timeline',
+        'History',
+        'H',
+        () => {
+          options.onToggleTimeline?.();
+          sync();
+        },
+        'Toggle operation timeline drawer (H)',
+      );
+    }
+  }
+
   const sync = () => {
     const activeTool = viewport.getTool();
-    for (const tool of ['stir', 'dye', 'obstacle', 'drop', 'suminagashi', 'comb'] as const) {
+    for (const tool of ['stir', 'dye', 'obstacle', 'drop', 'suminagashi', 'comb', 'velocity'] as const) {
       buttons.get(tool)?.classList.toggle('active', activeTool === tool);
     }
     undoBtn.disabled = !engine.canUndo();
@@ -152,6 +197,8 @@ export function createToolbar(
     pauseBtn.innerHTML = `<span>${paused ? 'Run' : 'Pause'}</span><span class="tool-kbd">P</span>`;
     pauseBtn.classList.toggle('active', paused);
     tileBtn.classList.toggle('active', engine.getConfig().tiledPreview);
+    paletteBtn?.classList.toggle('active', Boolean(options?.isPaletteOpen?.()));
+    timelineBtn?.classList.toggle('active', Boolean(options?.isTimelineOpen?.()));
   };
 
   window.addEventListener('keydown', (e) => {
@@ -190,6 +237,9 @@ export function createToolbar(
       case '6':
         selectTool('comb');
         break;
+      case '7':
+        selectTool('velocity');
+        break;
       case 'd':
         triggerDistort();
         break;
@@ -209,6 +259,18 @@ export function createToolbar(
         break;
       case '0':
         viewport.resetCamera();
+        break;
+      case 'c':
+        if (options?.onTogglePalette) {
+          options.onTogglePalette();
+          sync();
+        }
+        break;
+      case 'h':
+        if (options?.onToggleTimeline) {
+          options.onToggleTimeline();
+          sync();
+        }
         break;
     }
   });

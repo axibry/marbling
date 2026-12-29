@@ -135,6 +135,12 @@ describe('inspect CLI argument validation & solver helper scaling', () => {
     expect(cliWithPreset.presetExplicit).toBe(true);
   });
 
+  it('parses Milestone 6 alternative combing tiling CLI flags', () => {
+    expect(parseCli(['--combPattern', 'truchet']).combPattern).toBe('truchet');
+    expect(parseCli(['--combPattern', 'hexagonal']).combPattern).toBe('hexagonal');
+    expect(parseCli(['--combPattern', 'hyperbolic']).combPattern).toBe('hyperbolic');
+  });
+
   it('rejects invalid presets, resolutions, boundaries, views, M2/M3/M4/M5 flags, and unknown flags', () => {
     expect(() => parseCli(['--preset', 'bogus'])).toThrow(/Invalid --preset/);
     expect(() => parseCli(['--workflow', 'bogus'])).toThrow(/Invalid --workflow/);

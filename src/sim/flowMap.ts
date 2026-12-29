@@ -465,6 +465,16 @@ export class FlowMapSystem {
     this.inkNanDirty = true;
   }
 
+  /** Copies the 32-byte `mapStats` storage buffer into `dst` (e.g. before an offline print replay). */
+  copyMapStatsTo(encoder: GPUCommandEncoder, dst: StorageBuffer): void {
+    dst.copyFrom(encoder, this.mapStats);
+  }
+
+  /** Restores only `mapStats[1]` (`inkReinitCount`) from `src` while leaving reset distortion fields intact. */
+  restoreMapStatsReinitCount(encoder: GPUCommandEncoder, src: StorageBuffer): void {
+    encoder.copyBufferToBuffer(src.buffer, 4, this.mapStats.buffer, 4, 4);
+  }
+
   /**
    * Bakes current warped `dye.read` into `dyeInit`/`dyeBase` and resets maps to identity before
    * stamping new dye so interactive splats compose cleanly on top of advected marbling.

@@ -10,6 +10,7 @@ import {
   NO_EXPLICIT_TURBULENCE,
   RECIPE_STATE_KEYS,
   RecipeLog,
+  TOOL_ONLY_CONFIG_KEYS,
   buildInitialRecipe,
   buildWorkflowInitialRecipe,
   nextExplicitBuoyancy,
@@ -26,6 +27,7 @@ import {
   type RecipeOp,
 } from '../sim/types';
 import {
+  MAX_RECIPE_STEP_COUNT,
   assertFiniteNumber,
   validateConfigPatch,
   validateObstacle,
@@ -517,5 +519,92 @@ describe('presets.ts — initial config and preset default resolution', () => {
     expect(cfg.shearJetStrength).toBe(0); // reset on preset switch
     expect(cfg.thicknessViscosity).toBe(0); // reset on preset switch
     expect(cfg.inkDiffusion).toBe(0.0001); // untouched because patch supplied inkDiffusion (awaiting Object.assign)
+  });
+
+  it('guards muted trailing ops in RecipeLog, exposes zero-clone peek helpers, classifies TOOL_ONLY_CONFIG_KEYS, and validates strokeId & MAX_RECIPE_STEP_COUNT', () => {
+    const log = new RecipeLog();
+    expect(log.length).toBe(0);
+    expect(log.peekTrailingStepInfo()).toBeNull();
+
+    // Coalesces step ops when allowed, skips coalescing when allowCoalesce=false (muted trailing op)
+    expect(log.recordStep(4, 1 / 60, 1 / 60, true)).toBe(false);
+    expect(log.recordStep(2, 1 / 60, 1 / 60, true)).toBe(true);
+    expect(log.peekTrailingStepInfo()).toEqual({ index: 0, count: 6, dt: 1 / 60 });
+    expect(log.recordStep(3, 1 / 60, 1 / 60, false)).toBe(false);
+    expect(log.length).toBe(2);
+    expect(log.peekTrailingStepInfo()).toEqual({ index: 1, count: 3, dt: 1 / 60 });
+    expect(log.peekOps()).toHaveLength(2);
+
+    // Obstacle drag replace guard
+    log.push({ type: 'set-obstacles', obstacles: [] });
+    log.replaceOrPushDragObstacles(
+      { type: 'set-obstacles', obstacles: [{ shape: 'circle', x: 0.4, y: 0.5, radius: 0.08 }] },
+      false,
+    );
+    expect(log.length).toBe(4);
+    log.replaceOrPushDragObstacles(
+      { type: 'set-obstacles', obstacles: [{ shape: 'circle', x: 0.6, y: 0.5, radius: 0.08 }] },
+      true,
+    );
+    expect(log.length).toBe(4);
+
+    // Tool-only keys must all be valid RECIPE_STATE_KEYS and exclude physics keys
+    for (const k of TOOL_ONLY_CONFIG_KEYS) {
+      expect((RECIPE_STATE_KEYS as readonly string[]).includes(k), k).toBe(true);
+    }
+    expect(TOOL_ONLY_CONFIG_KEYS.has('viscosity')).toBe(false);
+    expect(TOOL_ONLY_CONFIG_KEYS.has('buoyancy')).toBe(false);
+    expect(TOOL_ONLY_CONFIG_KEYS.has('combPattern')).toBe(true);
+
+    // Validation bounds for strokeId and step.count
+    expect(() =>
+      validateRecipeOp({
+        type: 'stir',
+        x0: 0.1,
+        y0: 0.1,
+        x1: 0.2,
+        y1: 0.2,
+        radius: 0.05,
+        strength: 1,
+        strokeId: 1,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateRecipeOp({
+        type: 'stir',
+        x0: 0.1,
+        y0: 0.1,
+        x1: 0.2,
+        y1: 0.2,
+        radius: 0.05,
+        strength: 1,
+        strokeId: 0,
+      }),
+    ).toThrow(/strokeId/);
+    expect(() =>
+      validateRecipeOp({
+        type: 'splat-dye',
+        x: 0.5,
+        y: 0.5,
+        radius: 0.04,
+        strokeId: 1.5,
+      }),
+    ).toThrow(/strokeId/);
+    expect(() =>
+      validateRecipeOp({
+        type: 'velocity-brush',
+        x0: 0.1,
+        y0: 0.1,
+        x1: 0.2,
+        y1: 0.2,
+        radius: 0.05,
+        strength: 1,
+        mode: 'vortex-cw',
+        strokeId: -2,
+      }),
+    ).toThrow(/strokeId/);
+    expect(() => validateRecipeOp({ type: 'step', count: MAX_RECIPE_STEP_COUNT + 1 })).toThrow(
+      /Maximum allowed/,
+    );
   });
 });

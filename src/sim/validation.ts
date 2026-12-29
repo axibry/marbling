@@ -5,6 +5,16 @@ import {
   OBSTACLE_RADIUS_MIN,
 } from './obstacles';
 import {
+  VELOCITY_FIELD_MAX_RES,
+  VELOCITY_FIELD_MAX_STRENGTH,
+  VELOCITY_FIELD_MIN_RES,
+  isValidVelocityBrushMode,
+  isValidVelocityFieldBlend,
+  VALID_VELOCITY_BRUSH_MODES,
+  VALID_VELOCITY_FIELD_BLENDS,
+  type VelocityFieldSpec,
+} from './velocityField';
+import {
   DEFAULT_SIM_CONFIG,
   MAX_LFM_WINDOW,
   MAX_OBSTACLES,
@@ -440,6 +450,22 @@ export function validateConfigPatch(patch: Partial<SimConfig>): void {
   ) {
     throw new Error(`Invalid curlNoiseScale "${String(patch.curlNoiseScale)}". Expected a number in [1, 32].`);
   }
+  if ('velocityBrushMode' in raw && !isValidVelocityBrushMode(patch.velocityBrushMode)) {
+    throw new Error(
+      `Invalid velocityBrushMode "${String(patch.velocityBrushMode)}". Expected one of: ${VALID_VELOCITY_BRUSH_MODES.join(', ')}`,
+    );
+  }
+  if (
+    'velocityFieldStrength' in raw &&
+    (typeof patch.velocityFieldStrength !== 'number' ||
+      !Number.isFinite(patch.velocityFieldStrength) ||
+      patch.velocityFieldStrength <= 0 ||
+      patch.velocityFieldStrength > VELOCITY_FIELD_MAX_STRENGTH)
+  ) {
+    throw new Error(
+      `Invalid velocityFieldStrength "${String(patch.velocityFieldStrength)}". Expected a number in (0, ${VELOCITY_FIELD_MAX_STRENGTH}].`,
+    );
+  }
   if (
     'exportDpi' in raw &&
     (!Number.isInteger(patch.exportDpi) || (patch.exportDpi as number) < 72 || (patch.exportDpi as number) > 1200)
@@ -526,6 +552,14 @@ export function validateCombPass(pass: unknown, label = 'comb-pass.pass'): void 
   }
 }
 
+export const MAX_RECIPE_STEP_COUNT = 50_000;
+
+function assertOptionalStrokeId(strokeId: unknown, label: string): void {
+  if (strokeId !== undefined && (!Number.isInteger(strokeId) || (strokeId as number) < 1)) {
+    throw new Error(`Invalid ${label}.strokeId "${String(strokeId)}". Expected a positive integer.`);
+  }
+}
+
 export function validateRecipeOp(op: RecipeOp): void {
   if (!op || typeof op !== 'object') {
     throw new Error('Recipe op must be an object.');
@@ -542,6 +576,7 @@ export function validateRecipeOp(op: RecipeOp): void {
       if (op.project !== undefined && typeof op.project !== 'boolean') {
         throw new Error(`Invalid stir.project "${String(op.project)}". Expected a boolean.`);
       }
+      assertOptionalStrokeId(op.strokeId, 'stir');
       return;
     }
     case 'splat-dye': {
@@ -565,6 +600,7 @@ export function validateRecipeOp(op: RecipeOp): void {
         const th = assertFiniteNumber(op.thickness, 'splat-dye.thickness');
         if (th <= 0) throw new Error(`Invalid splat-dye.thickness "${th}". Expected a positive number.`);
       }
+      assertOptionalStrokeId(op.strokeId, 'splat-dye');
       return;
     }
     case 'drop': {
@@ -682,6 +718,89 @@ export function validateRecipeOp(op: RecipeOp): void {
       }
       return;
     }
+    case 'velocity-brush': {
+      assertFiniteNumber(op.x0, 'velocity-brush.x0');
+      assertFiniteNumber(op.y0, 'velocity-brush.y0');
+      assertFiniteNumber(op.x1, 'velocity-brush.x1');
+      assertFiniteNumber(op.y1, 'velocity-brush.y1');
+      const r = assertFiniteNumber(op.radius, 'velocity-brush.radius');
+      if (r <= 0 || r > 0.5) {
+        throw new Error(`Invalid velocity-brush.radius "${r}". Expected a number in (0, 0.5].`);
+      }
+      const st = assertFiniteNumber(op.strength, 'velocity-brush.strength');
+      if (Math.abs(st) > VELOCITY_FIELD_MAX_STRENGTH) {
+        throw new Error(
+          `Invalid velocity-brush.strength "${st}". Expected |strength| <= ${VELOCITY_FIELD_MAX_STRENGTH}.`,
+        );
+      }
+      if (!isValidVelocityBrushMode(op.mode)) {
+        throw new Error(
+          `Invalid velocity-brush.mode "${String(op.mode)}". Expected one of: ${VALID_VELOCITY_BRUSH_MODES.join(', ')}`,
+        );
+      }
+      if (op.project !== undefined && typeof op.project !== 'boolean') {
+        throw new Error(`Invalid velocity-brush.project "${String(op.project)}". Expected a boolean.`);
+      }
+      assertOptionalStrokeId(op.strokeId, 'velocity-brush');
+      return;
+    }
+    case 'apply-velocity-field': {
+      const f = op.field as Partial<VelocityFieldSpec> | null;
+      if (!f || typeof f !== 'object' || Array.isArray(f)) {
+        throw new Error('Invalid apply-velocity-field.field: expected a VelocityFieldSpec object.');
+      }
+      if (
+        !Number.isInteger(f.width) ||
+        (f.width as number) < VELOCITY_FIELD_MIN_RES ||
+        (f.width as number) > VELOCITY_FIELD_MAX_RES
+      ) {
+        throw new Error(
+          `Invalid apply-velocity-field.field.width "${String(f.width)}". Expected an integer in [${VELOCITY_FIELD_MIN_RES}, ${VELOCITY_FIELD_MAX_RES}].`,
+        );
+      }
+      if (
+        !Number.isInteger(f.height) ||
+        (f.height as number) < VELOCITY_FIELD_MIN_RES ||
+        (f.height as number) > VELOCITY_FIELD_MAX_RES
+      ) {
+        throw new Error(
+          `Invalid apply-velocity-field.field.height "${String(f.height)}". Expected an integer in [${VELOCITY_FIELD_MIN_RES}, ${VELOCITY_FIELD_MAX_RES}].`,
+        );
+      }
+      const expectedLen = (f.width as number) * (f.height as number) * 2;
+      if (!Array.isArray(f.vectors) || f.vectors.length !== expectedLen) {
+        throw new Error(
+          `Invalid apply-velocity-field.field.vectors length (${Array.isArray(f.vectors) ? f.vectors.length : typeof f.vectors}). Expected ${expectedLen}.`,
+        );
+      }
+      for (let i = 0; i < f.vectors.length; i++) {
+        const v = assertFiniteNumber(f.vectors[i], `apply-velocity-field.field.vectors[${i}]`);
+        if (Math.abs(v) > 100) {
+          throw new Error(
+            `Invalid apply-velocity-field.field.vectors[${i}] "${v}". Expected |v| <= 100.`,
+          );
+        }
+      }
+      if (f.strength !== undefined) {
+        const st = assertFiniteNumber(f.strength, 'apply-velocity-field.field.strength');
+        if (st <= 0 || st > VELOCITY_FIELD_MAX_STRENGTH) {
+          throw new Error(
+            `Invalid apply-velocity-field.field.strength "${st}". Expected a number in (0, ${VELOCITY_FIELD_MAX_STRENGTH}].`,
+          );
+        }
+      }
+      if (f.blend !== undefined && !isValidVelocityFieldBlend(f.blend)) {
+        throw new Error(
+          `Invalid apply-velocity-field.field.blend "${String(f.blend)}". Expected one of: ${VALID_VELOCITY_FIELD_BLENDS.join(', ')}`,
+        );
+      }
+      if (f.label !== undefined && typeof f.label !== 'string') {
+        throw new Error(
+          `Invalid apply-velocity-field.field.label "${String(f.label)}". Expected a string.`,
+        );
+      }
+      return;
+    }
     case 'set-palette': {
       validatePigmentsArray(op.pigments, 'set-palette.pigments');
       if (op.paperColor !== undefined && !isValidHexColor(op.paperColor)) {
@@ -717,6 +836,11 @@ export function validateRecipeOp(op: RecipeOp): void {
     case 'step': {
       const c = assertFiniteNumber(op.count, 'step.count');
       if (c < 0) throw new Error(`Invalid step count "${c}". Expected a non-negative finite number.`);
+      if (c > MAX_RECIPE_STEP_COUNT) {
+        throw new Error(
+          `Invalid step count "${c}". Maximum allowed is ${MAX_RECIPE_STEP_COUNT}.`,
+        );
+      }
       if (op.dt !== undefined) {
         const dt = assertFiniteNumber(op.dt, 'step.dt');
         if (dt <= 0) throw new Error(`Invalid step dt "${dt}". Expected a positive finite number.`);
