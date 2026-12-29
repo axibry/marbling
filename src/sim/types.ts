@@ -67,6 +67,7 @@ export type ObstacleShape = (typeof VALID_OBSTACLE_SHAPES)[number];
 export const VALID_WORKFLOWS = [
   'traditional-marbling',
   'suminagashi-pond',
+  'blank-bath',
   'rayleigh-taylor-plumes',
   'jovian-bands',
   'von-karman-vortex-street',

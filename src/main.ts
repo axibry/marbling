@@ -153,7 +153,6 @@ async function bootstrap(): Promise<void> {
   };
 
   const viewport = new CanvasViewport(viewportEl, canvas, cursorRing, engine);
-  const pane = createControlPane(paneHost, engine, showNotice);
 
   let toolbar: ReturnType<typeof createToolbar>;
   const timeline = createTimelineDrawer(leftRailHost, engine, showNotice, () => {
@@ -161,6 +160,9 @@ async function bootstrap(): Promise<void> {
   });
   const paletteDock = createPaletteDock(leftRailHost, engine, showNotice, () => {
     toolbar?.sync();
+  });
+  const pane = createControlPane(paneHost, engine, viewport, showNotice, {
+    onTogglePalette: () => paletteDock.toggle(),
   });
 
   const syncAllUi = () => {
@@ -205,6 +207,9 @@ async function bootstrap(): Promise<void> {
 
   engine.onTimelineChange((hint) => {
     timeline.sync(hint);
+    if (hint !== 'step-tick') {
+      pane.syncToolControls();
+    }
   });
 
   attachDebugApi(engine, syncAllUi);

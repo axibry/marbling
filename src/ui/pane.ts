@@ -8,8 +8,8 @@ import {
   type VelocityFieldBlend,
   type VelocityImageMode,
 } from '../sim/velocityField';
-import { clonePigments, type InkRes, type SimConfig, type SimMetrics } from '../sim/types';
-import { VALID_WORKFLOWS, WORKFLOW_PRESETS } from '../sim/workflows';
+import { type InkRes, type SimConfig, type SimMetrics, type ToolMode } from '../sim/types';
+import { SCENE_CATALOG, type SceneId } from '../sim/workflows';
 import {
   exportPngFile,
   exportPrintPngFile,
@@ -17,13 +17,29 @@ import {
   promptImageFile,
   promptTextFile,
 } from './export';
+import type { CanvasViewport, SumiInputMode } from './viewport';
 
 export interface PaneController {
   syncFromEngine(): void;
+  syncToolControls(): void;
   syncUndoState(): void;
   updateDiagnostics(metrics: SimMetrics): void;
   dispose(): void;
 }
+
+export interface PaneOptions {
+  onTogglePalette?: () => void;
+}
+
+const TOOL_TITLES: Record<ToolMode, string> = {
+  stir: 'Tool: Stir',
+  dye: 'Tool: Paint',
+  obstacle: 'Tool: Obstacle',
+  drop: 'Tool: Drop',
+  suminagashi: 'Tool: Sumi',
+  comb: 'Tool: Comb',
+  velocity: 'Tool: Vel',
+};
 
 export function formatReynoldsNumber(re: number): string {
   if (re === Number.POSITIVE_INFINITY) return '∞';
@@ -36,7 +52,9 @@ export function formatReynoldsNumber(re: number): string {
 export function createControlPane(
   container: HTMLElement,
   engine: SimulationEngine,
+  viewport: CanvasViewport,
   onNotice?: (message: string) => void,
+  options?: PaneOptions,
 ): PaneController {
   const pane = new Pane({
     container,
@@ -46,13 +64,17 @@ export function createControlPane(
 
   const state: SimConfig = engine.getConfig();
   const initTps = Math.max(1, state.inkRes >> 4);
-  const paletteEdit = {
-    slot: 0,
-    color: state.pigments[0]?.color ?? '#174b78',
-    opacity: state.pigments[0]?.opacity ?? 0.65,
-    density: state.pigments[0]?.density ?? 0.0,
-    viscosity: state.pigments[0]?.viscosity ?? 1.0,
-    surfactant: state.pigments[0]?.surfactant ?? 1.0,
+  const sceneUi: { scene: SceneId } = {
+    scene: engine.getActiveScene(),
+  };
+  const sumiUi: { mode: SumiInputMode; alternateClear: boolean; nextTouch: string } = {
+    mode: viewport.getSumiInputMode(),
+    alternateClear: viewport.getSumiAlternateClear(),
+    nextTouch: viewport.isSumiNextClear() ? 'Clear (Dashed)' : 'Ink (Solid)',
+  };
+  const velFieldUi: { importMode: VelocityImageMode; blend: VelocityFieldBlend } = {
+    importMode: 'rg-vector',
+    blend: 'add',
   };
   const historyUi = {
     undoDepth: `${engine.getUndoDepth()}/${engine.getUndoCapacity()}`,
@@ -80,470 +102,57 @@ export function createControlPane(
     });
   };
 
-  const syncPaletteEditFromState = () => {
-    const idx = Math.max(0, Math.min(7, paletteEdit.slot));
-    const p = state.pigments[idx];
-    if (!p) return;
-    paletteEdit.color = p.color;
-    paletteEdit.opacity = p.opacity;
-    paletteEdit.density = p.density;
-    paletteEdit.viscosity = p.viscosity;
-    paletteEdit.surfactant = p.surfactant;
-  };
-
-  const updateSelectedPigment = (
-    patch: Partial<{ color: string; opacity: number; density: number; viscosity: number; surfactant: number }>,
-  ) => {
-    if (syncing) return;
-    const next = clonePigments(engine.getConfig().pigments);
-    const idx = Math.max(0, Math.min(7, paletteEdit.slot));
-    const target = { ...next[idx], ...patch };
-    next[idx] = target;
-    applyPatch({ pigments: next });
-  };
-
-  // --- One-Click Curated Workflows ---
-  const workflowFolder = pane.addFolder({ title: 'Workflows', expanded: true });
-  for (const wfId of VALID_WORKFLOWS) {
-    const meta = WORKFLOW_PRESETS[wfId];
-    const btn = workflowFolder.addButton({ title: meta.label });
-    btn.element.title = meta.description;
-    btn.on('click', () => {
+  // --- Unified Scene Picker (Marbling & Fluid/Turbulent Starting Points) ---
+  const sceneFolder = pane.addFolder({ title: 'Scene', expanded: true });
+  const sceneOptions: Record<string, SceneId> = {};
+  for (const entry of SCENE_CATALOG) {
+    sceneOptions[entry.label] = entry.id;
+  }
+  sceneFolder
+    .addBinding(sceneUi, 'scene', {
+      label: 'Scene',
+      options: sceneOptions,
+    })
+    .on('change', (ev) => {
+      if (syncing) return;
       void engine
-        .applyWorkflow(wfId)
+        .loadScene(ev.value)
         .then(() => {
+          viewport.resetSumiAlternation();
           engine.render();
           syncFromEngine();
         })
         .catch((err) => {
-          onNotice?.(`Workflow failed: ${err instanceof Error ? err.message : String(err)}`);
+          onNotice?.(`Scene failed: ${err instanceof Error ? err.message : String(err)}`);
+          syncFromEngine();
         });
     });
-  }
 
-  // --- Preset & Domain ---
-  const domainFolder = pane.addFolder({ title: 'Domain & Preset', expanded: true });
-  domainFolder
-    .addBinding(state, 'preset', {
-      label: 'Preset',
-      options: {
-        Swirl: 'swirl',
-        'Stone (Drops)': 'stone',
-        'Vortex Pair': 'vortex-pair',
-        'Shear Jet': 'shear-jet',
-        'Channel Obstacle': 'channel-obstacle',
-        'Rayleigh-Taylor': 'rayleigh-taylor',
-      },
-    })
-    .on('change', (ev) => {
-      if (syncing) return;
-      void engine.loadPreset(ev.value).then(() => {
-        engine.render();
-        syncFromEngine();
-      });
-    });
-
-  domainFolder
-    .addBinding(state, 'simRes', {
-      label: 'Grid Res',
-      options: {
-        '64×64': 64,
-        '128×128': 128,
-        '256×256': 256,
-        '512×512': 512,
-        '1024×1024': 1024,
-      },
-    })
-    .on('change', (ev) => applyPatch({ simRes: ev.value }));
-
-  domainFolder
-    .addBinding(state, 'inkRes', {
-      label: 'Ink Res',
-      options: {
-        '64×64': 64,
-        '128×128': 128,
-        '256×256': 256,
-        '512×512': 512,
-        '1024×1024': 1024,
-        '2048×2048': 2048,
-      },
-    })
-    .on('change', (ev) => applyPatch({ inkRes: ev.value }));
-
-  domainFolder
-    .addBinding(state, 'bcX', {
-      label: 'BC X',
-      options: { Periodic: 'periodic', Walled: 'walled', 'Inflow/Out': 'inflow' },
-    })
-    .on('change', (ev) => applyPatch({ bcX: ev.value }));
-
-  domainFolder
-    .addBinding(state, 'bcY', {
-      label: 'BC Y',
-      options: { Periodic: 'periodic', Walled: 'walled', 'Inflow/Out': 'inflow' },
-    })
-    .on('change', (ev) => applyPatch({ bcY: ev.value }));
-
-  domainFolder
-    .addBinding(state, 'wallSlip', {
-      label: 'Wall Slip',
-      options: { 'Free-Slip': 'free-slip', 'No-Slip': 'no-slip' },
-    })
-    .on('change', (ev) => applyPatch({ wallSlip: ev.value }));
-
-  domainFolder
-    .addBinding(state, 'inflowSpeed', { label: 'Inflow U', min: 0, max: 2.0, step: 0.05 })
-    .on('change', (ev) => applyPatch({ inflowSpeed: ev.value }));
-
-  // --- Combing, Patterns & Curl Noise ---
-  const combFolder = pane.addFolder({ title: 'Combing & Patterns', expanded: false });
-  combFolder
-    .addBinding(state, 'combMode', {
-      label: 'Comb Mode',
-      options: {
-        'Analytic (Mixwell RDF)': 'analytic',
-        'Hybrid (RDF + Wake)': 'hybrid',
-        'Physical (Moving Tines)': 'physical',
-      },
-    })
-    .on('change', (ev) => applyPatch({ combMode: ev.value }));
-
-  combFolder
-    .addBinding(state, 'combTines', { label: 'Tines', min: 1, max: 32, step: 1 })
-    .on('change', (ev) => applyPatch({ combTines: ev.value }));
-
-  combFolder
-    .addBinding(state, 'combSpacing', { label: 'Tine Spacing', min: 0.01, max: 0.2, step: 0.005 })
-    .on('change', (ev) => applyPatch({ combSpacing: ev.value }));
-
-  combFolder
-    .addBinding(state, 'combTineRadius', { label: 'Tine Radius', min: 0.002, max: 0.05, step: 0.001 })
-    .on('change', (ev) => applyPatch({ combTineRadius: ev.value }));
-
-  combFolder
-    .addBinding(state, 'combTineWidthScale', { label: 'Width Scale', min: 0.2, max: 3.0, step: 0.05 })
-    .on('change', (ev) => applyPatch({ combTineWidthScale: ev.value }));
-
-  combFolder
-    .addBinding(state, 'combWakeStrength', { label: 'Wake Force', min: 0, max: 4.0, step: 0.1 })
-    .on('change', (ev) => applyPatch({ combWakeStrength: ev.value }));
-
-  combFolder
-    .addBinding(state, 'combPattern', {
-      label: 'Pattern',
-      options: {
-        'Bouquet (Nonpareil)': 'bouquet',
-        'Two-Way Bouquet': 'bouquet2way',
-        Birdwing: 'birdwing',
-        'Two-Way Birdwing': 'birdwing2way',
-        'Dovetail (Chevron)': 'dovetail',
-        Chrysanthemum: 'chrysanthemum',
-        'Spiked (Star)': 'spiked',
-        'Brushed (Fine)': 'brushed',
-        'Truchet (Weave)': 'truchet',
-        'Hexagonal (Honeycomb)': 'hexagonal',
-        'Hyperbolic (Poincaré)': 'hyperbolic',
-      },
-    })
-    .on('change', (ev) => applyPatch({ combPattern: ev.value }));
-
-  combFolder.addButton({ title: 'Apply Pattern' }).on('click', () => {
-    void engine
-      .applyCombPattern(state.combPattern)
-      .then(() => {
-        engine.render();
-        syncFromEngine();
-      })
-      .catch((err) => {
-        onNotice?.(`Pattern failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
+  // --- Contextual Active Tool Controls ---
+  const toolFolder = pane.addFolder({
+    title: TOOL_TITLES[viewport.getTool()],
+    expanded: true,
   });
 
-  combFolder.addButton({ title: 'Import SVG file' }).on('click', () => {
-    promptTextFile(
-      '.svg,image/svg+xml',
-      async (svgText, filename) => {
-        const passes = await engine.importSvgPattern(svgText);
-        engine.render();
-        syncFromEngine();
-        onNotice?.(
-          `Applied ${filename} (${passes.length} ${passes.length === 1 ? 'pass' : 'passes'}).`,
-        );
-      },
-      (err) => {
-        onNotice?.(`SVG import failed: ${err instanceof Error ? err.message : String(err)}`);
-      },
-    );
-  });
-
-  combFolder.addButton({ title: 'Reset marbling' }).on('click', () => {
-    void engine
-      .resetMarbling()
-      .then(() => {
-        engine.render();
-        syncFromEngine();
-      })
-      .catch((err) => {
-        onNotice?.(`Reset failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
-  });
-
-  combFolder.addBlade({ view: 'separator' });
-
-  combFolder
-    .addBinding(state, 'curlNoiseScale', { label: 'Noise Scale', min: 1, max: 16, step: 1 })
-    .on('change', (ev) => applyPatch({ curlNoiseScale: ev.value }));
-
-  combFolder
-    .addBinding(state, 'curlNoiseStrength', { label: 'Noise Force', min: 0, max: 3.0, step: 0.05 })
-    .on('change', (ev) => applyPatch({ curlNoiseStrength: ev.value }));
-
-  combFolder.addButton({ title: 'Distort (D)' }).on('click', () => {
-    void engine
-      .applyCurlNoise({ steps: engine.isPaused() ? 2 : 0 })
-      .then(() => {
-        engine.render();
-        syncFromEngine();
-      })
-      .catch((err) => {
-        onNotice?.(`Curl noise failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
-  });
-
-  // --- Ink Drops & Suminagashi ---
-  const dropFolder = pane.addFolder({ title: 'Ink Drops & Suminagashi', expanded: false });
-  dropFolder
-    .addBinding(state, 'dropMode', {
-      label: 'Drop Mode',
-      options: {
-        'Physics (Poisson)': 'physics',
-        'Analytic (Jaffer)': 'analytic',
-      },
-    })
-    .on('change', (ev) => applyPatch({ dropMode: ev.value }));
-
-  dropFolder
-    .addBinding(state, 'numDrops', { label: 'Num Drops', min: 1, max: 200, step: 1 })
-    .on('change', (ev) => applyPatch({ numDrops: ev.value }));
-
-  dropFolder
-    .addBinding(state, 'dropRadius', { label: 'Drop Radius', min: 0.01, max: 0.2, step: 0.005 })
-    .on('change', (ev) => applyPatch({ dropRadius: ev.value }));
-
-  dropFolder
-    .addBinding(state, 'dropThickness', { label: 'Thickness', min: 0.1, max: 2.0, step: 0.05 })
-    .on('change', (ev) => applyPatch({ dropThickness: ev.value }));
-
-  dropFolder
-    .addBinding(state, 'dropSurfactant', { label: 'Surfactant', min: 0.1, max: 3.0, step: 0.05 })
-    .on('change', (ev) => applyPatch({ dropSurfactant: ev.value }));
-
-  dropFolder
-    .addBinding(state, 'surfacePressure', { label: 'Surf Pressure', min: 0, max: 4.0, step: 0.1 })
-    .on('change', (ev) => applyPatch({ surfacePressure: ev.value }));
-
-  dropFolder
-    .addBinding(state, 'suminagashiRings', { label: 'Sumi Rings', min: 1, max: 12, step: 1 })
-    .on('change', (ev) => applyPatch({ suminagashiRings: ev.value }));
-
-  dropFolder.addButton({ title: 'Refresh drops' }).on('click', () => {
-    void engine.refreshDrops().then(() => {
-      engine.render();
-      syncFromEngine();
-    });
-  });
-
-  dropFolder.addButton({ title: 'Clear Ink' }).on('click', () => {
-    void engine.applyOp({ type: 'clear-ink' }).then(() => {
-      engine.render();
-      syncFromEngine();
-    });
-  });
-
-  // --- Pigments & Palette (Live Kubelka-Munk Recoloring) ---
-  const paletteFolder = pane.addFolder({ title: 'Pigments & Palette', expanded: false });
-  paletteFolder
-    .addBinding(state, 'paperColor', { label: 'Paper Color' })
-    .on('change', (ev) => applyPatch({ paperColor: ev.value }));
-
-  paletteFolder
-    .addBinding(state, 'numColors', { label: 'Num Colors', min: 1, max: 8, step: 1 })
-    .on('change', (ev) => applyPatch({ numColors: ev.value }));
-
-  paletteFolder
-    .addBinding(state, 'activePigment', {
-      label: 'Active Ink',
-      options: {
-        'Auto Cycle': -1,
-        'Pigment 1': 0,
-        'Pigment 2': 1,
-        'Pigment 3': 2,
-        'Pigment 4': 3,
-        'Pigment 5': 4,
-        'Pigment 6': 5,
-        'Pigment 7': 6,
-        'Pigment 8': 7,
-      },
-    })
-    .on('change', (ev) => {
-      if (syncing) return;
-      if (ev.value >= 0) {
-        paletteEdit.slot = ev.value;
-        syncing = true;
-        syncPaletteEditFromState();
-        paletteFolder.refresh();
-        syncing = false;
-      }
-      applyPatch({ activePigment: ev.value });
-    });
-
-  paletteFolder
-    .addBinding(paletteEdit, 'slot', {
-      label: 'Edit Slot',
-      options: {
-        'Pigment 1': 0,
-        'Pigment 2': 1,
-        'Pigment 3': 2,
-        'Pigment 4': 3,
-        'Pigment 5': 4,
-        'Pigment 6': 5,
-        'Pigment 7': 6,
-        'Pigment 8': 7,
-      },
-    })
-    .on('change', () => {
-      if (syncing) return;
-      syncing = true;
-      syncPaletteEditFromState();
-      paletteFolder.refresh();
-      syncing = false;
-    });
-
-  paletteFolder
-    .addBinding(paletteEdit, 'color', { label: 'Ink Color' })
-    .on('change', (ev) => updateSelectedPigment({ color: ev.value }));
-
-  paletteFolder
-    .addBinding(paletteEdit, 'opacity', { label: 'Opacity', min: 0, max: 1, step: 0.02 })
-    .on('change', (ev) => updateSelectedPigment({ opacity: ev.value }));
-
-  paletteFolder
-    .addBinding(paletteEdit, 'density', { label: 'Density', min: -2, max: 2, step: 0.1 })
-    .on('change', (ev) => updateSelectedPigment({ density: ev.value }));
-
-  paletteFolder
-    .addBinding(paletteEdit, 'viscosity', { label: 'Ink Visc', min: 0, max: 2.0, step: 0.05 })
-    .on('change', (ev) => updateSelectedPigment({ viscosity: ev.value }));
-
-  paletteFolder
-    .addBinding(paletteEdit, 'surfactant', { label: 'Ink Ox-Gall', min: 0.1, max: 3.0, step: 0.05 })
-    .on('change', (ev) => updateSelectedPigment({ surfactant: ev.value }));
-
-  paletteFolder.addButton({ title: 'Refresh colors' }).on('click', () => {
-    void engine.refreshColors('marbling').then(() => {
-      engine.render();
-      syncFromEngine();
-    });
-  });
-
-  paletteFolder.addButton({ title: 'Suminagashi Ink' }).on('click', () => {
-    void engine.refreshColors('suminagashi').then(() => {
-      engine.render();
-      syncFromEngine();
-    });
-  });
-
-  // --- Fluid Physics, Flow Maps & Turbulence ---
-  const physFolder = pane.addFolder({ title: 'Fluid Solver', expanded: false });
-  physFolder
-    .addBinding(state, 'advectionMode', {
-      label: 'Advection',
-      options: {
-        'Covector LFM': 'lfm',
-        'Semi-Lagrangian': 'semi-lagrangian',
-      },
-    })
-    .on('change', (ev) => applyPatch({ advectionMode: ev.value }));
-
-  physFolder
-    .addBinding(state, 'lfmWindow', { label: 'LFM Window', min: 1, max: 16, step: 1 })
-    .on('change', (ev) => applyPatch({ lfmWindow: ev.value }));
-
-  physFolder
-    .addBinding(state, 'reinitThreshold', { label: 'Reinit Err', min: 0.1, max: 2.0, step: 0.05 })
-    .on('change', (ev) => applyPatch({ reinitThreshold: ev.value }));
-
-  physFolder
-    .addBinding(state, 'localReinit', { label: 'Local Reinit' })
-    .on('change', (ev) => applyPatch({ localReinit: ev.value }));
-
-  physFolder
-    .addBinding(state, 'buoyancy', { label: 'Buoyancy', min: 0, max: 5.0, step: 0.1 })
-    .on('change', (ev) => applyPatch({ buoyancy: ev.value }));
-
-  physFolder
-    .addBinding(state, 'shearJetStrength', { label: 'Shear Jet', min: 0, max: 2.5, step: 0.05 })
-    .on('change', (ev) => applyPatch({ shearJetStrength: ev.value }));
-
-  physFolder
-    .addBinding(state, 'shearJetBands', { label: 'Jet Bands', min: 1, max: 8, step: 1 })
-    .on('change', (ev) => applyPatch({ shearJetBands: ev.value }));
-
-  physFolder
-    .addBinding(state, 'dt', { label: 'dt', min: 0.002, max: 0.033, step: 0.001 })
-    .on('change', (ev) => applyPatch({ dt: ev.value }));
-
-  physFolder
-    .addBinding(state, 'damping', { label: 'Damping', min: 0, max: 3.0, step: 0.01 })
-    .on('change', (ev) => applyPatch({ damping: ev.value }));
-
-  const fmtSmallCoeff = (v: number) => (v > 0 && v < 0.001 ? v.toFixed(5) : v.toFixed(4));
-
-  physFolder
-    .addBinding(state, 'viscosity', {
-      label: 'Viscosity',
-      min: 0,
-      max: 0.01,
-      step: 0.00002,
-      format: fmtSmallCoeff,
-    })
-    .on('change', (ev) => applyPatch({ viscosity: ev.value }));
-
-  physFolder
-    .addBinding(state, 'thicknessViscosity', {
-      label: 'Ink Viscosity',
-      min: 0,
-      max: 0.01,
-      step: 0.00002,
-      format: fmtSmallCoeff,
-    })
-    .on('change', (ev) => applyPatch({ thicknessViscosity: ev.value }));
-
-  physFolder
-    .addBinding(state, 'inkDiffusion', {
-      label: 'Ink Diffusion',
-      min: 0,
-      max: 0.005,
-      step: 0.00002,
-      format: fmtSmallCoeff,
-    })
-    .on('change', (ev) => applyPatch({ inkDiffusion: ev.value }));
-
-  physFolder
-    .addBinding(state, 'mgpcgIters', { label: 'MGPCG Iters', min: 0, max: 16, step: 1 })
-    .on('change', (ev) => applyPatch({ mgpcgIters: ev.value }));
-
-  // --- Tools ---
-  const toolFolder = pane.addFolder({ title: 'Brush & Obstacles', expanded: false });
-  toolFolder
+  // Shared Brush Radius (Stir, Paint, Obstacle, Vel)
+  const brushRadiusBinding = toolFolder
     .addBinding(state, 'brushRadius', { label: 'Radius', min: 0.01, max: 0.25, step: 0.005 })
     .on('change', (ev) => applyPatch({ brushRadius: ev.value }));
 
-  toolFolder
+  // Stir
+  const stirStrengthBinding = toolFolder
     .addBinding(state, 'stirStrength', { label: 'Stir Force', min: 0.2, max: 5.0, step: 0.1 })
     .on('change', (ev) => applyPatch({ stirStrength: ev.value }));
 
-  toolFolder
+  // Paint (Dye) palette shortcut
+  const openPaletteBtn = options?.onTogglePalette
+    ? toolFolder.addButton({ title: 'Palette Dock (C)' }).on('click', () => {
+        options.onTogglePalette?.();
+      })
+    : null;
+
+  // Obstacle
+  const obstacleShapeBinding = toolFolder
     .addBinding(state, 'obstacleShape', {
       label: 'Obstacle',
       options: {
@@ -563,25 +172,194 @@ export function createControlPane(
       applyPatch(patch);
     });
 
-  toolFolder
+  const obstacleAspectBinding = toolFolder
     .addBinding(state, 'obstacleAspect', { label: 'Aspect', min: 0.1, max: 1.0, step: 0.02 })
     .on('change', (ev) => applyPatch({ obstacleAspect: ev.value }));
 
-  toolFolder
+  const obstacleAngleBinding = toolFolder
     .addBinding(state, 'obstacleAngle', { label: 'Angle (deg)', min: -180, max: 180, step: 5 })
     .on('change', (ev) => applyPatch({ obstacleAngle: ev.value }));
 
-  toolFolder.addButton({ title: 'Clear Obstacles' }).on('click', () => {
+  const clearObstaclesBtn = toolFolder.addButton({ title: 'Clear Obstacles' }).on('click', () => {
     void engine.applyOp({ type: 'clear-obstacles' }).then(() => engine.render());
   });
 
-  // --- Velocity Field Brush & Image Import ---
-  const velFieldUi: { importMode: VelocityImageMode; blend: VelocityFieldBlend } = {
-    importMode: 'rg-vector',
-    blend: 'add',
-  };
-  const velFolder = pane.addFolder({ title: 'Velocity Field', expanded: false });
-  velFolder
+  // Suminagashi mode controls
+  const sumiModeBinding = toolFolder
+    .addBinding(sumiUi, 'mode', {
+      label: 'Sumi Mode',
+      options: {
+        'Contact (Hold)': 'contact',
+        'Ring Stack (Click)': 'stack',
+      },
+    })
+    .on('change', (ev) => {
+      if (syncing) return;
+      viewport.setSumiInputMode(ev.value);
+      syncToolControls();
+    });
+
+  const sumiAltClearBinding = toolFolder
+    .addBinding(sumiUi, 'alternateClear', { label: 'Alt. Clear' })
+    .on('change', (ev) => {
+      if (syncing) return;
+      viewport.setSumiAlternateClear(ev.value);
+      syncToolControls();
+    });
+
+  const sumiNextTouchBinding = toolFolder.addBinding(sumiUi, 'nextTouch', {
+    label: 'Next Touch',
+    readonly: true,
+  });
+
+  const sumiRingsBinding = toolFolder
+    .addBinding(state, 'suminagashiRings', { label: 'Sumi Rings', min: 1, max: 12, step: 1 })
+    .on('change', (ev) => applyPatch({ suminagashiRings: ev.value }));
+
+  // Shared Drop & Sumi physics controls
+  const dropModeBinding = toolFolder
+    .addBinding(state, 'dropMode', {
+      label: 'Drop Mode',
+      options: {
+        'Physics (Poisson)': 'physics',
+        'Analytic (Jaffer)': 'analytic',
+      },
+    })
+    .on('change', (ev) => applyPatch({ dropMode: ev.value }));
+
+  const dropRadiusBinding = toolFolder
+    .addBinding(state, 'dropRadius', { label: 'Drop Radius', min: 0.01, max: 0.2, step: 0.005 })
+    .on('change', (ev) => applyPatch({ dropRadius: ev.value }));
+
+  const dropThicknessBinding = toolFolder
+    .addBinding(state, 'dropThickness', { label: 'Thickness', min: 0.1, max: 2.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ dropThickness: ev.value }));
+
+  const dropSurfactantBinding = toolFolder
+    .addBinding(state, 'dropSurfactant', { label: 'Surfactant', min: 0.1, max: 3.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ dropSurfactant: ev.value }));
+
+  const surfacePressureBinding = toolFolder
+    .addBinding(state, 'surfacePressure', { label: 'Surf Pressure', min: 0, max: 4.0, step: 0.1 })
+    .on('change', (ev) => applyPatch({ surfacePressure: ev.value }));
+
+  // Drop-only Stone generator controls
+  const numDropsBinding = toolFolder
+    .addBinding(state, 'numDrops', { label: 'Stone Drops', min: 1, max: 200, step: 1 })
+    .on('change', (ev) => applyPatch({ numDrops: ev.value }));
+
+  const refreshDropsBtn = toolFolder.addButton({ title: 'Refresh drops' }).on('click', () => {
+    void engine.refreshDrops().then(() => {
+      viewport.resetSumiAlternation();
+      engine.render();
+      syncFromEngine();
+    });
+  });
+
+  // Shared Clear Ink button (Paint, Drop, Sumi)
+  const clearInkBtn = toolFolder.addButton({ title: 'Clear Ink' }).on('click', () => {
+    void engine.applyOp({ type: 'clear-ink' }).then(() => {
+      viewport.resetSumiAlternation();
+      engine.render();
+      syncFromEngine();
+    });
+  });
+
+  // Comb tool controls
+  const combModeBinding = toolFolder
+    .addBinding(state, 'combMode', {
+      label: 'Comb Mode',
+      options: {
+        'Analytic (Mixwell RDF)': 'analytic',
+        'Hybrid (RDF + Wake)': 'hybrid',
+        'Physical (Moving Tines)': 'physical',
+      },
+    })
+    .on('change', (ev) => applyPatch({ combMode: ev.value }));
+
+  const combTinesBinding = toolFolder
+    .addBinding(state, 'combTines', { label: 'Tines', min: 1, max: 32, step: 1 })
+    .on('change', (ev) => applyPatch({ combTines: ev.value }));
+
+  const combSpacingBinding = toolFolder
+    .addBinding(state, 'combSpacing', { label: 'Tine Spacing', min: 0.01, max: 0.2, step: 0.005 })
+    .on('change', (ev) => applyPatch({ combSpacing: ev.value }));
+
+  const combTineRadiusBinding = toolFolder
+    .addBinding(state, 'combTineRadius', { label: 'Tine Radius', min: 0.002, max: 0.05, step: 0.001 })
+    .on('change', (ev) => applyPatch({ combTineRadius: ev.value }));
+
+  const combTineWidthScaleBinding = toolFolder
+    .addBinding(state, 'combTineWidthScale', { label: 'Width Scale', min: 0.2, max: 3.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ combTineWidthScale: ev.value }));
+
+  const combWakeStrengthBinding = toolFolder
+    .addBinding(state, 'combWakeStrength', { label: 'Wake Force', min: 0, max: 4.0, step: 0.1 })
+    .on('change', (ev) => applyPatch({ combWakeStrength: ev.value }));
+
+  const combPatternBinding = toolFolder
+    .addBinding(state, 'combPattern', {
+      label: 'Pattern',
+      options: {
+        'Bouquet (Nonpareil)': 'bouquet',
+        'Two-Way Bouquet': 'bouquet2way',
+        Birdwing: 'birdwing',
+        'Two-Way Birdwing': 'birdwing2way',
+        'Dovetail (Chevron)': 'dovetail',
+        Chrysanthemum: 'chrysanthemum',
+        'Spiked (Star)': 'spiked',
+        'Brushed (Fine)': 'brushed',
+        'Truchet (Weave)': 'truchet',
+        'Hexagonal (Honeycomb)': 'hexagonal',
+        'Hyperbolic (Poincaré)': 'hyperbolic',
+      },
+    })
+    .on('change', (ev) => applyPatch({ combPattern: ev.value }));
+
+  const applyPatternBtn = toolFolder.addButton({ title: 'Apply Pattern' }).on('click', () => {
+    void engine
+      .applyCombPattern(state.combPattern)
+      .then(() => {
+        engine.render();
+        syncFromEngine();
+      })
+      .catch((err) => {
+        onNotice?.(`Pattern failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  });
+
+  const importSvgBtn = toolFolder.addButton({ title: 'Import SVG file' }).on('click', () => {
+    promptTextFile(
+      '.svg,image/svg+xml',
+      async (svgText, filename) => {
+        const passes = await engine.importSvgPattern(svgText);
+        engine.render();
+        syncFromEngine();
+        onNotice?.(
+          `Applied ${filename} (${passes.length} ${passes.length === 1 ? 'pass' : 'passes'}).`,
+        );
+      },
+      (err) => {
+        onNotice?.(`SVG import failed: ${err instanceof Error ? err.message : String(err)}`);
+      },
+    );
+  });
+
+  const resetMarblingBtn = toolFolder.addButton({ title: 'Reset marbling' }).on('click', () => {
+    void engine
+      .resetMarbling()
+      .then(() => {
+        viewport.resetSumiAlternation();
+        engine.render();
+        syncFromEngine();
+      })
+      .catch((err) => {
+        onNotice?.(`Reset failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  });
+
+  // Velocity Field tool controls
+  const velBrushModeBinding = toolFolder
     .addBinding(state, 'velocityBrushMode', {
       label: 'Vel Brush',
       options: {
@@ -594,7 +372,7 @@ export function createControlPane(
     })
     .on('change', (ev) => applyPatch({ velocityBrushMode: ev.value }));
 
-  velFolder
+  const velFieldStrengthBinding = toolFolder
     .addBinding(state, 'velocityFieldStrength', {
       label: 'Field Force',
       min: 0.1,
@@ -603,7 +381,7 @@ export function createControlPane(
     })
     .on('change', (ev) => applyPatch({ velocityFieldStrength: ev.value }));
 
-  velFolder.addBinding(velFieldUi, 'importMode', {
+  const velImportModeBinding = toolFolder.addBinding(velFieldUi, 'importMode', {
     label: 'Import Mode',
     options: {
       'RG Vector Map': 'rg-vector',
@@ -611,7 +389,7 @@ export function createControlPane(
     },
   });
 
-  velFolder.addBinding(velFieldUi, 'blend', {
+  const velBlendBinding = toolFolder.addBinding(velFieldUi, 'blend', {
     label: 'Field Blend',
     options: {
       Add: 'add',
@@ -619,7 +397,7 @@ export function createControlPane(
     },
   });
 
-  velFolder.addButton({ title: 'Import Vector Image' }).on('click', () => {
+  const importVectorBtn = toolFolder.addButton({ title: 'Import Vector Image' }).on('click', () => {
     promptImageFile(
       async (rgba, w, h, filename) => {
         const spec = decodeRgbaToVelocityField(rgba, w, h, {
@@ -642,7 +420,7 @@ export function createControlPane(
     );
   });
 
-  velFolder.addButton({ title: 'Vortex Lattice' }).on('click', () => {
+  const vortexLatticeBtn = toolFolder.addButton({ title: 'Vortex Lattice' }).on('click', () => {
     const spec = generatePresetVelocityField(
       'vortex-lattice',
       32,
@@ -660,7 +438,7 @@ export function createControlPane(
       });
   });
 
-  velFolder.addButton({ title: 'Swirl Ring' }).on('click', () => {
+  const swirlRingBtn = toolFolder.addButton({ title: 'Swirl Ring' }).on('click', () => {
     const spec = generatePresetVelocityField(
       'swirl-ring',
       32,
@@ -815,6 +593,7 @@ export function createControlPane(
       '.json,application/json',
       async (jsonText, filename) => {
         await engine.importRecipeJson(jsonText);
+        viewport.resetSumiAlternation();
         engine.render();
         syncFromEngine();
         onNotice?.(`Loaded recipe ${filename}.`);
@@ -846,8 +625,164 @@ export function createControlPane(
       });
   });
 
-  // --- Diagnostics ---
-  const diagFolder = pane.addFolder({ title: 'Diagnostics', expanded: true });
+  // --- Domain, Fluid Solver & Curl Noise (collapsed by default) ---
+  const fluidFolder = pane.addFolder({ title: 'Domain & Fluid', expanded: false });
+  fluidFolder
+    .addBinding(state, 'simRes', {
+      label: 'Grid Res',
+      options: {
+        '64×64': 64,
+        '128×128': 128,
+        '256×256': 256,
+        '512×512': 512,
+        '1024×1024': 1024,
+      },
+    })
+    .on('change', (ev) => applyPatch({ simRes: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'inkRes', {
+      label: 'Ink Res',
+      options: {
+        '64×64': 64,
+        '128×128': 128,
+        '256×256': 256,
+        '512×512': 512,
+        '1024×1024': 1024,
+        '2048×2048': 2048,
+      },
+    })
+    .on('change', (ev) => applyPatch({ inkRes: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'bcX', {
+      label: 'BC X',
+      options: { Periodic: 'periodic', Walled: 'walled', 'Inflow/Out': 'inflow' },
+    })
+    .on('change', (ev) => applyPatch({ bcX: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'bcY', {
+      label: 'BC Y',
+      options: { Periodic: 'periodic', Walled: 'walled', 'Inflow/Out': 'inflow' },
+    })
+    .on('change', (ev) => applyPatch({ bcY: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'wallSlip', {
+      label: 'Wall Slip',
+      options: { 'Free-Slip': 'free-slip', 'No-Slip': 'no-slip' },
+    })
+    .on('change', (ev) => applyPatch({ wallSlip: ev.value }));
+
+  const inflowSpeedBinding = fluidFolder
+    .addBinding(state, 'inflowSpeed', { label: 'Inflow U', min: 0, max: 2.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ inflowSpeed: ev.value }));
+
+  fluidFolder.addBlade({ view: 'separator' });
+
+  fluidFolder
+    .addBinding(state, 'advectionMode', {
+      label: 'Advection',
+      options: {
+        'Covector LFM': 'lfm',
+        'Semi-Lagrangian': 'semi-lagrangian',
+      },
+    })
+    .on('change', (ev) => applyPatch({ advectionMode: ev.value }));
+
+  const lfmWindowBinding = fluidFolder
+    .addBinding(state, 'lfmWindow', { label: 'LFM Window', min: 1, max: 16, step: 1 })
+    .on('change', (ev) => applyPatch({ lfmWindow: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'reinitThreshold', { label: 'Reinit Err', min: 0.1, max: 2.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ reinitThreshold: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'localReinit', { label: 'Local Reinit' })
+    .on('change', (ev) => applyPatch({ localReinit: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'buoyancy', { label: 'Buoyancy', min: 0, max: 5.0, step: 0.1 })
+    .on('change', (ev) => applyPatch({ buoyancy: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'shearJetStrength', { label: 'Shear Jet', min: 0, max: 2.5, step: 0.05 })
+    .on('change', (ev) => applyPatch({ shearJetStrength: ev.value }));
+
+  const shearJetBandsBinding = fluidFolder
+    .addBinding(state, 'shearJetBands', { label: 'Jet Bands', min: 1, max: 8, step: 1 })
+    .on('change', (ev) => applyPatch({ shearJetBands: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'dt', { label: 'dt', min: 0.002, max: 0.033, step: 0.001 })
+    .on('change', (ev) => applyPatch({ dt: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'damping', { label: 'Damping', min: 0, max: 3.0, step: 0.01 })
+    .on('change', (ev) => applyPatch({ damping: ev.value }));
+
+  const fmtSmallCoeff = (v: number) => (v > 0 && v < 0.001 ? v.toFixed(5) : v.toFixed(4));
+
+  fluidFolder
+    .addBinding(state, 'viscosity', {
+      label: 'Viscosity',
+      min: 0,
+      max: 0.01,
+      step: 0.00002,
+      format: fmtSmallCoeff,
+    })
+    .on('change', (ev) => applyPatch({ viscosity: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'thicknessViscosity', {
+      label: 'Ink Viscosity',
+      min: 0,
+      max: 0.01,
+      step: 0.00002,
+      format: fmtSmallCoeff,
+    })
+    .on('change', (ev) => applyPatch({ thicknessViscosity: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'inkDiffusion', {
+      label: 'Ink Diffusion',
+      min: 0,
+      max: 0.005,
+      step: 0.00002,
+      format: fmtSmallCoeff,
+    })
+    .on('change', (ev) => applyPatch({ inkDiffusion: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'mgpcgIters', { label: 'MGPCG Iters', min: 0, max: 16, step: 1 })
+    .on('change', (ev) => applyPatch({ mgpcgIters: ev.value }));
+
+  fluidFolder.addBlade({ view: 'separator' });
+
+  fluidFolder
+    .addBinding(state, 'curlNoiseScale', { label: 'Noise Scale', min: 1, max: 16, step: 1 })
+    .on('change', (ev) => applyPatch({ curlNoiseScale: ev.value }));
+
+  fluidFolder
+    .addBinding(state, 'curlNoiseStrength', { label: 'Noise Force', min: 0, max: 3.0, step: 0.05 })
+    .on('change', (ev) => applyPatch({ curlNoiseStrength: ev.value }));
+
+  fluidFolder.addButton({ title: 'Distort (D)' }).on('click', () => {
+    void engine
+      .applyCurlNoise({ steps: engine.isPaused() ? 2 : 0 })
+      .then(() => {
+        engine.render();
+        syncFromEngine();
+      })
+      .catch((err) => {
+        onNotice?.(`Curl noise failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  });
+
+  // --- Diagnostics (collapsed by default for clean creative workspace; live DOM values stay synced) ---
+  const diagFolder = pane.addFolder({ title: 'Diagnostics', expanded: false });
   diagFolder.addBinding(diag, 'fps', { label: 'FPS', readonly: true, format: (v) => v.toFixed(0) });
   diagFolder.addBinding(diag, 'step', { label: 'Step', readonly: true, format: (v) => v.toFixed(0) });
   diagFolder.addBinding(diag, 'stepMs', { label: 'Step ms', readonly: true, format: (v) => v.toFixed(2) });
@@ -870,6 +805,77 @@ export function createControlPane(
     }
   };
 
+  const applyContextualVisibility = () => {
+    const tool = viewport.getTool();
+    const isStir = tool === 'stir';
+    const isPaint = tool === 'dye';
+    const isObstacle = tool === 'obstacle';
+    const isDrop = tool === 'drop';
+    const isSumi = tool === 'suminagashi';
+    const isComb = tool === 'comb';
+    const isVel = tool === 'velocity';
+    const sumiContact = sumiUi.mode === 'contact';
+
+    toolFolder.title = TOOL_TITLES[tool];
+
+    brushRadiusBinding.hidden = !(isStir || isPaint || isObstacle || isVel);
+    stirStrengthBinding.hidden = !isStir;
+    if (openPaletteBtn) openPaletteBtn.hidden = !isPaint;
+
+    obstacleShapeBinding.hidden = !isObstacle;
+    obstacleAspectBinding.hidden = !(isObstacle && state.obstacleShape !== 'circle');
+    obstacleAngleBinding.hidden = !(isObstacle && state.obstacleShape !== 'circle');
+    clearObstaclesBtn.hidden = !isObstacle;
+
+    sumiModeBinding.hidden = !isSumi;
+    sumiAltClearBinding.hidden = !(isSumi && sumiContact);
+    sumiNextTouchBinding.hidden = !(isSumi && sumiContact);
+    sumiRingsBinding.hidden = !(isSumi && !sumiContact);
+
+    dropModeBinding.hidden = !(isDrop || isSumi);
+    dropRadiusBinding.hidden = !(isDrop || isSumi);
+    dropThicknessBinding.hidden = !(isDrop || isSumi);
+    dropSurfactantBinding.hidden = !(isDrop || isSumi);
+    surfacePressureBinding.hidden = !(isDrop || isSumi);
+    numDropsBinding.hidden = !isDrop;
+    refreshDropsBtn.hidden = !isDrop;
+    clearInkBtn.hidden = !(isPaint || isDrop || isSumi);
+
+    combModeBinding.hidden = !isComb;
+    combTinesBinding.hidden = !isComb;
+    combSpacingBinding.hidden = !isComb;
+    combTineRadiusBinding.hidden = !isComb;
+    combTineWidthScaleBinding.hidden = !isComb;
+    combWakeStrengthBinding.hidden = !(isComb && state.combMode !== 'analytic');
+    combPatternBinding.hidden = !isComb;
+    applyPatternBtn.hidden = !isComb;
+    importSvgBtn.hidden = !isComb;
+    resetMarblingBtn.hidden = !isComb;
+
+    velBrushModeBinding.hidden = !isVel;
+    velFieldStrengthBinding.hidden = !isVel;
+    velImportModeBinding.hidden = !isVel;
+    velBlendBinding.hidden = !isVel;
+    importVectorBtn.hidden = !isVel;
+    vortexLatticeBtn.hidden = !isVel;
+    swirlRingBtn.hidden = !isVel;
+
+    // Contextual sub-controls inside Domain & Fluid
+    inflowSpeedBinding.hidden = !(state.bcX === 'inflow' || state.bcY === 'inflow');
+    lfmWindowBinding.hidden = state.advectionMode !== 'lfm';
+    shearJetBandsBinding.hidden = state.shearJetStrength <= 0;
+  };
+
+  const syncToolControls = () => {
+    withSyncing(() => {
+      sumiUi.mode = viewport.getSumiInputMode();
+      sumiUi.alternateClear = viewport.getSumiAlternateClear();
+      sumiUi.nextTouch = viewport.isSumiNextClear() ? 'Clear (Dashed)' : 'Ink (Solid)';
+      applyContextualVisibility();
+      toolFolder.refresh();
+    });
+  };
+
   const syncUndoState = () => {
     historyUi.undoDepth = `${engine.getUndoDepth()}/${engine.getUndoCapacity()}`;
     undoPaneBtn.disabled = !engine.canUndo();
@@ -881,9 +887,13 @@ export function createControlPane(
   const syncFromEngine = () => {
     withSyncing(() => {
       Object.assign(state, engine.getConfig());
-      syncPaletteEditFromState();
+      sceneUi.scene = engine.getActiveScene();
+      sumiUi.mode = viewport.getSumiInputMode();
+      sumiUi.alternateClear = viewport.getSumiAlternateClear();
+      sumiUi.nextTouch = viewport.isSumiNextClear() ? 'Clear (Dashed)' : 'Ink (Solid)';
       historyUi.undoDepth = `${engine.getUndoDepth()}/${engine.getUndoCapacity()}`;
       undoPaneBtn.disabled = !engine.canUndo();
+      applyContextualVisibility();
       pane.refresh();
     });
   };
@@ -910,10 +920,24 @@ export function createControlPane(
     });
   };
 
+  const unsubTool = viewport.onToolChange(() => {
+    syncToolControls();
+  });
+  const unsubSumi = viewport.onSumiStateChange(() => {
+    syncToolControls();
+  });
+
+  applyContextualVisibility();
+
   return {
     syncFromEngine,
+    syncToolControls,
     syncUndoState,
     updateDiagnostics,
-    dispose: () => pane.dispose(),
+    dispose: () => {
+      unsubTool();
+      unsubSumi();
+      pane.dispose();
+    },
   };
 }

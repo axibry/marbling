@@ -257,17 +257,33 @@ describe('turbulenceMath.ts — zonal shear jets, variable viscosity, ink diffus
   });
 });
 
-describe('workflows.ts — 5 one-click Milestone 5 workflow presets', () => {
-  it('defines all 5 workflows with valid canonical RecipeOp sequences that preserve caller resolutions', () => {
+describe('workflows.ts — curated workflows and unified Scene catalog', () => {
+  it('defines all 6 workflows (incl. blank-bath) and unified Scene catalog preserving caller resolutions', async () => {
+    const wf = await import('../sim/workflows');
     expect(VALID_WORKFLOWS).toEqual([
       'traditional-marbling',
       'suminagashi-pond',
+      'blank-bath',
       'rayleigh-taylor-plumes',
       'jovian-bands',
       'von-karman-vortex-street',
     ]);
     expect(isValidWorkflow('jovian-bands')).toBe(true);
+    expect(isValidWorkflow('blank-bath')).toBe(true);
     expect(isValidWorkflow('bogus')).toBe(false);
+    expect(wf.SCENE_CATALOG.map((s) => s.id)).toEqual([
+      'traditional-marbling',
+      'suminagashi-pond',
+      'blank-bath',
+      'swirl',
+      'vortex-pair',
+      'rayleigh-taylor-plumes',
+      'jovian-bands',
+      'von-karman-vortex-street',
+    ]);
+    expect(wf.inferSceneFromPreset('stone')).toBe('traditional-marbling');
+    expect(wf.inferSceneFromPreset('swirl')).toBe('swirl');
+    expect(wf.inferSceneFromPreset('shear-jet')).toBe('jovian-bands');
 
     for (const id of VALID_WORKFLOWS) {
       expect(WORKFLOW_PRESETS[id].id).toBe(id);
@@ -304,6 +320,11 @@ describe('workflows.ts — 5 one-click Milestone 5 workflow presets', () => {
     const sumi = buildWorkflowRecipe('suminagashi-pond', 42);
     expect(sumi.some((o) => o.type === 'suminagashi')).toBe(true);
     expect(sumi.some((o) => o.type === 'curl-noise')).toBe(true);
+
+    const blank = buildWorkflowRecipe('blank-bath', 42);
+    expect(blank.some((o) => o.type === 'clear-ink')).toBe(true);
+    expect(getMergedPatch('blank-bath').bcX).toBe('walled');
+    expect(getMergedPatch('blank-bath').bcY).toBe('walled');
 
     const rt = getMergedPatch('rayleigh-taylor-plumes');
     expect(rt.bcX).toBe('periodic');

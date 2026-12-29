@@ -23,7 +23,13 @@ import {
   type TimelineSnapshot,
   type TimelineUiSnapshot,
 } from './timeline';
-import { buildWorkflowRecipe, sanitizeWorkflowOverrides } from './workflows';
+import {
+  buildWorkflowRecipe,
+  inferSceneFromPreset,
+  isValidScene,
+  sanitizeWorkflowOverrides,
+  type SceneId,
+} from './workflows';
 import {
   UndoHistory,
   applyScopedUndoConfig,
@@ -2241,6 +2247,39 @@ export class SimulationEngine {
     return this.runExclusive(async () => {
       await this.applyWorkflowUnlocked(name, opts.seed, record, pushUndo, opts.overrides);
     });
+  }
+
+  /**
+   * Derives the active unified Scene ID directly from the active recipe log and current preset so
+   * scene state stays automatically accurate across workflows, presets, undo, and timeline scrubs.
+   */
+  getActiveScene(): SceneId {
+    const ops = this.recipeLog.peekOps();
+    const limit =
+      this.timelineHeadIndex !== null
+        ? Math.min(ops.length - 1, this.timelineHeadIndex)
+        : ops.length - 1;
+    for (let i = limit; i >= 0; i--) {
+      if (this.timelineDisabledIndices.has(i)) continue;
+      const op = ops[i];
+      if (op.type === 'workflow') return op.name;
+      if (op.type === 'preset') return inferSceneFromPreset(op.name);
+    }
+    return inferSceneFromPreset(this.config.preset);
+  }
+
+  /**
+   * Loads any unified scene (curated marbling/turbulent workflow or classic fluid preset).
+   */
+  async loadScene(id: SceneId): Promise<void> {
+    if (!isValidScene(id)) {
+      throw new Error(`Invalid scene "${String(id)}".`);
+    }
+    if (isValidWorkflow(id)) {
+      await this.applyWorkflow(id);
+      return;
+    }
+    await this.loadPreset(id);
   }
 
   private async applyWorkflowUnlocked(

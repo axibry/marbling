@@ -101,6 +101,7 @@ export function createToolbar(
     void engine
       .reset()
       .then(() => {
+        viewport.resetSumiAlternation();
         engine.render();
         onSync();
       })
@@ -118,24 +119,54 @@ export function createToolbar(
       .catch((err) => reportError('Tile toggle failed', err));
   };
 
-  addButton('stir', 'Stir', '1', () => selectTool('stir'));
-  addButton('dye', 'Dye', '2', () => selectTool('dye'));
+  addButton(
+    'stir',
+    'Stir',
+    '1',
+    () => selectTool('stir'),
+    'Push and swirl the fluid along your drag (1)',
+  );
+  addButton(
+    'dye',
+    'Paint',
+    '2',
+    () => selectTool('dye'),
+    'Paint ink directly in-place without pushing surrounding ink (2)',
+  );
   addButton(
     'obstacle',
     'Obstacle',
     '3',
     () => selectTool('obstacle'),
-    'Click to place obstacle, drag existing obstacle to move, Alt/Right-click to remove (3)',
+    'Click to place obstacle, drag existing obstacle to move, Right/Alt-click to remove (3)',
   );
-  addButton('drop', 'Drop', '4', () => selectTool('drop'));
-  addButton('suminagashi', 'Sumi', '5', () => selectTool('suminagashi'));
-  addButton('comb', 'Comb', '6', () => selectTool('comb'));
+  addButton(
+    'drop',
+    'Drop',
+    '4',
+    () => selectTool('drop'),
+    'Drop ink that expands & displaces surrounding ink; Right/Alt-click for clear surfactant (4)',
+  );
+  addButton(
+    'suminagashi',
+    'Sumi',
+    '5',
+    () => selectTool('suminagashi'),
+    'Hold to grow alternating ink & clear surfactant rings in real time; Right/Alt-click for clear surfactant (5)',
+  );
+  addButton(
+    'comb',
+    'Comb',
+    '6',
+    () => selectTool('comb'),
+    'Sweep a multi-tine marbling rake through the tray (6)',
+  );
   addButton(
     'velocity',
     'Vel',
     '7',
     () => selectTool('velocity'),
-    'Direct velocity-field brush (Right/Alt flips vortex/radial sign) (7)',
+    'Direct velocity-field brush; Right/Alt-click flips vortex/radial sign (7)',
   );
   addSep();
 

@@ -474,6 +474,7 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
       const stepPlan: Record<WorkflowName, number> = {
         'traditional-marbling': 12,
         'suminagashi-pond': 15,
+        'blank-bath': 4,
         'rayleigh-taylor-plumes': 28,
         'jovian-bands': 24,
         'von-karman-vortex-street': 40,
@@ -628,7 +629,11 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
       expect(s.inkRes).toBe(128);
       expect(s.nanCount).toBe(0);
       expect(s.maxDivergence).toBeLessThanOrEqual(defaultMaxDivergenceLimit(s.simRes, s.maxSpeed));
-      expect(s.totalInkVolume).toBeGreaterThan(0.02);
+      if (wf === 'blank-bath') {
+        expect(s.totalInkVolume).toBeLessThan(1e-5);
+      } else {
+        expect(s.totalInkVolume).toBeGreaterThan(0.02);
+      }
     }
 
     // Marbling & Suminagashi conserve ink volume tightly
@@ -910,22 +915,41 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
     // Second obstacle was NOT allowed to settle on x=0.5 sealing the channel
     expect(Math.abs(blockedCheck.obstacles[1].x - 0.5)).toBeGreaterThan(0.05);
 
-    // 3. Click one-click "Jovian Bands" button in Tweakpane Workflows folder and check Reynolds readout
-    const workflowButtons = await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('#pane-host button'));
-      return btns.map((b) => b.textContent?.trim() ?? '');
+    // 3. Verify unified Scene dropdown lists all 8 scenes (Marbling + Fluid) and switch to Jovian Bands
+    const sceneOptions = await page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll('#pane-host .tp-lblv'));
+      const sceneRow = rows.find((r) => r.querySelector('.tp-lblv_l')?.textContent?.trim() === 'Scene');
+      const sel = sceneRow?.querySelector('select') as HTMLSelectElement | null;
+      return sel ? Array.from(sel.options).map((o) => o.textContent?.trim() ?? '') : [];
     });
-    expect(workflowButtons).toContain('Traditional Marbling');
-    expect(workflowButtons).toContain('Suminagashi Pond');
-    expect(workflowButtons).toContain('Rayleigh–Taylor Plumes');
-    expect(workflowButtons).toContain('Jovian Bands');
-    expect(workflowButtons).toContain('von Kármán Vortex Street');
+    expect(sceneOptions).toContain('Marbling: Traditional Stone');
+    expect(sceneOptions).toContain('Marbling: Suminagashi Pond');
+    expect(sceneOptions).toContain('Marbling: Blank Bath');
+    expect(sceneOptions).toContain('Fluid: Swirl');
+    expect(sceneOptions).toContain('Fluid: Vortex Pair');
+    expect(sceneOptions).toContain('Fluid: Rayleigh–Taylor Plumes');
+    expect(sceneOptions).toContain('Fluid: Jovian Bands');
+    expect(sceneOptions).toContain('Fluid: von Kármán Street');
 
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('#pane-host button')) as HTMLButtonElement[];
-      const jovianBtn = btns.find((b) => b.textContent?.trim() === 'Jovian Bands');
-      jovianBtn?.click();
-    });
+    // Switch first to Blank Bath (quiescent empty walled tray), then to Jovian Bands
+    await page
+      .locator('#pane-host .tp-lblv', { hasText: /^Scene/ })
+      .locator('select')
+      .selectOption({ label: 'Marbling: Blank Bath' });
+    await page.waitForFunction(
+      async () => {
+        const m = window.__marbling;
+        if (!m) return false;
+        const cfg = m.getConfig();
+        return cfg.bcX === 'walled' && cfg.bcY === 'walled' && (await m.getMetrics()).totalInkVolume < 1e-5;
+      },
+      { timeout: 10000 },
+    );
+
+    await page
+      .locator('#pane-host .tp-lblv', { hasText: /^Scene/ })
+      .locator('select')
+      .selectOption({ label: 'Fluid: Jovian Bands' });
     await page.waitForFunction(
       () => Math.abs((window.__marbling?.getConfig().shearJetStrength ?? 0) - 0.75) < 1e-4,
       { timeout: 10000 },

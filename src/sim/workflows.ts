@@ -3,6 +3,7 @@ import {
   VALID_WORKFLOWS,
   clonePigments,
   isValidWorkflow,
+  type PresetName,
   type RecipeOp,
   type SimConfig,
   type WorkflowName,
@@ -27,6 +28,11 @@ export const WORKFLOW_PRESETS: Record<WorkflowName, WorkflowPresetMeta> = {
     label: 'Suminagashi Pond',
     description: 'Walled pond with low-pressure surfactant concentric sumi rings and gentle curl puffs.',
   },
+  'blank-bath': {
+    id: 'blank-bath',
+    label: 'Blank Bath',
+    description: 'Clean quiescent walled tray with warm mineral Ebru palette, ready for fresh drops & suminagashi.',
+  },
   'rayleigh-taylor-plumes': {
     id: 'rayleigh-taylor-plumes',
     label: 'Rayleigh–Taylor Plumes',
@@ -43,6 +49,98 @@ export const WORKFLOW_PRESETS: Record<WorkflowName, WorkflowPresetMeta> = {
     description: 'Inflow/outflow channel with cylinder obstacle and low-viscosity high-Re LFM shedding.',
   },
 };
+
+export const VALID_SCENES = [
+  'traditional-marbling',
+  'suminagashi-pond',
+  'blank-bath',
+  'swirl',
+  'vortex-pair',
+  'rayleigh-taylor-plumes',
+  'jovian-bands',
+  'von-karman-vortex-street',
+] as const;
+export type SceneId = (typeof VALID_SCENES)[number];
+
+export interface SceneCatalogEntry {
+  id: SceneId;
+  group: 'marbling' | 'fluid';
+  label: string;
+  description: string;
+}
+
+export const SCENE_CATALOG: readonly SceneCatalogEntry[] = [
+  {
+    id: 'traditional-marbling',
+    group: 'marbling',
+    label: 'Marbling: Traditional Stone',
+    description: WORKFLOW_PRESETS['traditional-marbling'].description,
+  },
+  {
+    id: 'suminagashi-pond',
+    group: 'marbling',
+    label: 'Marbling: Suminagashi Pond',
+    description: WORKFLOW_PRESETS['suminagashi-pond'].description,
+  },
+  {
+    id: 'blank-bath',
+    group: 'marbling',
+    label: 'Marbling: Blank Bath',
+    description: WORKFLOW_PRESETS['blank-bath'].description,
+  },
+  {
+    id: 'swirl',
+    group: 'fluid',
+    label: 'Fluid: Swirl',
+    description: 'Periodic Taylor–Green vortex swirl.',
+  },
+  {
+    id: 'vortex-pair',
+    group: 'fluid',
+    label: 'Fluid: Vortex Pair',
+    description: 'Periodic counter-rotating Lamb–Oseen dipole.',
+  },
+  {
+    id: 'rayleigh-taylor-plumes',
+    group: 'fluid',
+    label: 'Fluid: Rayleigh–Taylor Plumes',
+    description: WORKFLOW_PRESETS['rayleigh-taylor-plumes'].description,
+  },
+  {
+    id: 'jovian-bands',
+    group: 'fluid',
+    label: 'Fluid: Jovian Bands',
+    description: WORKFLOW_PRESETS['jovian-bands'].description,
+  },
+  {
+    id: 'von-karman-vortex-street',
+    group: 'fluid',
+    label: 'Fluid: von Kármán Street',
+    description: WORKFLOW_PRESETS['von-karman-vortex-street'].description,
+  },
+];
+
+export function isValidScene(value: unknown): value is SceneId {
+  return typeof value === 'string' && (VALID_SCENES as readonly string[]).includes(value);
+}
+
+export function inferSceneFromPreset(preset: PresetName): SceneId {
+  switch (preset) {
+    case 'stone':
+      return 'traditional-marbling';
+    case 'rayleigh-taylor':
+      return 'rayleigh-taylor-plumes';
+    case 'shear-jet':
+      return 'jovian-bands';
+    case 'channel-obstacle':
+      return 'von-karman-vortex-street';
+    case 'vortex-pair':
+      return 'vortex-pair';
+    case 'swirl':
+    default:
+      return 'swirl';
+  }
+}
 
 /**
  * Strips non-overridable workflow fields (`simRes`, `inkRes`, `preset`, `seed`) and deep-clones
@@ -62,8 +160,8 @@ export function sanitizeWorkflowOverrides(overrides?: Partial<SimConfig>): Parti
 }
 
 /**
- * Builds the canonical, deterministic `RecipeOp[]` setup sequence for any of the 5 one-click
- * Milestone 5 workflow presets. Intentionally preserves caller `simRes` and `inkRes`, while
+ * Builds the canonical, deterministic `RecipeOp[]` setup sequence for any of the curated
+ * workflow presets. Intentionally preserves caller `simRes` and `inkRes`, while
  * merging any setup-time `overrides` before preset/drop initialization runs.
  */
 export function buildWorkflowRecipe(
@@ -227,6 +325,56 @@ export function buildWorkflowRecipe(
           seed: (s + 1337) >>> 0,
           steps: 2,
         },
+      ];
+    }
+
+    case 'blank-bath': {
+      const pal = buildDefaultPresetPalette('stone');
+      const pigments = clonePigments(pal.pigments);
+      for (const p of pigments) {
+        p.viscosity = 1.0;
+        p.density = 0.0;
+      }
+      return [
+        {
+          type: 'config',
+          patch: {
+            seed: s,
+            bcX: 'walled',
+            bcY: 'walled',
+            wallSlip: 'free-slip',
+            advectionMode: 'lfm',
+            lfmWindow: 8,
+            buoyancy: 0.0,
+            shearJetStrength: 0.0,
+            shearJetBands: 2,
+            damping: 0.32,
+            viscosity: 0.0002,
+            thicknessViscosity: 0.0003,
+            inkDiffusion: 0.0,
+            opticalMode: 'marbling',
+            dropMode: 'physics',
+            dropRadius: 0.065,
+            dropThickness: 0.65,
+            dropSurfactant: 1.0,
+            surfacePressure: 0.85,
+            combMode: 'analytic',
+            paperColor: pal.paperColor,
+            numColors: pal.numColors,
+            pigments,
+            ...ov,
+          },
+        },
+        // Quiescent walled bath (skipStoneDrops fast-path since immediately followed by clear-ink)
+        {
+          type: 'preset',
+          name: 'stone',
+          keepBoundaries: true,
+          keepBuoyancy: true,
+          keepPalette: true,
+          keepTurbulence: true,
+        },
+        { type: 'clear-ink' },
       ];
     }
 

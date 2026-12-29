@@ -198,7 +198,7 @@ function describeOp(op: RecipeOp, opCount: number): { label: string; summary: st
       };
     case 'splat-dye':
       return {
-        label: `Dye${op.pigment !== undefined ? ` P${op.pigment + 1}` : ''}${segTag}`,
+        label: `Paint${op.pigment !== undefined ? ` P${op.pigment + 1}` : ''}${segTag}`,
         summary: opCount > 1 ? `r=${fmt(op.radius, 3)}` : `(${fmt(op.x)}, ${fmt(op.y)}) r=${fmt(op.radius, 3)}`,
       };
     case 'set-palette':

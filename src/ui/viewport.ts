@@ -406,6 +406,7 @@ export class CanvasViewport {
   private sumiHoldLastPulseTime = 0;
   private sumiHoldRafId: number | null = null;
   private readonly toolChangeListeners = new Set<(tool: ToolMode) => void>();
+  private readonly sumiStateListeners = new Set<() => void>();
 
   constructor(
     viewportEl: HTMLElement,
@@ -590,6 +591,17 @@ export class CanvasViewport {
     return () => this.toolChangeListeners.delete(listener);
   }
 
+  onSumiStateChange(listener: () => void): () => void {
+    this.sumiStateListeners.add(listener);
+    return () => this.sumiStateListeners.delete(listener);
+  }
+
+  private emitSumiStateChange(): void {
+    for (const listener of this.sumiStateListeners) {
+      listener();
+    }
+  }
+
   getSumiInputMode(): SumiInputMode {
     return this.sumiInputMode;
   }
@@ -597,6 +609,7 @@ export class CanvasViewport {
   setSumiInputMode(mode: SumiInputMode): void {
     this.sumiInputMode = mode;
     this.syncCursorRing();
+    this.emitSumiStateChange();
   }
 
   getSumiAlternateClear(): boolean {
@@ -609,6 +622,7 @@ export class CanvasViewport {
       this.sumiNextIsClear = false;
     }
     this.syncCursorRing();
+    this.emitSumiStateChange();
   }
 
   isSumiNextClear(): boolean {
@@ -618,6 +632,7 @@ export class CanvasViewport {
   resetSumiAlternation(): void {
     this.sumiNextIsClear = false;
     this.syncCursorRing();
+    this.emitSumiStateChange();
   }
 
   syncCursorRing(): void {
@@ -1331,6 +1346,7 @@ export class CanvasViewport {
         this.sumiAlternateClear
       ) {
         this.sumiNextIsClear = this.eraseMode ? false : !this.sumiHoldIsClear;
+        this.emitSumiStateChange();
       }
 
       this.clearObstacleDragState();
