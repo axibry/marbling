@@ -472,3 +472,36 @@ export function hasFluidNearPoint(
   }
   return false;
 }
+
+/**
+ * Resolves a dragged obstacle center `(originX + dx, originY + dy)` into `[0, 1]` tray coordinates,
+ * wrapping seamlessly across periodic axes and clamping strictly to `[0, 1]` on walled/inflow axes.
+ * Guards against non-finite inputs and floating-point overflow.
+ */
+export function computeDraggedObstaclePos(
+  originX: number,
+  originY: number,
+  dx: number,
+  dy: number,
+  bcX: BoundaryMode,
+  bcY: BoundaryMode,
+): [number, number] {
+  if (!Number.isFinite(originX) || !Number.isFinite(originY)) {
+    return [0.5, 0.5];
+  }
+  const wrap = (v: number) => v - Math.floor(v);
+  const clamp = (v: number) => Math.max(0, Math.min(1, v));
+  const safeOx = bcX === 'periodic' ? wrap(originX) : clamp(originX);
+  const safeOy = bcY === 'periodic' ? wrap(originY) : clamp(originY);
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+    return [safeOx, safeOy];
+  }
+  const rawX = originX + dx;
+  const rawY = originY + dy;
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+    return [safeOx, safeOy];
+  }
+  const nx = bcX === 'periodic' ? wrap(rawX) : clamp(rawX);
+  const ny = bcY === 'periodic' ? wrap(rawY) : clamp(rawY);
+  return [Number.isFinite(nx) ? nx : safeOx, Number.isFinite(ny) ? ny : safeOy];
+}

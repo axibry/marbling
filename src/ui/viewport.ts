@@ -10,6 +10,8 @@ import {
   OBSTACLE_RADIUS_MAX,
   OBSTACLE_RADIUS_MIN,
   buildAirfoilSvgPath,
+  computeDraggedObstaclePos,
+  findObstacleAtPoint,
 } from '../sim/obstacles';
 import {
   type BoundaryMode,
@@ -19,6 +21,8 @@ import {
   type RecipeOp,
   type ToolMode,
 } from '../sim/types';
+
+export { computeDraggedObstaclePos };
 
 export interface TraySegment {
   x0: number;
@@ -38,9 +42,16 @@ const MAX_STROKE_SEG_LEN = 0.25;
 const COMB_MIN_POINT_STEP = 0.008;
 const COMB_MIN_COMMIT_LEN = 0.004;
 const MAX_TILED_COMB_STROKES = 512;
+const OBSTACLE_DRAG_HIT_MARGIN = 0.015;
+const OBSTACLE_DRAG_MIN_MOVE = 0.002;
 
 export function wrapUnit(v: number): number {
   return v - Math.floor(v);
+}
+
+function shortestDragOffset(delta: number, periodic: boolean): number {
+  if (!periodic) return delta;
+  return delta - Math.round(delta);
 }
 
 /**
@@ -326,6 +337,9 @@ export class CanvasViewport {
   private readonly canvas: HTMLCanvasElement;
   private readonly cursorRing: HTMLElement;
   private readonly cursorAirfoilSvg: SVGSVGElement;
+  private cursorAirfoilShadowPath!: SVGPathElement;
+  private cursorAirfoilOutlinePath!: SVGPathElement;
+  private lastAirfoilAspect = DEFAULT_AIRFOIL_ASPECT;
   private readonly cursorCombSvg: SVGSVGElement;
   private readonly engine: SimulationEngine;
   private readonly resizeObserver: ResizeObserver | null;
@@ -341,6 +355,14 @@ export class CanvasViewport {
   private combPath: [number, number][] = [];
   private combScreenPath: [number, number][] = [];
   private lastCombScreenDir: [number, number] = [1, 0];
+  private nextDragSessionId = 1;
+  private dragObstacleSessionId = 0;
+  private dragObstacleOrigin: [number, number] = [0.5, 0.5];
+  private dragObstacleGrabOffset: [number, number] = [0, 0];
+  private dragObstacleAccumDx = 0;
+  private dragObstacleAccumDy = 0;
+  private dragObstacleSpec: ParametricObstacle | null = null;
+  private dragObstacleMoved = false;
   private zoom = 1.0;
   private panX = 0;
   private panY = 0;
@@ -408,8 +430,30 @@ export class CanvasViewport {
     outline.setAttribute('stroke-width', '1.5');
     outline.setAttribute('vector-effect', 'non-scaling-stroke');
 
+    this.cursorAirfoilShadowPath = shadow;
+    this.cursorAirfoilOutlinePath = outline;
+    this.lastAirfoilAspect = DEFAULT_AIRFOIL_ASPECT;
+
     svg.append(shadow, outline);
     return svg;
+  }
+
+  private updateAirfoilPreviewAspect(aspect: number, highlight = false): void {
+    if (Math.abs(aspect - this.lastAirfoilAspect) > 1e-4) {
+      const d = buildAirfoilSvgPath(aspect);
+      this.cursorAirfoilShadowPath.setAttribute('d', d);
+      this.cursorAirfoilOutlinePath.setAttribute('d', d);
+      this.lastAirfoilAspect = aspect;
+    }
+    this.cursorAirfoilOutlinePath.setAttribute(
+      'stroke',
+      highlight ? 'rgba(86, 182, 194, 0.95)' : 'rgba(255, 255, 255, 0.8)',
+    );
+    if (highlight) {
+      this.cursorAirfoilOutlinePath.setAttribute('stroke-dasharray', '4 3');
+    } else {
+      this.cursorAirfoilOutlinePath.removeAttribute('stroke-dasharray');
+    }
   }
 
   private createCombPreviewSvg(): SVGSVGElement {
@@ -507,6 +551,11 @@ export class CanvasViewport {
   }
 
   syncCursorRing(): void {
+    if (this.dragObstacleSessionId > 0 && !this.engine.isDragObstacleSessionActive(this.dragObstacleSessionId)) {
+      this.dragObstacleSpec = null;
+      this.dragObstacleSessionId = 0;
+      this.dragObstacleMoved = false;
+    }
     if (this.pointerInside) {
       this.updateCursorRing(this.lastClientX, this.lastClientY, true);
     }
@@ -609,6 +658,8 @@ export class CanvasViewport {
 
     this.cursorCombSvg.style.display = 'none';
 
+    let ringClientX = clientX;
+    let ringClientY = clientY;
     let trayRadius: number;
     let aspectY = 1.0;
     let rotationDeg = 0;
@@ -639,17 +690,51 @@ export class CanvasViewport {
       trayRadius = cfg.brushRadius;
       borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.72)';
     } else if (activeTool === 'obstacle') {
-      trayRadius = Math.max(
-        OBSTACLE_RADIUS_MIN,
-        Math.min(OBSTACLE_RADIUS_MAX, cfg.brushRadius * 0.75),
-      );
-      if (cfg.obstacleShape === 'ellipse') {
-        aspectY = DEFAULT_ELLIPSE_ASPECT;
-        // Negate angle because fluid +Y is upward while CSS rotate() is clockwise (+Y downward)
-        rotationDeg = -cfg.obstacleAngle;
-      } else if (cfg.obstacleShape === 'airfoil') {
-        useAirfoilSvg = true;
-        rotationDeg = -cfg.obstacleAngle;
+      if (this.isDrawing && this.strokeTool === 'obstacle' && this.dragObstacleSpec) {
+        const obs = this.dragObstacleSpec;
+        trayRadius = obs.radius;
+        borderColor = 'rgba(86, 182, 194, 0.95)';
+        borderStyle = 'dashed';
+        const [resolvedX, resolvedY] = computeDraggedObstaclePos(
+          this.dragObstacleOrigin[0],
+          this.dragObstacleOrigin[1],
+          this.dragObstacleAccumDx,
+          this.dragObstacleAccumDy,
+          cfg.bcX,
+          cfg.bcY,
+        );
+        const rawRingX = clientX + (this.dragObstacleGrabOffset[0] / tileScale) * rect.width;
+        const rawRingY = clientY - (this.dragObstacleGrabOffset[1] / tileScale) * rect.height;
+        ringClientX =
+          cfg.bcX === 'periodic' || cfg.tiledPreview
+            ? rawRingX
+            : rect.left + resolvedX * rect.width;
+        ringClientY =
+          cfg.bcY === 'periodic' || cfg.tiledPreview
+            ? rawRingY
+            : rect.top + (1.0 - resolvedY) * rect.height;
+        if (obs.shape === 'ellipse') {
+          aspectY = obs.aspect ?? DEFAULT_ELLIPSE_ASPECT;
+          rotationDeg = -((obs.angle ?? 0) * 180) / Math.PI;
+        } else if (obs.shape === 'airfoil') {
+          useAirfoilSvg = true;
+          rotationDeg = -((obs.angle ?? 0) * 180) / Math.PI;
+          this.updateAirfoilPreviewAspect(obs.aspect ?? DEFAULT_AIRFOIL_ASPECT, true);
+        }
+      } else {
+        trayRadius = Math.max(
+          OBSTACLE_RADIUS_MIN,
+          Math.min(OBSTACLE_RADIUS_MAX, cfg.brushRadius * 0.75),
+        );
+        if (cfg.obstacleShape === 'ellipse') {
+          aspectY = cfg.obstacleAspect;
+          // Negate angle because fluid +Y is upward while CSS rotate() is clockwise (+Y downward)
+          rotationDeg = -cfg.obstacleAngle;
+        } else if (cfg.obstacleShape === 'airfoil') {
+          useAirfoilSvg = true;
+          rotationDeg = -cfg.obstacleAngle;
+          this.updateAirfoilPreviewAspect(cfg.obstacleAspect, false);
+        }
       }
     } else {
       trayRadius = cfg.brushRadius;
@@ -664,8 +749,8 @@ export class CanvasViewport {
     this.cursorRing.style.borderStyle = useAirfoilSvg ? '' : borderStyle;
     this.cursorAirfoilSvg.style.display = useAirfoilSvg ? 'block' : 'none';
     this.cursorRing.style.display = 'block';
-    this.cursorRing.style.left = `${clientX}px`;
-    this.cursorRing.style.top = `${clientY}px`;
+    this.cursorRing.style.left = `${ringClientX}px`;
+    this.cursorRing.style.top = `${ringClientY}px`;
     this.cursorRing.style.width = `${widthPx}px`;
     this.cursorRing.style.height = `${heightPx}px`;
     this.cursorRing.style.transform =
@@ -674,7 +759,20 @@ export class CanvasViewport {
         : 'translate(-50%, -50%)';
   }
 
+  private clearObstacleDragState(): void {
+    if (this.dragObstacleSessionId > 0) {
+      this.engine.enqueueInteractiveDragObstacleEnd(this.dragObstacleSessionId);
+    }
+    this.dragObstacleSessionId = 0;
+    this.dragObstacleMoved = false;
+    this.dragObstacleSpec = null;
+    this.dragObstacleAccumDx = 0;
+    this.dragObstacleAccumDy = 0;
+    this.dragObstacleGrabOffset = [0, 0];
+  }
+
   private resetInputState(): void {
+    this.clearObstacleDragState();
     this.activePointerId = null;
     this.isPanning = false;
     this.isDrawing = false;
@@ -782,7 +880,7 @@ export class CanvasViewport {
             OBSTACLE_RADIUS_MIN,
             Math.min(OBSTACLE_RADIUS_MAX, cfg.brushRadius * 0.75),
           );
-          const obstacle: ParametricObstacle =
+          const fallbackObstacle: ParametricObstacle =
             cfg.obstacleShape === 'circle'
               ? { shape: 'circle', x: tx, y: ty, radius }
               : {
@@ -790,9 +888,47 @@ export class CanvasViewport {
                   x: tx,
                   y: ty,
                   radius,
+                  aspect: cfg.obstacleAspect,
                   angle: (cfg.obstacleAngle * Math.PI) / 180,
                 };
-          this.engine.enqueueInteractiveAddObstacle(obstacle);
+          const sessionId = this.nextDragSessionId++;
+          this.dragObstacleSessionId = sessionId;
+          this.dragObstacleAccumDx = 0;
+          this.dragObstacleAccumDy = 0;
+          this.dragObstacleMoved = false;
+
+          // Best-effort preview metadata from current obstacle snapshot; authoritative hit-test
+          // vs placement runs inside engine's exclusive FIFO queue in strict order.
+          const existing = this.engine.getObstacles();
+          const previewHitIdx = findObstacleAtPoint(
+            existing,
+            tx,
+            ty,
+            cfg.bcX,
+            cfg.bcY,
+            OBSTACLE_DRAG_HIT_MARGIN,
+          );
+          if (previewHitIdx >= 0) {
+            const obs = existing[previewHitIdx];
+            this.dragObstacleOrigin = [obs.x, obs.y];
+            this.dragObstacleGrabOffset = [
+              shortestDragOffset(obs.x - tx, cfg.bcX === 'periodic'),
+              shortestDragOffset(obs.y - ty, cfg.bcY === 'periodic'),
+            ];
+            this.dragObstacleSpec = { ...obs };
+          } else {
+            this.dragObstacleOrigin = [tx, ty];
+            this.dragObstacleGrabOffset = [0, 0];
+            this.dragObstacleSpec = null;
+          }
+
+          this.engine.enqueueInteractiveObstaclePointerDown(
+            sessionId,
+            tx,
+            ty,
+            fallbackObstacle,
+            OBSTACLE_DRAG_HIT_MARGIN,
+          );
         }
       } else if (this.strokeTool === 'dye') {
         this.engine.enqueueInteractiveUndoCheckpoint(prevAutoPigmentCursor);
@@ -844,6 +980,23 @@ export class CanvasViewport {
           }
           this.lastCanvasU = u1;
           this.lastCanvasV = v1;
+        } else if (this.strokeTool === 'obstacle' && !this.eraseMode && this.dragObstacleSessionId > 0) {
+          const tileScale = cfg.tiledPreview ? 2.0 : 1.0;
+          this.dragObstacleAccumDx += (u1 - this.lastCanvasU) * tileScale;
+          this.dragObstacleAccumDy += (v1 - this.lastCanvasV) * tileScale;
+          this.lastCanvasU = u1;
+          this.lastCanvasV = v1;
+          if (
+            this.dragObstacleMoved ||
+            Math.hypot(this.dragObstacleAccumDx, this.dragObstacleAccumDy) >= OBSTACLE_DRAG_MIN_MOVE
+          ) {
+            this.dragObstacleMoved = true;
+            this.engine.enqueueInteractiveDragObstacleMove(
+              this.dragObstacleSessionId,
+              this.dragObstacleAccumDx,
+              this.dragObstacleAccumDy,
+            );
+          }
         } else {
           const segments = mapCanvasStrokeToTraySegments(
             this.lastCanvasU,
@@ -918,6 +1071,7 @@ export class CanvasViewport {
         }
       }
 
+      this.clearObstacleDragState();
       this.activePointerId = null;
       this.isPanning = false;
       this.isDrawing = false;
@@ -958,7 +1112,7 @@ export class CanvasViewport {
       ];
     }
     if (tool === 'obstacle' || tool === 'comb') {
-      // Obstacle is handled atomically in pointerdown; comb submits polyline on pointerup
+      // Obstacle placement/dragging is handled atomically in pointerdown/pointermove; comb submits on pointerup
       return [];
     }
     if (tool === 'drop') {

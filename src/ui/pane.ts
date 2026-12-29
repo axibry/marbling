@@ -1,6 +1,9 @@
 import { Pane } from 'tweakpane';
 import type { SimulationEngine } from '../sim/engine';
+import { DEFAULT_AIRFOIL_ASPECT, DEFAULT_ELLIPSE_ASPECT } from '../sim/obstacles';
+import { computeReynoldsNumber } from '../sim/turbulenceMath';
 import { clonePigments, type SimConfig, type SimMetrics } from '../sim/types';
+import { VALID_WORKFLOWS, WORKFLOW_PRESETS } from '../sim/workflows';
 import { exportPngFile, exportRecipeFile, promptTextFile } from './export';
 
 export interface PaneController {
@@ -8,6 +11,14 @@ export interface PaneController {
   syncUndoState(): void;
   updateDiagnostics(metrics: SimMetrics): void;
   dispose(): void;
+}
+
+export function formatReynoldsNumber(re: number): string {
+  if (re === Number.POSITIVE_INFINITY) return '∞';
+  if (!Number.isFinite(re) || re <= 0) return '0';
+  if (re >= 1e5) return re.toExponential(2);
+  if (re >= 100) return Math.round(re).toLocaleString('en-US');
+  return re.toFixed(1);
 }
 
 export function createControlPane(
@@ -28,6 +39,7 @@ export function createControlPane(
     color: state.pigments[0]?.color ?? '#174b78',
     opacity: state.pigments[0]?.opacity ?? 0.65,
     density: state.pigments[0]?.density ?? 0.0,
+    viscosity: state.pigments[0]?.viscosity ?? 1.0,
     surfactant: state.pigments[0]?.surfactant ?? 1.0,
   };
   const historyUi = {
@@ -39,6 +51,7 @@ export function createControlPane(
     stepMs: 0,
     maxDiv: '0.00e+0',
     ke: '0.0000',
+    reynolds: '0',
     inkVol: '0.0000',
     mapErr: '0.000',
     reinits: 0,
@@ -62,10 +75,13 @@ export function createControlPane(
     paletteEdit.color = p.color;
     paletteEdit.opacity = p.opacity;
     paletteEdit.density = p.density;
+    paletteEdit.viscosity = p.viscosity;
     paletteEdit.surfactant = p.surfactant;
   };
 
-  const updateSelectedPigment = (patch: Partial<{ color: string; opacity: number; density: number; surfactant: number }>) => {
+  const updateSelectedPigment = (
+    patch: Partial<{ color: string; opacity: number; density: number; viscosity: number; surfactant: number }>,
+  ) => {
     if (syncing) return;
     const next = clonePigments(engine.getConfig().pigments);
     const idx = Math.max(0, Math.min(7, paletteEdit.slot));
@@ -73,6 +89,25 @@ export function createControlPane(
     next[idx] = target;
     applyPatch({ pigments: next });
   };
+
+  // --- One-Click Curated Workflows ---
+  const workflowFolder = pane.addFolder({ title: 'Workflows', expanded: true });
+  for (const wfId of VALID_WORKFLOWS) {
+    const meta = WORKFLOW_PRESETS[wfId];
+    const btn = workflowFolder.addButton({ title: meta.label });
+    btn.element.title = meta.description;
+    btn.on('click', () => {
+      void engine
+        .applyWorkflow(wfId)
+        .then(() => {
+          engine.render();
+          syncFromEngine();
+        })
+        .catch((err) => {
+          onNotice?.(`Workflow failed: ${err instanceof Error ? err.message : String(err)}`);
+        });
+    });
+  }
 
   // --- Preset & Domain ---
   const domainFolder = pane.addFolder({ title: 'Domain & Preset', expanded: true });
@@ -149,7 +184,7 @@ export function createControlPane(
     .on('change', (ev) => applyPatch({ inflowSpeed: ev.value }));
 
   // --- Combing, Patterns & Curl Noise ---
-  const combFolder = pane.addFolder({ title: 'Combing & Patterns', expanded: true });
+  const combFolder = pane.addFolder({ title: 'Combing & Patterns', expanded: false });
   combFolder
     .addBinding(state, 'combMode', {
       label: 'Comb Mode',
@@ -382,6 +417,10 @@ export function createControlPane(
     .on('change', (ev) => updateSelectedPigment({ density: ev.value }));
 
   paletteFolder
+    .addBinding(paletteEdit, 'viscosity', { label: 'Ink Visc', min: 0, max: 2.0, step: 0.05 })
+    .on('change', (ev) => updateSelectedPigment({ viscosity: ev.value }));
+
+  paletteFolder
     .addBinding(paletteEdit, 'surfactant', { label: 'Ink Ox-Gall', min: 0.1, max: 3.0, step: 0.05 })
     .on('change', (ev) => updateSelectedPigment({ surfactant: ev.value }));
 
@@ -399,7 +438,7 @@ export function createControlPane(
     });
   });
 
-  // --- Fluid Physics & Flow Maps ---
+  // --- Fluid Physics, Flow Maps & Turbulence ---
   const physFolder = pane.addFolder({ title: 'Fluid Solver', expanded: false });
   physFolder
     .addBinding(state, 'advectionMode', {
@@ -428,6 +467,14 @@ export function createControlPane(
     .on('change', (ev) => applyPatch({ buoyancy: ev.value }));
 
   physFolder
+    .addBinding(state, 'shearJetStrength', { label: 'Shear Jet', min: 0, max: 2.5, step: 0.05 })
+    .on('change', (ev) => applyPatch({ shearJetStrength: ev.value }));
+
+  physFolder
+    .addBinding(state, 'shearJetBands', { label: 'Jet Bands', min: 1, max: 8, step: 1 })
+    .on('change', (ev) => applyPatch({ shearJetBands: ev.value }));
+
+  physFolder
     .addBinding(state, 'dt', { label: 'dt', min: 0.002, max: 0.033, step: 0.001 })
     .on('change', (ev) => applyPatch({ dt: ev.value }));
 
@@ -435,9 +482,37 @@ export function createControlPane(
     .addBinding(state, 'damping', { label: 'Damping', min: 0, max: 3.0, step: 0.01 })
     .on('change', (ev) => applyPatch({ damping: ev.value }));
 
+  const fmtSmallCoeff = (v: number) => (v > 0 && v < 0.001 ? v.toFixed(5) : v.toFixed(4));
+
   physFolder
-    .addBinding(state, 'viscosity', { label: 'Viscosity', min: 0, max: 0.01, step: 0.0001 })
+    .addBinding(state, 'viscosity', {
+      label: 'Viscosity',
+      min: 0,
+      max: 0.01,
+      step: 0.00002,
+      format: fmtSmallCoeff,
+    })
     .on('change', (ev) => applyPatch({ viscosity: ev.value }));
+
+  physFolder
+    .addBinding(state, 'thicknessViscosity', {
+      label: 'Ink Viscosity',
+      min: 0,
+      max: 0.01,
+      step: 0.00002,
+      format: fmtSmallCoeff,
+    })
+    .on('change', (ev) => applyPatch({ thicknessViscosity: ev.value }));
+
+  physFolder
+    .addBinding(state, 'inkDiffusion', {
+      label: 'Ink Diffusion',
+      min: 0,
+      max: 0.005,
+      step: 0.00002,
+      format: fmtSmallCoeff,
+    })
+    .on('change', (ev) => applyPatch({ inkDiffusion: ev.value }));
 
   physFolder
     .addBinding(state, 'mgpcgIters', { label: 'MGPCG Iters', min: 0, max: 16, step: 1 })
@@ -462,7 +537,20 @@ export function createControlPane(
         'NACA Airfoil': 'airfoil',
       },
     })
-    .on('change', (ev) => applyPatch({ obstacleShape: ev.value }));
+    .on('change', (ev) => {
+      if (syncing) return;
+      const patch: Partial<SimConfig> = { obstacleShape: ev.value };
+      if (ev.value === 'airfoil' && Math.abs(state.obstacleAspect - DEFAULT_ELLIPSE_ASPECT) < 1e-4) {
+        patch.obstacleAspect = DEFAULT_AIRFOIL_ASPECT;
+      } else if (ev.value === 'ellipse' && Math.abs(state.obstacleAspect - DEFAULT_AIRFOIL_ASPECT) < 1e-4) {
+        patch.obstacleAspect = DEFAULT_ELLIPSE_ASPECT;
+      }
+      applyPatch(patch);
+    });
+
+  toolFolder
+    .addBinding(state, 'obstacleAspect', { label: 'Aspect', min: 0.1, max: 1.0, step: 0.02 })
+    .on('change', (ev) => applyPatch({ obstacleAspect: ev.value }));
 
   toolFolder
     .addBinding(state, 'obstacleAngle', { label: 'Angle (deg)', min: -180, max: 180, step: 5 })
@@ -582,6 +670,7 @@ export function createControlPane(
   diagFolder.addBinding(diag, 'stepMs', { label: 'Step ms', readonly: true, format: (v) => v.toFixed(2) });
   diagFolder.addBinding(diag, 'maxDiv', { label: 'Max |∇·u|', readonly: true });
   diagFolder.addBinding(diag, 'ke', { label: 'Kinetic E', readonly: true });
+  diagFolder.addBinding(diag, 'reynolds', { label: 'Reynolds', readonly: true });
   diagFolder.addBinding(diag, 'inkVol', { label: 'Ink Volume', readonly: true });
   diagFolder.addBinding(diag, 'mapErr', { label: 'Map Err', readonly: true });
   diagFolder.addBinding(diag, 'reinits', { label: 'Reinits', readonly: true, format: (v) => v.toFixed(0) });
@@ -617,6 +706,7 @@ export function createControlPane(
   };
 
   const updateDiagnostics = (m: SimMetrics) => {
+    const cfg = engine.getConfig();
     const tps = Math.max(1, m.inkRes >> 4);
     const totalTiles = tps * tps;
     diag.step = m.step;
@@ -624,6 +714,9 @@ export function createControlPane(
     diag.stepMs = m.lastStepMs;
     diag.maxDiv = m.maxDivergence.toExponential(2);
     diag.ke = m.kineticEnergy.toFixed(4);
+    diag.reynolds = formatReynoldsNumber(
+      computeReynoldsNumber(m.maxSpeed, cfg.viscosity, cfg.thicknessViscosity, m.totalInkVolume),
+    );
     diag.inkVol = m.totalInkVolume.toFixed(4);
     diag.mapErr = m.maxMapDistortion.toFixed(3);
     diag.reinits = m.inkReinitCount;

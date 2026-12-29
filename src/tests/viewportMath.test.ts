@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeCombPreviewTines,
+  computeDraggedObstaclePos,
   computeWheelZoomFactor,
   mapCanvasPointToTray,
   mapCanvasStrokeToTray,
@@ -169,5 +170,45 @@ describe('viewport 2x2 tiled coordinate mapping', () => {
     expect(wrappedY!.strokes).toHaveLength(2);
     expect(wrappedY!.strokes[0].points[0][1]).toBeCloseTo(0.94, 6);
     expect(wrappedY!.strokes[1].points[0][1]).toBeCloseTo(0.06, 6);
+  });
+
+  it('resolves dragged obstacle positions with periodic wrapping, walled/inflow clamping, and non-finite guards', () => {
+    // Periodic wraps seamlessly across 0 and 1
+    const [px, py] = computeDraggedObstaclePos(0.95, 0.05, 0.12, -0.1, 'periodic', 'periodic');
+    expect(px).toBeCloseTo(0.07, 6);
+    expect(py).toBeCloseTo(0.95, 6);
+
+    // Walled & inflow clamp strictly inside [0, 1]
+    const [wx, wy] = computeDraggedObstaclePos(0.95, 0.05, 0.12, -0.1, 'inflow', 'walled');
+    expect(wx).toBeCloseTo(1.0, 6);
+    expect(wy).toBeCloseTo(0.0, 6);
+
+    // Mixed periodic X / walled Y wraps X and clamps Y
+    const [mx, my] = computeDraggedObstaclePos(0.04, 0.96, -0.1, 0.1, 'periodic', 'walled');
+    expect(mx).toBeCloseTo(0.94, 6);
+    expect(my).toBeCloseTo(1.0, 6);
+
+    // Non-finite deltas or genuine f64 overflow preserve safe finite coordinates; non-finite origin falls back to [0.5, 0.5]
+    expect(computeDraggedObstaclePos(0.3, 0.7, Number.NaN, 0.1, 'periodic', 'walled')).toEqual([0.3, 0.7]);
+    const [ovX, ovY] = computeDraggedObstaclePos(1e308, 1e308, 1e308, 1e308, 'periodic', 'periodic');
+    expect(Number.isFinite(ovX) && ovX >= 0 && ovX < 1).toBe(true);
+    expect(Number.isFinite(ovY) && ovY >= 0 && ovY < 1).toBe(true);
+    expect(computeDraggedObstaclePos(Number.NaN, Number.POSITIVE_INFINITY, 0.1, 0.1, 'walled', 'walled')).toEqual([
+      0.5, 0.5,
+    ]);
+  });
+});
+
+describe('formatReynoldsNumber diagnostic formatter', () => {
+  it('formats zero, negative, NaN, infinities, laminar, moderate, and high-Re numbers cleanly', async () => {
+    const { formatReynoldsNumber } = await import('../ui/pane');
+    expect(formatReynoldsNumber(0)).toBe('0');
+    expect(formatReynoldsNumber(-42)).toBe('0');
+    expect(formatReynoldsNumber(Number.NaN)).toBe('0');
+    expect(formatReynoldsNumber(Number.NEGATIVE_INFINITY)).toBe('0');
+    expect(formatReynoldsNumber(Number.POSITIVE_INFINITY)).toBe('∞');
+    expect(formatReynoldsNumber(12.34)).toBe('12.3');
+    expect(formatReynoldsNumber(1450.7)).toBe('1,451');
+    expect(formatReynoldsNumber(250000)).toBe('2.50e+5');
   });
 });

@@ -99,3 +99,24 @@ A running log of papers, blog posts, and algorithms informing this digital marbl
   - SVG vector combing pattern importer (`src/sim/svgCombing.ts`): `<g>` layers as ordered simultaneous passes, `<line>`/`<polyline>`/`<polygon>`/`<path>` (discretized Béziers & elliptical arcs) preserving start→end stroke direction, `stroke-width` → tine diameter scaling (`Tine Width Scale`), `viewBox` + Y-flip mapping, nested SVG transforms, and per-pass/per-shape `data-mode`/`data-speed` attributes.
   - Eight traditional & modern built-in marbling pattern presets (`bouquet`, `bouquet2way`, `birdwing`, `birdwing2way`, `dovetail`, `chrysanthemum`, `spiked`, `brushed`) in `src/sim/combPatterns.ts`.
   - $2\times2$ seamless tiled preview, `Reset marbling`, GPU snapshot undo stack (`src/sim/history.ts`), replayable JSON recipe export/import, and High-DPI PNG export with injected `pHYs` DPI metadata (`src/sim/pngMetadata.ts`, `src/ui/export.ts`).
+
+---
+
+## Implemented in Milestone 5
+
+### Geoffrey K. Vallis — *Atmospheric and Oceanic Fluid Dynamics* (2017) & Zonal-Mean Newtonian Jet Forcing
+- **Source:** Vallis, G. K. (2017). *Atmospheric and Oceanic Fluid Dynamics* (2nd ed., Cambridge University Press); Kelvin–Helmholtz shear-band instability and planetary zonal-band forcing.
+- **Ideas adopted:**
+  - Zonal-mean Newtonian relaxation $\bar{u}_j \leftarrow \bar{u}_j + (1 - e^{-\gamma \Delta t})(U_{\text{jet}} \sin(2\pi k y_j) - \bar{u}_j)$ (`relaxZonalRow` in `src/sim/turbulenceMath.ts`, `apply_zonal_shear_u` in `src/sim/shaders/turbulence.wgsl`) that sustains multi-band counter-flowing planetary jets without artificially damping resolved Kelvin–Helmholtz eddies $u' = u - \bar{u}_j$ and preserves exact zero divergence on periodic-X domains.
+  - Coupled with per-pigment Boussinesq buoyancy ($\mathbf{f}_b = \mathbf{g} \sum_k \rho_k h_k$) and soft Kubelka–Munk optical blending (`opticalMode: 'turbulent'`) in the `jovian-bands` workflow, while `rayleigh-taylor-plumes` isolates gravity-driven per-pigment buoyancy overturning with sharp marbling K–M optics (`src/sim/workflows.ts`).
+
+### Christopher Batty & Robert Bridson — *Accurate Viscous Free Surfaces for Buckling, Coiling, and Rotating Liquids* (SCA 2008)
+- **Source:** Batty, C., & Bridson, R. (2008). *Accurate Viscous Free Surfaces for Buckling, Coiling, and Rotating Liquids*. ACM SIGGRAPH / Eurographics Symposium on Computer Animation (SCA 2008).
+- **Ideas adopted:**
+  - Symmetric positive-definite variable-viscosity MAC discretization $\nabla \cdot (\nu(\mathbf{x}) \nabla \mathbf{u})$ using cell-centered normal conductances and 4-cell corner averages for tangential shear (`stepVariableViscosity2DRef` in `src/sim/turbulenceMath.ts`, `build_nu_field` / `diffuse_u_var` / `diffuse_v_var` in `src/sim/shaders/turbulence.wgsl`), enabling thickness-coupled rheology $\nu(\mathbf{x}) = \nu_0 + \nu_H \operatorname{clamp}(\sum_k w_k h_k, 0, 4)$ so thick paint layers resist shear more strongly than bare bath.
+
+### Controlled Sub-Grid Pigment Diffusion & Analytical Obstacles (von Kármán Vortex Streets)
+- **Source:** Standard finite-volume conservative heat equation discretization (explicit flux-form substeps + implicit Red-Black SOR with Gauss–Seidel warm-up/polish and single post-solve non-negativity projection) and NACA 4-digit closed-trailing-edge airfoil profiles (Abbott & von Doenhoff, *Theory of Wing Sections*).
+- **Ideas adopted:**
+  - Mass-conserving 8-channel sub-grid pigment diffusion $D \nabla^2 h_k$ with zero-flux Neumann wall/obstacle boundaries (`computeInkDiffusionPlan` / `stepInkDiffusion2DRef` in `src/sim/turbulenceMath.ts`, `ink_diffuse_explicit` / `ink_diffuse_rb` / `ink_clamp_nonneg` in `src/sim/shaders/turbulence.wgsl`) transitioning smoothly between crisp immiscible marbling ($D = 0$) and soft atmospheric Jovian cloud blending ($D > 0$).
+  - Interactive draggable parametric analytical SDF obstacles (cylinder, ellipse, NACA airfoil with live aspect/angle controls and 1-connected/unsealed topology enforcement) plus ambient inflow/outflow wind for live von Kármán vortex shedding (`src/sim/obstacles.ts`, `src/sim/engine.ts`, `src/ui/viewport.ts`, `src/sim/workflows.ts`).

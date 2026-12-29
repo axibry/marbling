@@ -35,6 +35,7 @@ import {
 import { SeededRng } from './prng';
 import {
   cloneObstacles,
+  computeDraggedObstaclePos,
   diagnoseDomainTopology,
   findObstacleAtPoint,
   getPresetObstacles,
@@ -153,15 +154,25 @@ export class SimulationEngine {
   private pendingInteractiveOps: Array<
     | { kind: 'op'; op: RecipeOp; autoPigmentCursor?: number }
     | { kind: 'undo-checkpoint'; autoPigmentCursor?: number }
-    | { kind: 'try-add-obstacle'; obstacle: ParametricObstacle }
+    | {
+        kind: 'obstacle-pointer-down';
+        sessionId: number;
+        x: number;
+        y: number;
+        fallbackObstacle: ParametricObstacle;
+        hitMargin: number;
+      }
     | { kind: 'remove-obstacle-at'; x: number; y: number }
-    | { kind: 'drag-obstacle-move'; index: number; x: number; y: number }
-    | { kind: 'drag-obstacle-end' }
+    | { kind: 'drag-obstacle-move'; sessionId: number; dx: number; dy: number }
+    | { kind: 'drag-obstacle-end'; sessionId: number }
   > = [];
   private interactiveFlushActive = false;
   private interactiveRenderDirty = false;
   private pendingVelWindowReset = false;
   private suspendUndoReset = false;
+  private dragObstacleSessionId = 0;
+  private dragObstacleTargetIndex = -1;
+  private dragObstacleOrigin: [number, number] = [0.5, 0.5];
   private dragObstacleActive = false;
   private dragObstacleUndoPushed = false;
   private destroyed = false;
@@ -351,40 +362,68 @@ export class SimulationEngine {
         } else if (item.kind === 'undo-checkpoint') {
           await flushOpBatch();
           this.pushUndoSnapshotUnlocked('canvas', item.autoPigmentCursor);
-        } else if (item.kind === 'try-add-obstacle') {
+        } else if (item.kind === 'obstacle-pointer-down') {
           await flushOpBatch();
-          const reason = this.diagnoseAddObstacle(item.obstacle);
-          if (reason !== null) {
-            this.emitNotice(reason);
+          this.clearDragObstacleSession();
+          const hitIdx = findObstacleAtPoint(
+            this.obstacles,
+            item.x,
+            item.y,
+            this.config.bcX,
+            this.config.bcY,
+            item.hitMargin,
+          );
+          if (hitIdx >= 0) {
+            const obs = this.obstacles[hitIdx];
+            this.dragObstacleSessionId = item.sessionId;
+            this.dragObstacleTargetIndex = hitIdx;
+            this.dragObstacleOrigin = [obs.x, obs.y];
           } else {
-            this.pushUndoSnapshotUnlocked('canvas');
-            await this.applyOpUnlocked({ type: 'add-obstacle', obstacle: item.obstacle }, true);
+            const reason = this.diagnoseAddObstacle(item.fallbackObstacle);
+            if (reason !== null) {
+              this.emitNotice(reason);
+            } else {
+              this.pushUndoSnapshotUnlocked('canvas');
+              await this.applyOpUnlocked(
+                { type: 'add-obstacle', obstacle: item.fallbackObstacle },
+                true,
+              );
+            }
           }
         } else if (item.kind === 'drag-obstacle-move') {
           await flushOpBatch();
-          // Coalesce consecutive drag moves targeting the same obstacle so GPU reprojection never falls behind
+          // Coalesce consecutive drag moves targeting the same session so GPU reprojection never falls behind
           let moveItem = item;
           while (
             idx + 1 < items.length &&
             items[idx + 1].kind === 'drag-obstacle-move' &&
-            (items[idx + 1] as { kind: 'drag-obstacle-move'; index: number }).index === moveItem.index
+            (items[idx + 1] as { kind: 'drag-obstacle-move'; sessionId: number }).sessionId ===
+              moveItem.sessionId
           ) {
             idx++;
             moveItem = items[idx] as typeof item;
           }
-          const obsIdx = moveItem.index;
+          const obsIdx = this.dragObstacleTargetIndex;
           if (
-            Number.isInteger(obsIdx) &&
+            this.dragObstacleSessionId === moveItem.sessionId &&
             obsIdx >= 0 &&
             obsIdx < this.obstacles.length &&
-            Number.isFinite(moveItem.x) &&
-            Number.isFinite(moveItem.y)
+            Number.isFinite(moveItem.dx) &&
+            Number.isFinite(moveItem.dy)
           ) {
+            const [nx, ny] = computeDraggedObstaclePos(
+              this.dragObstacleOrigin[0],
+              this.dragObstacleOrigin[1],
+              moveItem.dx,
+              moveItem.dy,
+              this.config.bcX,
+              this.config.bcY,
+            );
             const nextList = cloneObstacles(this.obstacles);
             nextList[obsIdx] = normalizeObstacle({
               ...nextList[obsIdx],
-              x: moveItem.x,
-              y: moveItem.y,
+              x: nx,
+              y: ny,
             });
             const n = this.grid.n;
             const cand = new Float32Array(n * n);
@@ -419,10 +458,12 @@ export class SimulationEngine {
           }
         } else if (item.kind === 'drag-obstacle-end') {
           await flushOpBatch();
-          this.dragObstacleActive = false;
-          this.dragObstacleUndoPushed = false;
+          if (this.dragObstacleSessionId === item.sessionId) {
+            this.clearDragObstacleSession();
+          }
         } else {
           await flushOpBatch();
+          this.clearDragObstacleSession();
           const hitIdx = findObstacleAtPoint(
             this.obstacles,
             item.x,
@@ -450,6 +491,24 @@ export class SimulationEngine {
     }
     this.interactiveRenderDirty = true;
     return true;
+  }
+
+  private clearDragObstacleSession(): void {
+    this.dragObstacleSessionId = 0;
+    this.dragObstacleTargetIndex = -1;
+    this.dragObstacleActive = false;
+    this.dragObstacleUndoPushed = false;
+  }
+
+  /** Returns whether the given interactive obstacle drag session is still active or pending start. */
+  isDragObstacleSessionActive(sessionId: number): boolean {
+    if (!Number.isInteger(sessionId) || sessionId <= 0) return false;
+    if (this.dragObstacleSessionId === sessionId && this.dragObstacleTargetIndex >= 0) {
+      return true;
+    }
+    return this.pendingInteractiveOps.some(
+      (item) => item.kind === 'obstacle-pointer-down' && item.sessionId === sessionId,
+    );
   }
 
   private scheduleInteractiveFlush(): void {
@@ -489,37 +548,60 @@ export class SimulationEngine {
   }
 
   /**
-   * Queues an interactive obstacle placement whose domain-connectivity & MAX_OBSTACLES check
-   * runs atomically inside the exclusive lock against live `this.obstacles` in strict FIFO order.
+   * Queues an interactive obstacle pointerdown whose hit-test (drag existing) vs placement
+   * (domain-connectivity & MAX_OBSTACLES check) runs atomically inside the exclusive lock
+   * against live `this.obstacles` in strict FIFO order.
    */
-  enqueueInteractiveAddObstacle(obstacle: ParametricObstacle): void {
-    if (this.destroyed) return;
-    this.pendingInteractiveOps.push({ kind: 'try-add-obstacle', obstacle: { ...obstacle } });
-    this.scheduleInteractiveFlush();
-  }
-
-  /**
-   * Queues an interactive obstacle drag update; consecutive moves are coalesced inside the lock,
-   * domain topology is validated before mutating, and the entire drag pushes a single undo checkpoint.
-   */
-  enqueueInteractiveDragObstacleMove(index: number, x: number, y: number): void {
+  enqueueInteractiveObstaclePointerDown(
+    sessionId: number,
+    x: number,
+    y: number,
+    fallbackObstacle: ParametricObstacle,
+    hitMargin = 0.015,
+  ): void {
     if (
       this.destroyed ||
-      !Number.isInteger(index) ||
-      index < 0 ||
+      !Number.isInteger(sessionId) ||
+      sessionId <= 0 ||
       !Number.isFinite(x) ||
       !Number.isFinite(y)
     ) {
       return;
     }
-    this.pendingInteractiveOps.push({ kind: 'drag-obstacle-move', index, x, y });
+    this.pendingInteractiveOps.push({
+      kind: 'obstacle-pointer-down',
+      sessionId,
+      x,
+      y,
+      fallbackObstacle: { ...fallbackObstacle },
+      hitMargin,
+    });
     this.scheduleInteractiveFlush();
   }
 
-  /** Ends an active interactive obstacle drag sequence so the next drag starts a fresh undo step. */
-  enqueueInteractiveDragObstacleEnd(): void {
-    if (this.destroyed) return;
-    this.pendingInteractiveOps.push({ kind: 'drag-obstacle-end' });
+  /**
+   * Queues an interactive obstacle drag delta for `sessionId`; consecutive moves are coalesced
+   * inside the lock, domain topology is validated before mutating, and the entire drag pushes
+   * a single undo checkpoint.
+   */
+  enqueueInteractiveDragObstacleMove(sessionId: number, dx: number, dy: number): void {
+    if (
+      this.destroyed ||
+      !Number.isInteger(sessionId) ||
+      sessionId <= 0 ||
+      !Number.isFinite(dx) ||
+      !Number.isFinite(dy)
+    ) {
+      return;
+    }
+    this.pendingInteractiveOps.push({ kind: 'drag-obstacle-move', sessionId, dx, dy });
+    this.scheduleInteractiveFlush();
+  }
+
+  /** Ends an active interactive obstacle drag session so the next drag starts a fresh undo step. */
+  enqueueInteractiveDragObstacleEnd(sessionId: number): void {
+    if (this.destroyed || !Number.isInteger(sessionId) || sessionId <= 0) return;
+    this.pendingInteractiveOps.push({ kind: 'drag-obstacle-end', sessionId });
     this.scheduleInteractiveFlush();
   }
 
@@ -989,8 +1071,7 @@ export class SimulationEngine {
 
         this.encodePostStateRestore(encoder, bcDiffersFromSnap || inflowDiffersFromSnap);
         this.pendingVelWindowReset = false;
-        this.dragObstacleActive = false;
-        this.dragObstacleUndoPushed = false;
+        this.clearDragObstacleSession();
         this.gpu.device.queue.submit([encoder.finish()]);
         submitted = true;
 
@@ -1183,8 +1264,7 @@ export class SimulationEngine {
           );
           this.obstacles = pruned.obstacles;
           this.solidCount = pruned.solidCount;
-          this.dragObstacleActive = false;
-          this.dragObstacleUndoPushed = false;
+          this.clearDragObstacleSession();
           this.grid.solid.write(this.solidCpu);
           this.solver.markSolidDirty();
         }
@@ -1546,8 +1626,7 @@ export class SimulationEngine {
       this.emitConfig();
       throw err;
     } finally {
-      this.dragObstacleActive = false;
-      this.dragObstacleUndoPushed = false;
+      this.clearDragObstacleSession();
       const destroyBackups = () => {
         backupDye.destroy();
         backupU.destroy();
@@ -1574,8 +1653,7 @@ export class SimulationEngine {
 
     this.config.preset = name;
     this.pendingVelWindowReset = false;
-    this.dragObstacleActive = false;
-    this.dragObstacleUndoPushed = false;
+    this.clearDragObstacleSession();
     this.autoPigmentCursor = 0;
     this.paletteSeedCounter = 1;
     this.stoneSeedCounter = 1;
@@ -2800,8 +2878,7 @@ export class SimulationEngine {
       case 'add-obstacle': {
         const norm = normalizeObstacle(op.obstacle);
         this.applyObstaclesUnlocked([...this.obstacles, norm], pushUndo);
-        this.dragObstacleActive = false;
-        this.dragObstacleUndoPushed = false;
+        this.clearDragObstacleSession();
         loggedOverride = { type: 'add-obstacle', obstacle: norm };
         break;
       }
@@ -2809,16 +2886,14 @@ export class SimulationEngine {
       case 'set-obstacles': {
         const normList = cloneObstacles(op.obstacles);
         this.applyObstaclesUnlocked(normList, pushUndo);
-        this.dragObstacleActive = false;
-        this.dragObstacleUndoPushed = false;
+        this.clearDragObstacleSession();
         loggedOverride = { type: 'set-obstacles', obstacles: normList };
         break;
       }
 
       case 'clear-obstacles': {
         this.applyObstaclesUnlocked([], pushUndo && this.obstacles.length > 0);
-        this.dragObstacleActive = false;
-        this.dragObstacleUndoPushed = false;
+        this.clearDragObstacleSession();
         break;
       }
 
@@ -2979,8 +3054,7 @@ export class SimulationEngine {
         throw err;
       } finally {
         this.suspendUndoReset = false;
-        this.dragObstacleActive = false;
-        this.dragObstacleUndoPushed = false;
+        this.clearDragObstacleSession();
         const destroyBackups = () => {
           backupDye.destroy();
           backupU.destroy();

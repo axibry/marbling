@@ -299,7 +299,7 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   stirStrength: 1.6,
   obstacleShape: 'circle',
   obstacleAngle: 0,
-  obstacleAspect: 0.45,
+  obstacleAspect: 0.5,
   paperColor: '#f4efe6',
   numColors: 5,
   activePigment: -1,
