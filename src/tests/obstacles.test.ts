@@ -2,12 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_AIRFOIL_ASPECT,
   DEFAULT_ELLIPSE_ASPECT,
+  buildAirfoilSvgPath,
   cloneObstacles,
+  diagnoseDomainTopology,
+  distanceToObstacle,
   findObstacleAtPoint,
   getPresetObstacles,
   hasFluidNearPoint,
   isDomainConnectedAndUnsealed,
   isPointInsideObstacle,
+  nacaHalfThickness,
   normalizeObstacle,
   pruneObstaclesForDomain,
   rasterizeObstacles,
@@ -283,5 +287,156 @@ describe('parametric analytical obstacles & domain topology invariant', () => {
     rasterizeObstacles([{ shape: 'circle', x: 0.5, y: 0.5, radius: 0.2 }], solid, n, 'walled', 'walled');
     expect(hasFluidNearPoint(solid, n, 0.5, 0.5, 0.06, 'walled', 'walled')).toBe(false);
     expect(hasFluidNearPoint(solid, n, 0.15, 0.5, 0.06, 'walled', 'walled')).toBe(true);
+  });
+
+  it('measures removal margin from exact shape outlines for thin ellipses and airfoils, and builds valid SVG paths', () => {
+    // 1. Flat airfoil (radius = 0.15, aspect = 0.24) at (0.5, 0.5): (0.5, 0.64) is well above foil in open fluid
+    const foil: ParametricObstacle = {
+      shape: 'airfoil',
+      x: 0.5,
+      y: 0.5,
+      radius: 0.15,
+      aspect: 0.24,
+      angle: 0,
+    };
+    const openDist = distanceToObstacle(0.5, 0.64, foil, false, false);
+    expect(openDist).toBeGreaterThan(0.1);
+    expect(findObstacleAtPoint([foil], 0.5, 0.64, 'walled', 'walled')).toBe(-1);
+
+    // Just outside upper surface (halfThick at u=0.5 is ~0.0318 -> outline at y=0.5318, click at 0.55 is ~0.018 away)
+    const nearDist = distanceToObstacle(0.5, 0.55, foil, false, false);
+    expect(nearDist).toBeGreaterThan(0.01);
+    expect(nearDist).toBeLessThan(0.025);
+    expect(findObstacleAtPoint([foil], 0.5, 0.55, 'walled', 'walled')).toBe(0);
+    // Just past trailing edge (x = 0.65 -> click at 0.665 is 0.015 away)
+    expect(distanceToObstacle(0.665, 0.5, foil, false, false)).toBeCloseTo(0.015, 3);
+    expect(findObstacleAtPoint([foil], 0.665, 0.5, 'walled', 'walled')).toBe(0);
+    // Inside airfoil returns exact 0
+    expect(distanceToObstacle(0.45, 0.5, foil, false, false)).toBe(0);
+
+    // 2. Rotated ellipse exterior distance matches dense brute-force boundary sampling to < 1e-5
+    const rotEllipse: ParametricObstacle = {
+      shape: 'ellipse',
+      x: 0.5,
+      y: 0.5,
+      radius: 0.16,
+      aspect: 0.2,
+      angle: Math.PI / 3,
+    };
+    const testPts: Array<[number, number]> = [
+      [0.62, 0.52],
+      [0.42, 0.7],
+      [0.5, 0.5 + 0.032], // near minor side
+      [0.35, 0.35],
+    ];
+    for (const [tx, ty] of testPts) {
+      const analytic = distanceToObstacle(tx, ty, rotEllipse, false, false);
+      const inside = isPointInsideObstacle(tx, ty, rotEllipse, false, false);
+      if (inside) {
+        expect(analytic).toBe(0);
+      } else {
+        let minSample = Infinity;
+        const a = rotEllipse.radius;
+        const b = rotEllipse.radius * rotEllipse.aspect!;
+        const c = Math.cos(rotEllipse.angle!);
+        const s = Math.sin(rotEllipse.angle!);
+        for (let k = 0; k < 4096; k++) {
+          const theta = (2 * Math.PI * k) / 4096;
+          const ex = a * Math.cos(theta);
+          const ey = b * Math.sin(theta);
+          const wx = rotEllipse.x + c * ex - s * ey;
+          const wy = rotEllipse.y + s * ex + c * ey;
+          const d = Math.hypot(tx - wx, ty - wy);
+          if (d < minSample) minSample = d;
+        }
+        expect(Math.abs(analytic - minSample)).toBeLessThan(2e-5);
+      }
+    }
+
+    // Vertical thin ellipse rejects click in open fluid to its side, accepts click right outside its edge
+    const vertEllipse: ParametricObstacle = {
+      shape: 'ellipse',
+      x: 0.5,
+      y: 0.5,
+      radius: 0.15,
+      aspect: 0.2,
+      angle: Math.PI / 2,
+    };
+    expect(distanceToObstacle(0.62, 0.5, vertEllipse, false, false)).toBeCloseTo(0.09, 5);
+    expect(findObstacleAtPoint([vertEllipse], 0.62, 0.5, 'walled', 'walled')).toBe(-1);
+    expect(distanceToObstacle(0.545, 0.5, vertEllipse, false, false)).toBeCloseTo(0.015, 5);
+    expect(findObstacleAtPoint([vertEllipse], 0.545, 0.5, 'walled', 'walled')).toBe(0);
+
+    // 3. Airfoil SVG path starts at leading edge (-1, 0), hits trailing edge (1, 0), and matches nacaHalfThickness
+    const svgPath = buildAirfoilSvgPath(DEFAULT_AIRFOIL_ASPECT, 24);
+    expect(svgPath.startsWith('M -1 0 ')).toBe(true);
+    expect(svgPath).toContain('L 1 0 ');
+    expect(svgPath.endsWith(' Z')).toBe(true);
+    const coords = [...svgPath.matchAll(/[ML]\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/g)].map((m) => [
+      Number(m[1]),
+      Number(m[2]),
+    ]);
+    const maxAbsY = Math.max(...coords.map(([, y]) => Math.abs(y)));
+    const expectedPeak = nacaHalfThickness(0.3, 2, DEFAULT_AIRFOIL_ASPECT);
+    expect(Math.abs(maxAbsY - expectedPeak)).toBeLessThan(0.005);
+
+    // 3b. Rotated airfoil outline distance matches dense boundary sampling, periodic seam thin-shape hit, and tie-breaking
+    const rotFoil: ParametricObstacle = {
+      shape: 'airfoil',
+      x: 0.5,
+      y: 0.5,
+      radius: 0.15,
+      aspect: 0.24,
+      angle: Math.PI / 4,
+    };
+    const rotPt: [number, number] = [0.42, 0.62];
+    const rotAnalytic = distanceToObstacle(rotPt[0], rotPt[1], rotFoil, false, false);
+    let rotMinSample = Infinity;
+    const rc = Math.cos(rotFoil.angle!);
+    const rs = Math.sin(rotFoil.angle!);
+    for (let k = 0; k <= 2048; k++) {
+      const u = k / 2048;
+      const lx = -rotFoil.radius + 2 * rotFoil.radius * u;
+      const hy = nacaHalfThickness(u, 2 * rotFoil.radius, rotFoil.aspect!);
+      for (const sgn of [-1, 1]) {
+        const wx = rotFoil.x + rc * lx - rs * (sgn * hy);
+        const wy = rotFoil.y + rs * lx + rc * (sgn * hy);
+        const d = Math.hypot(rotPt[0] - wx, rotPt[1] - wy);
+        if (d < rotMinSample) rotMinSample = d;
+      }
+    }
+    expect(Math.abs(rotAnalytic - rotMinSample)).toBeLessThan(1e-3);
+
+    // Thin airfoil straddling periodic X seam: click near wrapped outline hits, open fluid misses
+    const seamFoil: ParametricObstacle = {
+      shape: 'airfoil',
+      x: 0.02,
+      y: 0.5,
+      radius: 0.12,
+      aspect: 0.24,
+      angle: 0,
+    };
+    expect(findObstacleAtPoint([seamFoil], 0.96, 0.535, 'periodic', 'walled')).toBe(0);
+    expect(findObstacleAtPoint([seamFoil], 0.96, 0.62, 'periodic', 'walled')).toBe(-1);
+
+    // Equidistant outline tie-breaking prefers topmost (higher index) obstacle
+    const tiePair: ParametricObstacle[] = [
+      { shape: 'circle', x: 0.4, y: 0.5, radius: 0.08 },
+      { shape: 'circle', x: 0.6, y: 0.5, radius: 0.08 },
+    ];
+    expect(findObstacleAtPoint(tiePair, 0.5, 0.5, 'walled', 'walled', 0.03)).toBe(1);
+
+    // 4. diagnoseDomainTopology distinguishes ok, empty, sealed-edge, and disconnected
+    const n = 32;
+    const solid = new Float32Array(n * n);
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'walled')).toBe('ok');
+    solid.fill(1);
+    expect(diagnoseDomainTopology(solid, n, 'periodic', 'periodic')).toBe('empty');
+    solid.fill(0);
+    for (let j = 0; j < n; j++) solid[j * n] = 1; // seal inflow edge i = 0
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'walled')).toBe('sealed-edge');
+    solid.fill(0);
+    for (let j = 0; j < n; j++) solid[j * n + 16] = 1; // vertical wall splitting tray into 2 pockets
+    expect(diagnoseDomainTopology(solid, n, 'walled', 'walled')).toBe('disconnected');
   });
 });

@@ -1,6 +1,12 @@
 import type { SimulationEngine } from '../sim/engine';
 import { computeEffectiveDropParams } from '../sim/dropMath';
-import { OBSTACLE_RADIUS_MAX, OBSTACLE_RADIUS_MIN } from '../sim/obstacles';
+import {
+  DEFAULT_AIRFOIL_ASPECT,
+  DEFAULT_ELLIPSE_ASPECT,
+  OBSTACLE_RADIUS_MAX,
+  OBSTACLE_RADIUS_MIN,
+  buildAirfoilSvgPath,
+} from '../sim/obstacles';
 import {
   type BoundaryMode,
   type ParametricObstacle,
@@ -135,6 +141,7 @@ export class CanvasViewport {
   private readonly viewportEl: HTMLElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly cursorRing: HTMLElement;
+  private readonly cursorAirfoilSvg: SVGSVGElement;
   private readonly engine: SimulationEngine;
   private readonly resizeObserver: ResizeObserver | null;
 
@@ -166,6 +173,8 @@ export class CanvasViewport {
     this.canvas = canvas;
     this.cursorRing = cursorRing;
     this.engine = engine;
+    this.cursorAirfoilSvg = this.createAirfoilPreviewSvg();
+    this.cursorRing.replaceChildren(this.cursorAirfoilSvg);
 
     this.resize();
     window.addEventListener('resize', () => this.resize());
@@ -180,6 +189,33 @@ export class CanvasViewport {
       this.resizeObserver = null;
     }
     this.bindEvents();
+  }
+
+  private createAirfoilPreviewSvg(): SVGSVGElement {
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNs, 'svg');
+    svg.setAttribute('class', 'cursor-shape-svg');
+    svg.setAttribute('viewBox', '-1 -1 2 2');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.style.display = 'none';
+
+    const d = buildAirfoilSvgPath(DEFAULT_AIRFOIL_ASPECT);
+    const shadow = document.createElementNS(svgNs, 'path');
+    shadow.setAttribute('d', d);
+    shadow.setAttribute('fill', 'none');
+    shadow.setAttribute('stroke', 'rgba(0, 0, 0, 0.65)');
+    shadow.setAttribute('stroke-width', '3');
+    shadow.setAttribute('vector-effect', 'non-scaling-stroke');
+
+    const outline = document.createElementNS(svgNs, 'path');
+    outline.setAttribute('d', d);
+    outline.setAttribute('fill', 'none');
+    outline.setAttribute('stroke', 'rgba(255, 255, 255, 0.8)');
+    outline.setAttribute('stroke-width', '1.5');
+    outline.setAttribute('vector-effect', 'non-scaling-stroke');
+
+    svg.append(shadow, outline);
+    return svg;
   }
 
   setTool(tool: ToolMode): void {
@@ -255,6 +291,12 @@ export class CanvasViewport {
     const tileScale = cfg.tiledPreview ? 2.0 : 1.0;
 
     let trayRadius: number;
+    let aspectY = 1.0;
+    let rotationDeg = 0;
+    let useAirfoilSvg = false;
+    let borderColor = 'rgba(255, 255, 255, 0.72)';
+    let borderStyle = 'solid';
+
     if (this.tool === 'drop' || this.tool === 'suminagashi') {
       const slot = this.engine.peekNextDropPigment();
       const pig = cfg.pigments[slot];
@@ -267,8 +309,8 @@ export class CanvasViewport {
         surf,
       );
       trayRadius = this.tool === 'suminagashi' ? eff.radius * 1.45 : eff.radius;
-      this.cursorRing.style.borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.85)';
-      this.cursorRing.style.borderStyle = this.tool === 'suminagashi' ? 'dashed' : 'solid';
+      borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.85)';
+      borderStyle = this.tool === 'suminagashi' ? 'dashed' : 'solid';
     } else if (this.tool === 'dye') {
       const slot =
         this.isDrawing && this.strokeTool === 'dye'
@@ -276,27 +318,41 @@ export class CanvasViewport {
           : this.engine.peekNextDropPigment();
       const pig = cfg.pigments[slot];
       trayRadius = cfg.brushRadius;
-      this.cursorRing.style.borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.72)';
-      this.cursorRing.style.borderStyle = 'solid';
+      borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.72)';
     } else if (this.tool === 'obstacle') {
       trayRadius = Math.max(
         OBSTACLE_RADIUS_MIN,
         Math.min(OBSTACLE_RADIUS_MAX, cfg.brushRadius * 0.75),
       );
-      this.cursorRing.style.borderColor = 'rgba(255, 255, 255, 0.72)';
-      this.cursorRing.style.borderStyle = 'solid';
+      if (cfg.obstacleShape === 'ellipse') {
+        aspectY = DEFAULT_ELLIPSE_ASPECT;
+        // Negate angle because fluid +Y is upward while CSS rotate() is clockwise (+Y downward)
+        rotationDeg = -cfg.obstacleAngle;
+      } else if (cfg.obstacleShape === 'airfoil') {
+        useAirfoilSvg = true;
+        rotationDeg = -cfg.obstacleAngle;
+      }
     } else {
       trayRadius = cfg.brushRadius;
-      this.cursorRing.style.borderColor = 'rgba(255, 255, 255, 0.72)';
-      this.cursorRing.style.borderStyle = 'solid';
     }
 
     const radiusPx = (trayRadius / tileScale) * rect.width;
+    const widthPx = Math.max(8, radiusPx * 2);
+    const heightPx = useAirfoilSvg ? widthPx : Math.max(6, radiusPx * 2 * aspectY);
+
+    this.cursorRing.classList.toggle('cursor-ring--svg', useAirfoilSvg);
+    this.cursorRing.style.borderColor = useAirfoilSvg ? '' : borderColor;
+    this.cursorRing.style.borderStyle = useAirfoilSvg ? '' : borderStyle;
+    this.cursorAirfoilSvg.style.display = useAirfoilSvg ? 'block' : 'none';
     this.cursorRing.style.display = 'block';
     this.cursorRing.style.left = `${clientX}px`;
     this.cursorRing.style.top = `${clientY}px`;
-    this.cursorRing.style.width = `${Math.max(8, radiusPx * 2)}px`;
-    this.cursorRing.style.height = `${Math.max(8, radiusPx * 2)}px`;
+    this.cursorRing.style.width = `${widthPx}px`;
+    this.cursorRing.style.height = `${heightPx}px`;
+    this.cursorRing.style.transform =
+      rotationDeg !== 0
+        ? `translate(-50%, -50%) rotate(${rotationDeg}deg)`
+        : 'translate(-50%, -50%)';
   }
 
   private resetInputState(): void {

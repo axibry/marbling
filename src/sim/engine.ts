@@ -22,6 +22,7 @@ import {
 import { SeededRng } from './prng';
 import {
   cloneObstacles,
+  diagnoseDomainTopology,
   findObstacleAtPoint,
   getPresetObstacles,
   hasFluidNearPoint,
@@ -121,6 +122,7 @@ export class SimulationEngine {
   private paused = false;
   private readonly recipeLog = new RecipeLog();
   private configListeners = new Set<(cfg: SimConfig) => void>();
+  private noticeListeners = new Set<(message: string) => void>();
 
   private exclusiveChain: Promise<void> = Promise.resolve();
   private busyCount = 0;
@@ -297,7 +299,10 @@ export class SimulationEngine {
           opBatch.push(item.op);
         } else if (item.kind === 'try-add-obstacle') {
           await flushOpBatch();
-          if (this.canAddObstacle(item.obstacle)) {
+          const reason = this.diagnoseAddObstacle(item.obstacle);
+          if (reason !== null) {
+            this.emitNotice(reason);
+          } else {
             await this.applyOpUnlocked({ type: 'add-obstacle', obstacle: item.obstacle }, true);
           }
         } else {
@@ -314,7 +319,7 @@ export class SimulationEngine {
             try {
               await this.applyOpUnlocked({ type: 'set-obstacles', obstacles: remaining }, true);
             } catch {
-              // Ignore removal that would expose an isolated fluid pocket
+              this.emitNotice('Cannot remove obstacle: would expose a trapped pocket of fluid.');
             }
           }
         }
@@ -400,20 +405,38 @@ export class SimulationEngine {
     return () => this.configListeners.delete(listener);
   }
 
+  /**
+   * Subscribes to non-fatal user-facing notices (such as refused interactive obstacle edits).
+   * Passing an empty string clears any active notice in the UI.
+   */
+  onNotice(listener: (message: string) => void): () => void {
+    this.noticeListeners.add(listener);
+    return () => this.noticeListeners.delete(listener);
+  }
+
+  private emitNotice(message: string): void {
+    for (const listener of this.noticeListeners) {
+      listener(message);
+    }
+  }
+
   getObstacles(): ParametricObstacle[] {
     return cloneObstacles(this.obstacles);
   }
 
   /**
-   * Synchronously checks whether adding `obstacle` respects `MAX_OBSTACLES` and keeps the
-   * fluid domain 1-connected and unsealed (used by interactive Obstacle clicks).
+   * Returns a human-readable refusal reason if adding `obstacle` would exceed `MAX_OBSTACLES`,
+   * fail validation, seal an inflow/outflow edge, or trap a disconnected pocket of fluid;
+   * returns `null` when placement is allowed.
    */
-  canAddObstacle(obstacle: ParametricObstacle): boolean {
-    if (this.obstacles.length >= MAX_OBSTACLES) return false;
+  diagnoseAddObstacle(obstacle: ParametricObstacle): string | null {
+    if (this.obstacles.length >= MAX_OBSTACLES) {
+      return `Obstacle limit reached (max ${MAX_OBSTACLES}). Right-click or Alt-click an obstacle to remove it.`;
+    }
     try {
       validateObstacle(obstacle, 'obstacle');
-    } catch {
-      return false;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
     }
     const n = this.grid.n;
     const candidate = new Float32Array(n * n);
@@ -424,7 +447,19 @@ export class SimulationEngine {
       this.config.bcX,
       this.config.bcY,
     );
-    return isDomainConnectedAndUnsealed(candidate, n, this.config.bcX, this.config.bcY);
+    const status = diagnoseDomainTopology(candidate, n, this.config.bcX, this.config.bcY);
+    if (status === 'ok') return null;
+    if (status === 'empty') return 'Obstacle blocked: no open fluid would remain.';
+    if (status === 'sealed-edge') return 'Obstacle blocked: would seal an inflow or outflow edge.';
+    return 'Obstacle blocked: would trap a pocket of fluid.';
+  }
+
+  /**
+   * Synchronously checks whether adding `obstacle` respects `MAX_OBSTACLES` and keeps the
+   * fluid domain 1-connected and unsealed (used by interactive Obstacle clicks).
+   */
+  canAddObstacle(obstacle: ParametricObstacle): boolean {
+    return this.diagnoseAddObstacle(obstacle) === null;
   }
 
   private markStateDirty(): void {
@@ -964,6 +999,7 @@ export class SimulationEngine {
     if (record) {
       this.recipeLog.resetFromPreset(this.config, name);
     }
+    this.emitNotice('');
     this.emitConfig();
   }
 
@@ -1502,6 +1538,7 @@ export class SimulationEngine {
     this.flowMap.resetInkMaps(encoder, true, false);
     this.pendingVelWindowReset = false;
     this.gpu.device.queue.submit([encoder.finish()]);
+    this.emitNotice('');
   }
 
   async applyOp(op: RecipeOp, record = true): Promise<void> {
@@ -1589,8 +1626,8 @@ export class SimulationEngine {
       ) {
         try {
           await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette);
-        } catch {
-          // Ignore interactive clicks that would exceed MAX_OBSTACLES or seal the domain
+        } catch (err) {
+          this.emitNotice(err instanceof Error ? err.message : String(err));
         }
       } else {
         await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette);

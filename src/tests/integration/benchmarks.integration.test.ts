@@ -696,6 +696,173 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
       expect(afterRemove.solidCells).toBe(0);
       expect(afterRemove.hasSetObstacles).toBe(true);
 
+      // Pause for deterministic cursor preview, outline-margin removal, and refusal feedback checks
+      await sharedPage.evaluate(() => window.__marbling!.pause());
+
+      // 1. Obstacle cursor preview matches shape aspect & fluid-CCW angle (circle, ellipse, airfoil) and resets for Stir
+      const readCursorState = () =>
+        sharedPage.evaluate(() => {
+          const ring = document.getElementById('cursor-ring')!;
+          const svg = ring.querySelector<SVGSVGElement>('svg.cursor-shape-svg');
+          const path = svg?.querySelector('path');
+          const cs = getComputedStyle(ring);
+          return {
+            display: ring.style.display,
+            width: parseFloat(ring.style.width),
+            height: parseFloat(ring.style.height),
+            transform: ring.style.transform,
+            borderTopStyle: cs.borderTopStyle,
+            borderTopWidth: cs.borderTopWidth,
+            isSvgMode: ring.classList.contains('cursor-ring--svg'),
+            svgDisplay: svg ? svg.style.display : null,
+            pathD: path?.getAttribute('d') ?? '',
+          };
+        });
+
+      const center = pt(0.5, 0.5);
+      await sharedPage.evaluate(() =>
+        window.__marbling!.setConfig({ brushRadius: 0.12, obstacleShape: 'circle', obstacleAngle: 0 }),
+      );
+      await sharedPage.mouse.move(center[0], center[1]);
+      const circleCur = await readCursorState();
+      expect(circleCur.display).toBe('block');
+      expect(circleCur.isSvgMode).toBe(false);
+      expect(circleCur.svgDisplay).toBe('none');
+      expect(circleCur.borderTopStyle).toBe('solid');
+      expect(Math.abs(circleCur.height / circleCur.width - 1.0)).toBeLessThan(0.05);
+      expect(circleCur.transform).not.toContain('rotate(');
+
+      await sharedPage.evaluate(() =>
+        window.__marbling!.setConfig({ obstacleShape: 'ellipse', obstacleAngle: 30 }),
+      );
+      const ellipseCur = await readCursorState();
+      expect(ellipseCur.isSvgMode).toBe(false);
+      expect(ellipseCur.svgDisplay).toBe('none');
+      expect(ellipseCur.borderTopStyle).toBe('solid');
+      expect(Math.abs(ellipseCur.height / ellipseCur.width - 0.5)).toBeLessThan(0.05);
+      expect(ellipseCur.transform).toContain('rotate(-30deg)');
+
+      await sharedPage.evaluate(() =>
+        window.__marbling!.setConfig({ obstacleShape: 'airfoil', obstacleAngle: 25 }),
+      );
+      const airfoilCur = await readCursorState();
+      expect(airfoilCur.isSvgMode).toBe(true);
+      expect(airfoilCur.svgDisplay).toBe('block');
+      expect(airfoilCur.borderTopStyle).toBe('none');
+      expect(airfoilCur.borderTopWidth).toBe('0px');
+      expect(airfoilCur.pathD.startsWith('M ')).toBe(true);
+      expect(airfoilCur.pathD.endsWith('Z')).toBe(true);
+      expect(airfoilCur.transform).toContain('rotate(-25deg)');
+
+      await sharedPage.click('[data-tool-id="stir"]');
+      await sharedPage.mouse.move(center[0], center[1]);
+      const stirCur = await readCursorState();
+      expect(stirCur.display).toBe('block');
+      expect(stirCur.isSvgMode).toBe(false);
+      expect(stirCur.svgDisplay).toBe('none');
+      expect(stirCur.borderTopStyle).toBe('solid');
+      expect(Math.abs(stirCur.height / stirCur.width - 1.0)).toBeLessThan(0.05);
+      expect(stirCur.transform).not.toContain('rotate(');
+
+      // 2. Right-click removal on a thin airfoil measures margin from the airfoil outline, not bounding circle
+      await sharedPage.click('[data-tool-id="obstacle"]');
+      await sharedPage.evaluate(async () => {
+        await window.__marbling!.setConfig({ simRes: 64, obstacleShape: 'airfoil', obstacleAngle: 0 });
+        await window.__marbling!.applyOp({
+          type: 'set-obstacles',
+          obstacles: [{ shape: 'airfoil', x: 0.5, y: 0.5, radius: 0.15, aspect: 0.24, angle: 0 }],
+        });
+      });
+      // Click well above the thin airfoil in open fluid (inside bounding circle r=0.15, but > 0.10 from outline)
+      await sharedPage.mouse.click(...pt(0.5, 0.64), { button: 'right' });
+      const afterMissClick = await sharedPage.evaluate(async () => {
+        await window.__marbling!.getMetrics();
+        return window.__marbling!.getObstacles().length;
+      });
+      expect(afterMissClick).toBe(1);
+
+      // Click just outside the upper airfoil surface (within 0.03 outline margin) -> removes it cleanly
+      await sharedPage.mouse.click(...pt(0.5, 0.545), { button: 'right' });
+      const afterEdgeClick = await sharedPage.evaluate(async () => {
+        await window.__marbling!.getMetrics();
+        return window.__marbling!.getObstacles().length;
+      });
+      expect(afterEdgeClick).toBe(0);
+
+      // 3. Refused interactive obstacle clicks report a clear on-screen notice (#status-toast) for all 3 cases
+      const readToast = () =>
+        sharedPage.evaluate(async () => {
+          await window.__marbling!.getMetrics();
+          const el = document.getElementById('status-toast')!;
+          return { hidden: el.hidden, text: el.textContent ?? '' };
+        });
+
+      // 3a. Trapped fluid pocket on add (3 mutually touching circles enclosing an 8-cell pocket)
+      await sharedPage.evaluate(async () => {
+        await window.__marbling!.setConfig({ simRes: 128, brushRadius: 0.12, obstacleShape: 'circle' });
+        await window.__marbling!.loadPreset('swirl');
+      });
+      // brushRadius 0.12 -> obstacle radius 0.09; equilateral triangle side 0.170 traps an interior pocket
+      await sharedPage.mouse.click(...pt(0.415, 0.44));
+      await sharedPage.mouse.click(...pt(0.585, 0.44));
+      await sharedPage.mouse.click(...pt(0.5, 0.588));
+      const trappedToast = await readToast();
+      const trappedCount = await sharedPage.evaluate(() => window.__marbling!.getObstacles().length);
+      expect(trappedCount).toBe(2);
+      expect(trappedToast.hidden).toBe(false);
+      expect(trappedToast.text).toMatch(/trap.*pocket/i);
+
+      // Valid placement in open fluid clears the stale refusal toast
+      await sharedPage.mouse.click(...pt(0.18, 0.8));
+      const clearedToast = await readToast();
+      expect(clearedToast.hidden).toBe(true);
+
+      // 3b. 9th obstacle refused due to MAX_OBSTACLES = 8
+      await sharedPage.evaluate(async () => {
+        await window.__marbling!.setConfig({ simRes: 64, brushRadius: 0.04, obstacleShape: 'circle' });
+        await window.__marbling!.applyOp({
+          type: 'set-obstacles',
+          obstacles: Array.from({ length: 8 }, (_, idx) => ({
+            shape: 'circle' as const,
+            x: 0.12 + (idx % 4) * 0.24,
+            y: idx < 4 ? 0.3 : 0.7,
+            radius: 0.04,
+          })),
+        });
+      });
+      await sharedPage.mouse.click(...pt(0.5, 0.5));
+      const maxToast = await readToast();
+      const maxCount = await sharedPage.evaluate(() => window.__marbling!.getObstacles().length);
+      expect(maxCount).toBe(8);
+      expect(maxToast.hidden).toBe(false);
+      expect(maxToast.text).toMatch(/limit reached.*8/i);
+
+      // 3c. Refused removal that would expose a trapped interior pocket
+      await sharedPage.evaluate(async () => {
+        await window.__marbling!.setConfig({ simRes: 64 });
+        await window.__marbling!.applyOp({
+          type: 'set-obstacles',
+          obstacles: [
+            { shape: 'ellipse', x: 0.5, y: 0.36, radius: 0.17, aspect: 0.28, angle: 0 },
+            { shape: 'ellipse', x: 0.5, y: 0.64, radius: 0.17, aspect: 0.28, angle: 0 },
+            { shape: 'ellipse', x: 0.36, y: 0.5, radius: 0.17, aspect: 0.28, angle: Math.PI / 2 },
+            { shape: 'ellipse', x: 0.64, y: 0.5, radius: 0.17, aspect: 0.28, angle: Math.PI / 2 },
+            { shape: 'circle', x: 0.5, y: 0.5, radius: 0.16 },
+          ],
+        });
+      });
+      await sharedPage.mouse.click(...pt(0.5, 0.5), { button: 'right' });
+      const removeToast = await readToast();
+      const removeCount = await sharedPage.evaluate(() => window.__marbling!.getObstacles().length);
+      expect(removeCount).toBe(5);
+      expect(removeToast.hidden).toBe(false);
+      expect(removeToast.text).toMatch(/cannot remove.*trapped pocket/i);
+
+      // Preset reload clears the refusal toast cleanly
+      await sharedPage.evaluate(() => window.__marbling!.loadPreset('swirl'));
+      const postReloadToast = await readToast();
+      expect(postReloadToast.hidden).toBe(true);
+
       expect(await sharedPage.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
       expect(sharedConsoleErrors).toEqual([]);
       expect(sharedPageErrors).toEqual([]);

@@ -61,6 +61,62 @@ export function getPresetObstacles(preset: PresetName): ParametricObstacle[] {
 }
 
 /**
+ * Evaluates the closed-trailing-edge symmetric NACA 4-digit airfoil half-thickness at chord
+ * coordinate `u in [0, 1]` for a given `chord` length and thickness-to-chord `aspect`.
+ */
+export function nacaHalfThickness(u: number, chord: number, aspect: number): number {
+  if (u <= 0 || u >= 1) return 0;
+  const t = Math.max(OBSTACLE_ASPECT_MIN, Math.min(OBSTACLE_ASPECT_MAX, aspect));
+  const u2 = u * u;
+  const u3 = u2 * u;
+  const u4 = u2 * u2;
+  const halfThick =
+    5 * t * chord * (0.2969 * Math.sqrt(u) - 0.126 * u - 0.3516 * u2 + 0.2843 * u3 - 0.1036 * u4);
+  return Math.max(0, halfThick);
+}
+
+/**
+ * Builds an SVG `<path d="...">` outline for a symmetric NACA 4-digit airfoil in normalized
+ * coordinates where chord spans `x in [-1, 1]` (leading edge at `-1`, trailing edge at `+1`).
+ */
+export function buildAirfoilSvgPath(aspect = DEFAULT_AIRFOIL_ASPECT, samples = 24): string {
+  const n = Math.max(8, Math.floor(samples));
+  const upper: Array<[number, number]> = [];
+  for (let k = 0; k <= n; k++) {
+    const u = 0.5 * (1 - Math.cos((Math.PI * k) / n));
+    const x = -1 + 2 * u;
+    const y = nacaHalfThickness(u, 2, aspect);
+    upper.push([x, y]);
+  }
+  const fmt = (v: number) => Number(v.toFixed(4));
+  const parts: string[] = [`M ${fmt(upper[0][0])} ${fmt(-upper[0][1])}`];
+  for (let k = 1; k < upper.length; k++) {
+    parts.push(`L ${fmt(upper[k][0])} ${fmt(-upper[k][1])}`);
+  }
+  for (let k = upper.length - 2; k >= 1; k--) {
+    parts.push(`L ${fmt(upper[k][0])} ${fmt(upper[k][1])}`);
+  }
+  parts.push('Z');
+  return parts.join(' ');
+}
+
+function toObstacleLocal(
+  px: number,
+  py: number,
+  obs: ParametricObstacle,
+  periodicX: boolean,
+  periodicY: boolean,
+): [number, number] {
+  const dx = shortestDelta(px - obs.x, periodicX);
+  const dy = shortestDelta(py - obs.y, periodicY);
+  const angle = obs.angle ?? 0;
+  if (angle === 0) return [dx, dy];
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  return [c * dx + s * dy, -s * dx + c * dy];
+}
+
+/**
  * Exact analytical point-in-obstacle test for `circle`, rotated `ellipse`, and symmetric
  * closed-trailing-edge NACA 4-digit `airfoil` shapes, respecting per-axis periodicity.
  */
@@ -71,23 +127,15 @@ export function isPointInsideObstacle(
   periodicX: boolean,
   periodicY: boolean,
 ): boolean {
-  const dx = shortestDelta(px - obs.x, periodicX);
-  const dy = shortestDelta(py - obs.y, periodicY);
   const r = obs.radius;
 
   if (obs.shape === 'circle') {
+    const dx = shortestDelta(px - obs.x, periodicX);
+    const dy = shortestDelta(py - obs.y, periodicY);
     return dx * dx + dy * dy <= r * r;
   }
 
-  const angle = obs.angle ?? 0;
-  let lx = dx;
-  let ly = dy;
-  if (angle !== 0) {
-    const c = Math.cos(angle);
-    const s = Math.sin(angle);
-    lx = c * dx + s * dy;
-    ly = -s * dx + c * dy;
-  }
+  const [lx, ly] = toObstacleLocal(px, py, obs, periodicX, periodicY);
 
   if (obs.shape === 'ellipse') {
     const aspect = Math.max(OBSTACLE_ASPECT_MIN, Math.min(OBSTACLE_ASPECT_MAX, obs.aspect ?? DEFAULT_ELLIPSE_ASPECT));
@@ -102,13 +150,85 @@ export function isPointInsideObstacle(
   const chord = 2 * r;
   const u = (lx + r) / chord;
   if (u < 0 || u > 1) return false;
-  const t = Math.max(OBSTACLE_ASPECT_MIN, Math.min(OBSTACLE_ASPECT_MAX, obs.aspect ?? DEFAULT_AIRFOIL_ASPECT));
-  const u2 = u * u;
-  const u3 = u2 * u;
-  const u4 = u2 * u2;
-  const halfThick =
-    5 * t * chord * (0.2969 * Math.sqrt(u) - 0.126 * u - 0.3516 * u2 + 0.2843 * u3 - 0.1036 * u4);
-  return Math.abs(ly) <= Math.max(0, halfThick);
+  const aspect = obs.aspect ?? DEFAULT_AIRFOIL_ASPECT;
+  return Math.abs(ly) <= nacaHalfThickness(u, chord, aspect);
+}
+
+/**
+ * Computes the exterior Euclidean distance (in normalized `[0, 1]` tray units) from `(px, py)`
+ * to the analytical outline of `obs`, returning `0` when the point lies inside or on the boundary.
+ * Uses exact radial distance for circles, Eberly's convex exterior Newton projection for rotated
+ * ellipses, and a 32-segment cosine-clustered upper-profile distance for rotated NACA airfoils.
+ */
+export function distanceToObstacle(
+  px: number,
+  py: number,
+  obs: ParametricObstacle,
+  periodicX: boolean,
+  periodicY: boolean,
+): number {
+  const r = obs.radius;
+  if (obs.shape === 'circle') {
+    const dx = shortestDelta(px - obs.x, periodicX);
+    const dy = shortestDelta(py - obs.y, periodicY);
+    return Math.max(0, Math.hypot(dx, dy) - r);
+  }
+
+  const [lx, ly] = toObstacleLocal(px, py, obs, periodicX, periodicY);
+
+  if (obs.shape === 'ellipse') {
+    const e = Math.max(OBSTACLE_ASPECT_MIN, Math.min(OBSTACLE_ASPECT_MAX, obs.aspect ?? DEFAULT_ELLIPSE_ASPECT));
+    const ux = Math.abs(lx) / r;
+    const uy = Math.abs(ly) / r;
+    if (ux * ux + (uy / e) * (uy / e) <= 1.0) return 0;
+
+    const e2 = e * e;
+    let s = Math.max(ux - 1, e * uy - e2, 0);
+    for (let iter = 0; iter < 16; iter++) {
+      const t1 = s + 1;
+      const t2 = s + e2;
+      const r1 = ux / t1;
+      const r2 = (e * uy) / t2;
+      const f = r1 * r1 + r2 * r2 - 1;
+      if (Math.abs(f) < 1e-12) break;
+      const df = -2 * ((r1 * r1) / t1 + (r2 * r2) / t2);
+      if (df === 0) break;
+      s -= f / df;
+    }
+    const qx = ux / (s + 1);
+    const qy = (e2 * uy) / (s + e2);
+    return r * Math.hypot(ux - qx, uy - qy);
+  }
+
+  // Symmetric NACA airfoil: fold to upper half (py >= 0) and measure distance to upper profile curve
+  const chord = 2 * r;
+  const aspect = Math.max(OBSTACLE_ASPECT_MIN, Math.min(OBSTACLE_ASPECT_MAX, obs.aspect ?? DEFAULT_AIRFOIL_ASPECT));
+  const uIn = (lx + r) / chord;
+  const ay = Math.abs(ly);
+  if (uIn >= 0 && uIn <= 1 && ay <= nacaHalfThickness(uIn, chord, aspect)) {
+    return 0;
+  }
+
+  const segs = 32;
+  let bestD2 = Infinity;
+  let x0 = -r;
+  let y0 = 0;
+  for (let k = 1; k <= segs; k++) {
+    const u1 = 0.5 * (1 - Math.cos((Math.PI * k) / segs));
+    const x1 = -r + chord * u1;
+    const y1 = nacaHalfThickness(u1, chord, aspect);
+    const sx = x1 - x0;
+    const sy = y1 - y0;
+    const len2 = sx * sx + sy * sy;
+    const t = len2 > 0 ? Math.max(0, Math.min(1, ((lx - x0) * sx + (ay - y0) * sy) / len2)) : 0;
+    const ex = lx - (x0 + t * sx);
+    const ey = ay - (y0 + t * sy);
+    const d2 = ex * ex + ey * ey;
+    if (d2 < bestD2) bestD2 = d2;
+    x0 = x1;
+    y0 = y1;
+  }
+  return Math.sqrt(bestD2);
 }
 
 /**
@@ -147,22 +267,22 @@ export function rasterizeObstacles(
   return solidCount;
 }
 
+export type DomainTopologyStatus = 'ok' | 'empty' | 'sealed-edge' | 'disconnected';
+
 /**
- * Verifies the domain topology invariant for parametric obstacles:
- *  1. All fluid cells form a single 4-connected component (respecting periodic seams).
- *  2. Every active inflow edge (`i = 0` when `bcX === 'inflow'`, `j = 0` when `bcY === 'inflow'`)
- *     and its opposing outflow edge (`i = n - 1` / `j = n - 1`) remain open (at least one fluid cell).
- *
- * Together (1) and (2) guarantee every open inflow face has a valid fluid path to outflow and
- * every fluid cell belongs to one global component — eliminating per-face inflow masks and
- * multi-region drop masks across all GPU shaders.
+ * Diagnoses the domain topology invariant for parametric obstacles:
+ *  - `'empty'`: zero open fluid cells remain.
+ *  - `'sealed-edge'`: an active inflow edge (`i = 0` / `j = 0`) or opposing outflow edge
+ *    (`i = n - 1` / `j = n - 1`) has zero open fluid cells.
+ *  - `'disconnected'`: fluid cells split into two or more 4-connected components (trapped pocket).
+ *  - `'ok'`: single 4-connected fluid component with all active inflow/outflow edges open.
  */
-export function isDomainConnectedAndUnsealed(
+export function diagnoseDomainTopology(
   solid: Float32Array,
   n: number,
   bcX: BoundaryMode,
   bcY: BoundaryMode,
-): boolean {
+): DomainTopologyStatus {
   const cellCount = n * n;
   let fluidCount = 0;
   let firstFluid = -1;
@@ -172,7 +292,7 @@ export function isDomainConnectedAndUnsealed(
       fluidCount++;
     }
   }
-  if (fluidCount === 0) return false;
+  if (fluidCount === 0) return 'empty';
 
   if (bcX === 'inflow') {
     let openIn = 0;
@@ -181,7 +301,7 @@ export function isDomainConnectedAndUnsealed(
       if (solid[j * n] <= 0.5) openIn++;
       if (solid[j * n + (n - 1)] <= 0.5) openOut++;
     }
-    if (openIn === 0 || openOut === 0) return false;
+    if (openIn === 0 || openOut === 0) return 'sealed-edge';
   }
 
   if (bcY === 'inflow') {
@@ -192,11 +312,11 @@ export function isDomainConnectedAndUnsealed(
       if (solid[i] <= 0.5) openIn++;
       if (solid[topOff + i] <= 0.5) openOut++;
     }
-    if (openIn === 0 || openOut === 0) return false;
+    if (openIn === 0 || openOut === 0) return 'sealed-edge';
   }
 
   // Fast path: empty tray is always 1-connected
-  if (fluidCount === cellCount) return true;
+  if (fluidCount === cellCount) return 'ok';
 
   const visited = new Uint8Array(cellCount);
   const queue = new Int32Array(cellCount);
@@ -233,7 +353,21 @@ export function isDomainConnectedAndUnsealed(
     else if (perY) tryVisit(i);
   }
 
-  return tail === fluidCount;
+  return tail === fluidCount ? 'ok' : 'disconnected';
+}
+
+/**
+ * Verifies the domain topology invariant for parametric obstacles:
+ *  1. All fluid cells form a single 4-connected component (respecting periodic seams).
+ *  2. Every active inflow edge and its opposing outflow edge remain open.
+ */
+export function isDomainConnectedAndUnsealed(
+  solid: Float32Array,
+  n: number,
+  bcX: BoundaryMode,
+  bcY: BoundaryMode,
+): boolean {
+  return diagnoseDomainTopology(solid, n, bcX, bcY) === 'ok';
 }
 
 /**
@@ -268,8 +402,9 @@ export function pruneObstaclesForDomain(
 }
 
 /**
- * Finds the topmost obstacle containing `(x, y)` (or the nearest center within `radius + margin`),
- * returning its index or `-1` if none matches. Used by Alt/right-click removal in the UI.
+ * Finds the topmost obstacle containing `(x, y)` (or the closest obstacle whose shape outline
+ * lies within `margin` tray units of `(x, y)`), returning its index or `-1` if none matches.
+ * Used by Alt/right-click removal in the UI.
  */
 export function findObstacleAtPoint(
   obstacles: readonly ParametricObstacle[],
@@ -287,15 +422,11 @@ export function findObstacleAtPoint(
     }
   }
   let bestIdx = -1;
-  let bestD2 = Infinity;
-  for (let k = 0; k < obstacles.length; k++) {
-    const obs = obstacles[k];
-    const dx = shortestDelta(x - obs.x, perX);
-    const dy = shortestDelta(y - obs.y, perY);
-    const d2 = dx * dx + dy * dy;
-    const hitR = obs.radius + margin;
-    if (d2 <= hitR * hitR && d2 < bestD2) {
-      bestD2 = d2;
+  let bestDist = Infinity;
+  for (let k = obstacles.length - 1; k >= 0; k--) {
+    const dist = distanceToObstacle(x, y, obstacles[k], perX, perY);
+    if (dist <= margin && dist < bestDist) {
+      bestDist = dist;
       bestIdx = k;
     }
   }

@@ -106,6 +106,29 @@ async function bootstrap(): Promise<void> {
     hudStatus.textContent = `${cfg.simRes}²/${cfg.inkRes}² · ${advTag} · ${optTag} · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
   };
 
+  const statusToast = document.getElementById('status-toast');
+  let toastTimer: number | null = null;
+  const showNotice = (message: string) => {
+    if (!statusToast) return;
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    if (!message) {
+      statusToast.hidden = true;
+      statusToast.textContent = '';
+      return;
+    }
+    statusToast.textContent = message;
+    statusToast.hidden = false;
+    toastTimer = window.setTimeout(() => {
+      statusToast.hidden = true;
+      toastTimer = null;
+    }, 3500);
+  };
+
+  engine.onNotice(showNotice);
+
   engine.onConfigChange(() => {
     pane.syncFromEngine();
     toolbar.sync();
