@@ -1,4 +1,8 @@
 import type { SimulationEngine } from '../sim/engine';
+import {
+  buildInteractiveCombPolylinePass,
+  getCombTineOffsets,
+} from '../sim/combMath';
 import { computeEffectiveDropParams } from '../sim/dropMath';
 import {
   DEFAULT_AIRFOIL_ASPECT,
@@ -9,6 +13,8 @@ import {
 } from '../sim/obstacles';
 import {
   type BoundaryMode,
+  type CombPass,
+  type CombStroke,
   type ParametricObstacle,
   type RecipeOp,
   type ToolMode,
@@ -21,11 +27,189 @@ export interface TraySegment {
   y1: number;
 }
 
+export interface CombPreviewTine {
+  x: number;
+  y: number;
+  r: number;
+}
+
 const MOBILE_BREAKPOINT_PX = 720;
 const MAX_STROKE_SEG_LEN = 0.25;
+const COMB_MIN_POINT_STEP = 0.008;
+const COMB_MIN_COMMIT_LEN = 0.004;
+const MAX_TILED_COMB_STROKES = 512;
 
 export function wrapUnit(v: number): number {
   return v - Math.floor(v);
+}
+
+/**
+ * Computes symmetric multi-tine preview circle positions (relative to cursor center in CSS px)
+ * perpendicular to the comb sweep direction `(dirX, dirY)`.
+ */
+export function computeCombPreviewTines(
+  tineCount: number,
+  spacingPx: number,
+  radiusPx: number,
+  dirX: number,
+  dirY: number,
+): CombPreviewTine[] {
+  const len = Math.hypot(dirX, dirY);
+  const nx = len > 1e-6 ? -dirY / len : 0;
+  const ny = len > 1e-6 ? dirX / len : 1;
+  const r = Math.max(1.5, radiusPx);
+  const offsets = getCombTineOffsets(tineCount, spacingPx);
+  return offsets.map((off) => ({
+    x: nx * off + 0,
+    y: ny * off + 0,
+    r,
+  }));
+}
+
+function clipSegmentToUnitBox(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  clipX: boolean,
+  clipY: boolean,
+): [number, number, number, number] | null {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const clip = (p: number, q: number): boolean => {
+    if (Math.abs(p) < 1e-12) return q >= 0;
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+  if (clipX && (!clip(-dx, x0) || !clip(dx, 1 - x0))) return null;
+  if (clipY && (!clip(-dy, y0) || !clip(dy, 1 - y0))) return null;
+  if (t1 < t0) return null;
+  return [x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy];
+}
+
+function clipPolylineToUnitBox(
+  pts: readonly [number, number][],
+  shiftX: number,
+  shiftY: number,
+  clipX: boolean,
+  clipY: boolean,
+): [number, number][][] {
+  const polylines: [number, number][][] = [];
+  let cur: [number, number][] = [];
+  let curLen = 0;
+
+  const flush = () => {
+    if (cur.length >= 2 && curLen >= 1e-4) {
+      polylines.push(cur);
+    }
+    cur = [];
+    curLen = 0;
+  };
+
+  for (let i = 1; i < pts.length; i++) {
+    const seg = clipSegmentToUnitBox(
+      pts[i - 1][0] - shiftX,
+      pts[i - 1][1] - shiftY,
+      pts[i][0] - shiftX,
+      pts[i][1] - shiftY,
+      clipX,
+      clipY,
+    );
+    if (!seg) {
+      flush();
+      continue;
+    }
+    const [ax, ay, bx, by] = seg;
+    const d = Math.hypot(bx - ax, by - ay);
+    if (d < 1e-7) continue;
+    if (cur.length === 0) {
+      cur.push([ax, ay], [bx, by]);
+      curLen = d;
+    } else {
+      const last = cur[cur.length - 1];
+      if (Math.hypot(ax - last[0], ay - last[1]) < 1e-5) {
+        cur.push([bx, by]);
+        curLen += d;
+      } else {
+        flush();
+        cur.push([ax, ay], [bx, by]);
+        curLen = d;
+      }
+    }
+  }
+  flush();
+  return polylines;
+}
+
+/**
+ * Maps an interactive `CombPass` onto tray-local `[0, 1]` coordinates along non-periodic axes:
+ * - On periodic axes, coordinates wrap seamlessly in `combs.wgsl` and are left untouched.
+ * - In `2×2` tiled preview, splits/wraps strokes across integer tile seams on non-periodic
+ *   (`walled` / `inflow`) axes so both sides of a seam receive clean tile-local strokes.
+ * - In single-tile mode, clips strokes to `[0, 1]` on non-periodic axes so out-of-bounds outer
+ *   tines never generate phantom inflow forcing.
+ */
+export function mapCombPassForDomain(
+  pass: CombPass,
+  tiled: boolean,
+  bcX: BoundaryMode,
+  bcY: BoundaryMode,
+): CombPass | null {
+  const clipX = bcX !== 'periodic';
+  const clipY = bcY !== 'periodic';
+  if (!clipX && !clipY) return pass;
+
+  const outStrokes: CombStroke[] = [];
+  for (const stroke of pass.strokes) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const [x, y] of stroke.points) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+
+    const loX = tiled && clipX ? Math.floor(minX) : 0;
+    const hiX = tiled && clipX ? Math.min(loX + 3, Math.floor(maxX)) : 0;
+    const loY = tiled && clipY ? Math.floor(minY) : 0;
+    const hiY = tiled && clipY ? Math.min(loY + 3, Math.floor(maxY)) : 0;
+
+    for (let tx = loX; tx <= hiX; tx++) {
+      for (let ty = loY; ty <= hiY; ty++) {
+        const clipped = clipPolylineToUnitBox(stroke.points, tx, ty, clipX, clipY);
+        for (const poly of clipped) {
+          if (outStrokes.length >= MAX_TILED_COMB_STROKES) break;
+          outStrokes.push({
+            points: poly,
+            radius: stroke.radius,
+            speed: stroke.speed,
+          });
+        }
+        if (outStrokes.length >= MAX_TILED_COMB_STROKES) break;
+      }
+      if (outStrokes.length >= MAX_TILED_COMB_STROKES) break;
+    }
+    if (outStrokes.length >= MAX_TILED_COMB_STROKES) break;
+  }
+
+  if (outStrokes.length === 0) return null;
+  const mapped: CombPass = { strokes: outStrokes };
+  if (pass.speed !== undefined) mapped.speed = pass.speed;
+  if (pass.mode !== undefined) mapped.mode = pass.mode;
+  if (pass.label !== undefined) mapped.label = pass.label;
+  return mapped;
 }
 
 /**
@@ -142,12 +326,21 @@ export class CanvasViewport {
   private readonly canvas: HTMLCanvasElement;
   private readonly cursorRing: HTMLElement;
   private readonly cursorAirfoilSvg: SVGSVGElement;
+  private readonly cursorCombSvg: SVGSVGElement;
   private readonly engine: SimulationEngine;
   private readonly resizeObserver: ResizeObserver | null;
 
   private tool: ToolMode = 'stir';
   private strokeTool: ToolMode = 'stir';
   private strokePigment = 0;
+  private stirUndoQueued = false;
+  private combTiled = false;
+  private combStartU = 0;
+  private combStartV = 0;
+  private combStartTray: [number, number] = [0, 0];
+  private combPath: [number, number][] = [];
+  private combScreenPath: [number, number][] = [];
+  private lastCombScreenDir: [number, number] = [1, 0];
   private zoom = 1.0;
   private panX = 0;
   private panY = 0;
@@ -174,7 +367,8 @@ export class CanvasViewport {
     this.cursorRing = cursorRing;
     this.engine = engine;
     this.cursorAirfoilSvg = this.createAirfoilPreviewSvg();
-    this.cursorRing.replaceChildren(this.cursorAirfoilSvg);
+    this.cursorCombSvg = this.createCombPreviewSvg();
+    this.cursorRing.replaceChildren(this.cursorAirfoilSvg, this.cursorCombSvg);
 
     this.resize();
     window.addEventListener('resize', () => this.resize());
@@ -216,6 +410,91 @@ export class CanvasViewport {
 
     svg.append(shadow, outline);
     return svg;
+  }
+
+  private createCombPreviewSvg(): SVGSVGElement {
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNs, 'svg');
+    svg.setAttribute('class', 'cursor-comb-svg');
+    svg.setAttribute('width', '1');
+    svg.setAttribute('height', '1');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.style.display = 'none';
+    return svg;
+  }
+
+  private renderCombPreviewSvg(
+    clientX: number,
+    clientY: number,
+    tines: CombPreviewTine[],
+  ): void {
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const frag = document.createDocumentFragment();
+
+    // Live drag trail while actively sweeping the comb
+    if (this.isDrawing && this.strokeTool === 'comb' && this.combScreenPath.length >= 1) {
+      const pts: string[] = this.combScreenPath.map(
+        ([sx, sy]) => `${(sx - clientX).toFixed(1)},${(sy - clientY).toFixed(1)}`,
+      );
+      pts.push('0,0');
+      const trail = document.createElementNS(svgNs, 'polyline');
+      trail.setAttribute('points', pts.join(' '));
+      trail.setAttribute('fill', 'none');
+      trail.setAttribute('stroke', 'rgba(86, 182, 194, 0.78)');
+      trail.setAttribute('stroke-width', '1.5');
+      trail.setAttribute('stroke-dasharray', '4 3');
+      frag.appendChild(trail);
+    }
+
+    // Rake spine linking first and last tines
+    if (tines.length > 1) {
+      const first = tines[0];
+      const last = tines[tines.length - 1];
+      const spineShadow = document.createElementNS(svgNs, 'line');
+      spineShadow.setAttribute('x1', first.x.toFixed(1));
+      spineShadow.setAttribute('y1', first.y.toFixed(1));
+      spineShadow.setAttribute('x2', last.x.toFixed(1));
+      spineShadow.setAttribute('y2', last.y.toFixed(1));
+      spineShadow.setAttribute('stroke', 'rgba(0, 0, 0, 0.55)');
+      spineShadow.setAttribute('stroke-width', '2.5');
+      frag.appendChild(spineShadow);
+
+      const spine = document.createElementNS(svgNs, 'line');
+      spine.setAttribute('x1', first.x.toFixed(1));
+      spine.setAttribute('y1', first.y.toFixed(1));
+      spine.setAttribute('x2', last.x.toFixed(1));
+      spine.setAttribute('y2', last.y.toFixed(1));
+      spine.setAttribute('stroke', 'rgba(255, 255, 255, 0.45)');
+      spine.setAttribute('stroke-width', '1');
+      frag.appendChild(spine);
+    }
+
+    for (const tine of tines) {
+      const cx = tine.x.toFixed(1);
+      const cy = tine.y.toFixed(1);
+      const r = tine.r.toFixed(1);
+
+      const halo = document.createElementNS(svgNs, 'circle');
+      halo.setAttribute('cx', cx);
+      halo.setAttribute('cy', cy);
+      halo.setAttribute('r', r);
+      halo.setAttribute('fill', 'none');
+      halo.setAttribute('stroke', 'rgba(0, 0, 0, 0.65)');
+      halo.setAttribute('stroke-width', '2.6');
+      frag.appendChild(halo);
+
+      const ring = document.createElementNS(svgNs, 'circle');
+      ring.setAttribute('cx', cx);
+      ring.setAttribute('cy', cy);
+      ring.setAttribute('r', r);
+      ring.setAttribute('fill', 'rgba(86, 182, 194, 0.14)');
+      ring.setAttribute('stroke', 'rgba(255, 255, 255, 0.88)');
+      ring.setAttribute('stroke-width', '1.3');
+      frag.appendChild(ring);
+    }
+
+    this.cursorCombSvg.dataset.tineCount = String(tines.length);
+    this.cursorCombSvg.replaceChildren(frag);
   }
 
   setTool(tool: ToolMode): void {
@@ -288,7 +567,47 @@ export class CanvasViewport {
     }
     const cfg = this.engine.getConfig();
     const rect = this.canvas.getBoundingClientRect();
-    const tileScale = cfg.tiledPreview ? 2.0 : 1.0;
+    const activeTool = this.isDrawing ? this.strokeTool : this.tool;
+    const tileScale =
+      this.isDrawing && this.strokeTool === 'comb'
+        ? this.combTiled
+          ? 2.0
+          : 1.0
+        : cfg.tiledPreview
+          ? 2.0
+          : 1.0;
+
+    if (activeTool === 'comb') {
+      let [dirX, dirY] = this.lastCombScreenDir;
+      if (this.isDrawing && this.strokeTool === 'comb' && this.combScreenPath.length >= 1) {
+        const cdx = clientX - this.combScreenPath[0][0];
+        const cdy = clientY - this.combScreenPath[0][1];
+        if (Math.hypot(cdx, cdy) > 4) {
+          dirX = cdx;
+          dirY = cdy;
+          this.lastCombScreenDir = [dirX, dirY];
+        }
+      }
+      const spacingPx = (cfg.combSpacing / tileScale) * rect.width;
+      const radiusPx = (cfg.combTineRadius / tileScale) * rect.width;
+      const tines = computeCombPreviewTines(cfg.combTines, spacingPx, radiusPx, dirX, dirY);
+      this.renderCombPreviewSvg(clientX, clientY, tines);
+
+      this.cursorRing.classList.add('cursor-ring--svg');
+      this.cursorRing.style.borderColor = '';
+      this.cursorRing.style.borderStyle = '';
+      this.cursorAirfoilSvg.style.display = 'none';
+      this.cursorCombSvg.style.display = 'block';
+      this.cursorRing.style.display = 'block';
+      this.cursorRing.style.left = `${clientX}px`;
+      this.cursorRing.style.top = `${clientY}px`;
+      this.cursorRing.style.width = '1px';
+      this.cursorRing.style.height = '1px';
+      this.cursorRing.style.transform = 'translate(-50%, -50%)';
+      return;
+    }
+
+    this.cursorCombSvg.style.display = 'none';
 
     let trayRadius: number;
     let aspectY = 1.0;
@@ -297,7 +616,7 @@ export class CanvasViewport {
     let borderColor = 'rgba(255, 255, 255, 0.72)';
     let borderStyle = 'solid';
 
-    if (this.tool === 'drop' || this.tool === 'suminagashi') {
+    if (activeTool === 'drop' || activeTool === 'suminagashi') {
       const slot = this.engine.peekNextDropPigment();
       const pig = cfg.pigments[slot];
       const surf = Math.max(0.15, (pig?.surfactant ?? 1.0) * cfg.dropSurfactant);
@@ -308,10 +627,10 @@ export class CanvasViewport {
         cfg.surfacePressure,
         surf,
       );
-      trayRadius = this.tool === 'suminagashi' ? eff.radius * 1.45 : eff.radius;
+      trayRadius = activeTool === 'suminagashi' ? eff.radius * 1.45 : eff.radius;
       borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.85)';
-      borderStyle = this.tool === 'suminagashi' ? 'dashed' : 'solid';
-    } else if (this.tool === 'dye') {
+      borderStyle = activeTool === 'suminagashi' ? 'dashed' : 'solid';
+    } else if (activeTool === 'dye') {
       const slot =
         this.isDrawing && this.strokeTool === 'dye'
           ? this.strokePigment
@@ -319,7 +638,7 @@ export class CanvasViewport {
       const pig = cfg.pigments[slot];
       trayRadius = cfg.brushRadius;
       borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.72)';
-    } else if (this.tool === 'obstacle') {
+    } else if (activeTool === 'obstacle') {
       trayRadius = Math.max(
         OBSTACLE_RADIUS_MIN,
         Math.min(OBSTACLE_RADIUS_MAX, cfg.brushRadius * 0.75),
@@ -359,14 +678,18 @@ export class CanvasViewport {
     this.activePointerId = null;
     this.isPanning = false;
     this.isDrawing = false;
+    this.stirUndoQueued = false;
+    this.combPath = [];
+    this.combScreenPath = [];
     this.spaceHeld = false;
     this.pointerInside = false;
     this.viewportEl.classList.remove('panning');
     this.cursorRing.style.display = 'none';
+    this.cursorCombSvg.style.display = 'none';
   }
 
-  private enqueueOps(ops: RecipeOp[]): void {
-    this.engine.enqueueInteractiveOps(ops);
+  private enqueueOps(ops: RecipeOp[], autoPigmentCursor?: number): void {
+    this.engine.enqueueInteractiveOps(ops, autoPigmentCursor);
   }
 
   private bindEvents(): void {
@@ -407,6 +730,13 @@ export class CanvasViewport {
     this.canvas.addEventListener('pointerdown', (e) => {
       // Ignore secondary touch/pen pointers while a primary stroke or pan is active
       if (this.activePointerId !== null) return;
+
+      const isPanAction = e.button === 1 || this.spaceHeld;
+      const supportsRightClick = this.tool === 'obstacle' || this.tool === 'drop';
+      if (!isPanAction && e.button !== 0 && !(e.button === 2 && supportsRightClick)) {
+        return;
+      }
+
       try {
         this.canvas.setPointerCapture(e.pointerId);
       } catch {
@@ -417,7 +747,7 @@ export class CanvasViewport {
       this.lastClientY = e.clientY;
       this.pointerInside = e.pointerType !== 'touch';
 
-      if (e.button === 1 || this.spaceHeld) {
+      if (isPanAction) {
         this.isPanning = true;
         this.viewportEl.classList.add('panning');
         this.updateCursorRing(e.clientX, e.clientY, false);
@@ -426,7 +756,9 @@ export class CanvasViewport {
 
       this.isDrawing = true;
       this.strokeTool = this.tool;
+      this.stirUndoQueued = false;
       this.eraseMode = e.button === 2 || e.altKey;
+      const prevAutoPigmentCursor = this.engine.getAutoPigmentCursor();
       if (this.strokeTool === 'dye') {
         this.strokePigment = this.engine.consumeNextDropPigment();
       }
@@ -435,7 +767,14 @@ export class CanvasViewport {
       this.lastCanvasV = v;
       const cfg = this.engine.getConfig();
       const [tx, ty] = mapCanvasPointToTray(u, v, cfg.tiledPreview);
-      if (this.strokeTool === 'obstacle') {
+      if (this.strokeTool === 'comb') {
+        this.combTiled = cfg.tiledPreview;
+        this.combStartU = u;
+        this.combStartV = v;
+        this.combStartTray = [tx, ty];
+        this.combPath = [[tx, ty]];
+        this.combScreenPath = [[e.clientX, e.clientY]];
+      } else if (this.strokeTool === 'obstacle') {
         if (this.eraseMode) {
           this.engine.enqueueInteractiveRemoveObstacleAt(tx, ty);
         } else {
@@ -455,8 +794,16 @@ export class CanvasViewport {
                 };
           this.engine.enqueueInteractiveAddObstacle(obstacle);
         }
-      } else {
+      } else if (this.strokeTool === 'dye') {
+        this.engine.enqueueInteractiveUndoCheckpoint(prevAutoPigmentCursor);
         this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+      } else {
+        const ops = this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg);
+        const passCursor =
+          this.strokeTool === 'drop' || this.strokeTool === 'suminagashi'
+            ? prevAutoPigmentCursor
+            : undefined;
+        this.enqueueOps(ops, passCursor);
       }
       if (e.pointerType !== 'touch') {
         this.updateCursorRing(e.clientX, e.clientY, true);
@@ -466,12 +813,6 @@ export class CanvasViewport {
     this.canvas.addEventListener('pointermove', (e) => {
       if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
         return;
-      }
-      if (e.pointerType !== 'touch') {
-        this.pointerInside = true;
-        this.lastClientX = e.clientX;
-        this.lastClientY = e.clientY;
-        this.updateCursorRing(e.clientX, e.clientY, true);
       }
 
       if (this.isPanning) {
@@ -483,24 +824,55 @@ export class CanvasViewport {
         return;
       }
 
-      if (!this.isDrawing) return;
-      const cfg = this.engine.getConfig();
-      const [u1, v1] = this.clientToCanvasUV(e.clientX, e.clientY);
-      const segments = mapCanvasStrokeToTraySegments(
-        this.lastCanvasU,
-        this.lastCanvasV,
-        u1,
-        v1,
-        cfg.tiledPreview,
-        cfg.bcX,
-        cfg.bcY,
-      );
-      this.lastCanvasU = u1;
-      this.lastCanvasV = v1;
-      this.enqueueOps(this.buildDragOps(segments, this.strokeTool, this.eraseMode, cfg));
+      if (e.pointerType !== 'touch') {
+        this.pointerInside = true;
+        this.lastClientX = e.clientX;
+        this.lastClientY = e.clientY;
+      }
+
+      if (this.isDrawing) {
+        const cfg = this.engine.getConfig();
+        const [u1, v1] = this.clientToCanvasUV(e.clientX, e.clientY);
+        if (this.strokeTool === 'comb') {
+          const tileScale = this.combTiled ? 2.0 : 1.0;
+          const tx = this.combStartTray[0] + (u1 - this.combStartU) * tileScale;
+          const ty = this.combStartTray[1] + (v1 - this.combStartV) * tileScale;
+          const prev = this.combPath[this.combPath.length - 1];
+          if (!prev || Math.hypot(tx - prev[0], ty - prev[1]) >= COMB_MIN_POINT_STEP) {
+            this.combPath.push([tx, ty]);
+            this.combScreenPath.push([e.clientX, e.clientY]);
+          }
+          this.lastCanvasU = u1;
+          this.lastCanvasV = v1;
+        } else {
+          const segments = mapCanvasStrokeToTraySegments(
+            this.lastCanvasU,
+            this.lastCanvasV,
+            u1,
+            v1,
+            cfg.tiledPreview,
+            cfg.bcX,
+            cfg.bcY,
+          );
+          this.lastCanvasU = u1;
+          this.lastCanvasV = v1;
+          const ops = this.buildDragOps(segments, this.strokeTool, this.eraseMode, cfg);
+          if (ops.length > 0) {
+            if (this.strokeTool === 'stir' && !this.stirUndoQueued) {
+              this.stirUndoQueued = true;
+              this.engine.enqueueInteractiveUndoCheckpoint();
+            }
+            this.enqueueOps(ops);
+          }
+        }
+      }
+
+      if (e.pointerType !== 'touch') {
+        this.updateCursorRing(e.clientX, e.clientY, true);
+      }
     });
 
-    const endPointer = (e: PointerEvent) => {
+    const endPointer = (e: PointerEvent, commitComb: boolean) => {
       if (e.pointerId !== this.activePointerId) return;
       try {
         if (this.canvas.hasPointerCapture(e.pointerId)) {
@@ -509,18 +881,58 @@ export class CanvasViewport {
       } catch {
         // Ignore if capture was already lost
       }
+
+      if (commitComb && this.isDrawing && this.strokeTool === 'comb' && this.combPath.length > 0) {
+        const cfg = this.engine.getConfig();
+        const tileScale = this.combTiled ? 2.0 : 1.0;
+        const [uEnd, vEnd] = this.clientToCanvasUV(e.clientX, e.clientY);
+        const tx = this.combStartTray[0] + (uEnd - this.combStartU) * tileScale;
+        const ty = this.combStartTray[1] + (vEnd - this.combStartV) * tileScale;
+        const last = this.combPath[this.combPath.length - 1];
+        if (!last || Math.hypot(tx - last[0], ty - last[1]) >= 1e-4) {
+          this.combPath.push([tx, ty]);
+        }
+
+        let totalLen = 0;
+        for (let i = 1; i < this.combPath.length; i++) {
+          totalLen += Math.hypot(
+            this.combPath[i][0] - this.combPath[i - 1][0],
+            this.combPath[i][1] - this.combPath[i - 1][1],
+          );
+        }
+        if (totalLen >= COMB_MIN_COMMIT_LEN) {
+          const rawPass = buildInteractiveCombPolylinePass(
+            this.combPath,
+            cfg.combTines,
+            cfg.combSpacing,
+            cfg.combTineRadius,
+            1.0,
+            cfg.combMode,
+          );
+          const mapped = rawPass
+            ? mapCombPassForDomain(rawPass, this.combTiled, cfg.bcX, cfg.bcY)
+            : null;
+          if (mapped) {
+            this.enqueueOps([{ type: 'comb-pass', pass: mapped, mode: cfg.combMode }]);
+          }
+        }
+      }
+
       this.activePointerId = null;
       this.isPanning = false;
       this.isDrawing = false;
+      this.stirUndoQueued = false;
+      this.combPath = [];
+      this.combScreenPath = [];
       if (!this.spaceHeld) {
         this.viewportEl.classList.remove('panning');
       }
       this.syncCursorRing();
     };
 
-    this.canvas.addEventListener('pointerup', endPointer);
-    this.canvas.addEventListener('pointercancel', endPointer);
-    this.canvas.addEventListener('lostpointercapture', endPointer);
+    this.canvas.addEventListener('pointerup', (e) => endPointer(e, true));
+    this.canvas.addEventListener('pointercancel', (e) => endPointer(e, false));
+    this.canvas.addEventListener('lostpointercapture', (e) => endPointer(e, false));
     this.canvas.addEventListener('pointerleave', () => {
       this.pointerInside = false;
       this.cursorRing.style.display = 'none';
@@ -545,8 +957,8 @@ export class CanvasViewport {
         },
       ];
     }
-    if (tool === 'obstacle') {
-      // Handled atomically in pointerdown via engine.enqueueInteractiveAddObstacle/RemoveObstacleAt
+    if (tool === 'obstacle' || tool === 'comb') {
+      // Obstacle is handled atomically in pointerdown; comb submits polyline on pointerup
       return [];
     }
     if (tool === 'drop') {
@@ -627,7 +1039,7 @@ const NON_TEXT_INPUT_TYPES = new Set([
   'file',
 ]);
 
-function isTypingTarget(target: EventTarget | null): boolean {
+export function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
   if (target.tagName === 'TEXTAREA') return true;

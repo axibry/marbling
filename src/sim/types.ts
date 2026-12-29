@@ -1,3 +1,15 @@
+import type { CombMode, CombPass, CombPatternName } from './combMath';
+export {
+  VALID_COMB_MODES,
+  VALID_COMB_PATTERNS,
+  isValidCombMode,
+  isValidCombPattern,
+  type CombMode,
+  type CombPass,
+  type CombPatternName,
+  type CombStroke,
+} from './combMath';
+
 export const VALID_BOUNDARY_MODES = ['periodic', 'walled', 'inflow'] as const;
 export type BoundaryMode = (typeof VALID_BOUNDARY_MODES)[number];
 
@@ -12,7 +24,7 @@ export const VALID_VIEW_MODES = [
 ] as const;
 export type ViewMode = (typeof VALID_VIEW_MODES)[number];
 
-export type ToolMode = 'stir' | 'dye' | 'obstacle' | 'drop' | 'suminagashi';
+export type ToolMode = 'stir' | 'dye' | 'obstacle' | 'drop' | 'suminagashi' | 'comb';
 
 export const VALID_PRESETS = [
   'swirl',
@@ -219,6 +231,16 @@ export interface SimConfig {
   dropSurfactant: number;
   surfacePressure: number;
   suminagashiRings: number;
+  combMode: CombMode;
+  combTines: number;
+  combSpacing: number;
+  combTineRadius: number;
+  combTineWidthScale: number;
+  combWakeStrength: number;
+  combPattern: CombPatternName;
+  curlNoiseStrength: number;
+  curlNoiseScale: number;
+  exportDpi: number;
   seed: number;
   preset: PresetName;
 }
@@ -261,6 +283,16 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   dropSurfactant: 1.0,
   surfacePressure: 1.0,
   suminagashiRings: 5,
+  combMode: 'analytic',
+  combTines: 8,
+  combSpacing: 0.06,
+  combTineRadius: 0.012,
+  combTineWidthScale: 1.0,
+  combWakeStrength: 1.2,
+  combPattern: 'bouquet',
+  curlNoiseStrength: 0.9,
+  curlNoiseScale: 4,
+  exportDpi: 300,
   seed: 42,
   preset: 'swirl',
 };
@@ -319,6 +351,24 @@ export type RecipeOp =
       dropThickness?: number;
       seed?: number;
       clearFirst?: boolean;
+    }
+  | {
+      type: 'comb-pass';
+      pass: CombPass;
+      mode?: CombMode;
+    }
+  | {
+      type: 'comb-pattern';
+      name: CombPatternName;
+      mode?: CombMode;
+      tineWidthScale?: number;
+    }
+  | {
+      type: 'curl-noise';
+      strength?: number;
+      scale?: number;
+      seed?: number;
+      steps?: number;
     }
   | {
       type: 'set-palette';

@@ -1,0 +1,374 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildInteractiveCombPass,
+  buildInteractiveCombPolylinePass,
+  computePhysicalCombSubsteps,
+  evalCurlNoisePotential,
+  evalCurlNoiseVelocity,
+  evalMixwellBoundaryVel,
+  evalMixwellPassPullback,
+  evalMixwellSegmentReverseDrift,
+  getCombTineOffsets,
+  mixwellBrushMatrix,
+  mixwellRdLine1D,
+  mixwellTineInsertionMap,
+  mixwellTineRemovalMap,
+  mixwellWindowedBrushVel,
+  type CombPass,
+} from '../sim/combMath';
+import { generateCombPattern } from '../sim/combPatterns';
+
+describe('Mixwell cylindrical-tine RDF math', () => {
+  it('tine insertion and removal are exact inverses outside the cylinder disk and preserve area', () => {
+    const r = 0.04;
+    const pts: [number, number][] = [
+      [0.01, 0.02],
+      [-0.08, 0.05],
+      [0.15, -0.11],
+      [0.001, -0.002],
+    ];
+    for (const [x, y] of pts) {
+      const [ix, iy] = mixwellTineInsertionMap(x, y, r);
+      const R_ins = Math.hypot(ix, iy);
+      expect(R_ins).toBeGreaterThan(r);
+      const [rx, ry] = mixwellTineRemovalMap(ix, iy, r);
+      expect(rx).toBeCloseTo(x, 6);
+      expect(ry).toBeCloseTo(y, 6);
+    }
+
+    const eps = 1e-6;
+    const [x0, y0] = [0.06, -0.04];
+    const [ixp, iyp] = mixwellTineInsertionMap(x0 + eps, y0, r);
+    const [ixm, iym] = mixwellTineInsertionMap(x0 - eps, y0, r);
+    const [jxp, jyp] = mixwellTineInsertionMap(x0, y0 + eps, r);
+    const [jxm, jym] = mixwellTineInsertionMap(x0, y0 - eps, r);
+    const det =
+      ((ixp - ixm) / (2 * eps)) * ((jyp - jym) / (2 * eps)) -
+      ((jxp - jxm) / (2 * eps)) * ((iyp - iym) / (2 * eps));
+    expect(det).toBeCloseTo(1.0, 5);
+  });
+
+  it('infinite-line 1D matched series rdLine1DS is negative, monotonic in distance, and continuous across regimes', () => {
+    const r = 0.03;
+    const dNear = mixwellRdLine1D(0.01 * r, r);
+    const dMid = mixwellRdLine1D(1.5 * r, r);
+    const dFar = mixwellRdLine1D(8.0 * r, r);
+    expect(dNear).toBeLessThan(dMid);
+    expect(dMid).toBeLessThan(dFar);
+    expect(dFar).toBeLessThan(0);
+
+    const b1 = 0.8220844420096408 * r;
+    const b2 = 6.50416858646776 * r;
+    expect(Math.abs(mixwellRdLine1D(b1 - 1e-5, r) - mixwellRdLine1D(b1 + 1e-5, r))).toBeLessThan(1e-4);
+    expect(Math.abs(mixwellRdLine1D(b2 - 1e-5, r) - mixwellRdLine1D(b2 + 1e-5, r))).toBeLessThan(1e-5);
+  });
+
+  it('Mixwell brush velocity and windowed compact-support kernel are identically divergence-free', () => {
+    const eps = 0.03;
+    const h = 1e-6;
+    const dx = 0.8;
+    const dy = 0.6;
+
+    const [k00, k01, k10, k11] = mixwellBrushMatrix(0, 0, eps);
+    expect(k00).toBeCloseTo(1.0, 5);
+    expect(k11).toBeCloseTo(1.0, 5);
+    expect(Math.abs(k01)).toBeLessThan(1e-6);
+    expect(Math.abs(k10)).toBeLessThan(1e-6);
+
+    const testPoints: [number, number][] = [
+      [0.01, -0.015],
+      [0.04, 0.03],
+      [0.12, -0.09], // exact R = 0.5*Rmax boundary circle
+      [0.18, 0.14],
+      [0.24, -0.10],
+    ];
+    for (const [vx, vy] of testPoints) {
+      const [uxp] = mixwellWindowedBrushVel(vx + h, vy, dx, dy, eps);
+      const [uxm] = mixwellWindowedBrushVel(vx - h, vy, dx, dy, eps);
+      const [, uyp] = mixwellWindowedBrushVel(vx, vy + h, dx, dy, eps);
+      const [, uym] = mixwellWindowedBrushVel(vx, vy - h, dx, dy, eps);
+      const div = (uxp - uxm) / (2 * h) + (uyp - uym) / (2 * h);
+      expect(Math.abs(div)).toBeLessThan(1e-6);
+    }
+
+    const [uOutX, uOutY] = mixwellWindowedBrushVel(0.31, 0.0, dx, dy, eps);
+    expect(uOutX).toBe(0);
+    expect(uOutY).toBe(0);
+  });
+
+  it('finite segment Mixwell RDF pulls backward along stroke, completes thin full-span strokes, and preserves area', () => {
+    const r = 0.025;
+    const ax = 0.25;
+    const ay = 0.5;
+    const bx = 0.75;
+    const by = 0.5;
+
+    const [drx, dry] = evalMixwellSegmentReverseDrift(0.7, 0.5, r, ax, ay, bx, by, 'periodic', 'periodic');
+    expect(drx).toBeLessThan(-0.15);
+    expect(Math.abs(dry)).toBeLessThan(1e-6);
+
+    // Thin full-span centerline strokes must integrate all the way to stroke start (no mid-stroke truncation)
+    const [thinDrx] = evalMixwellSegmentReverseDrift(0.9, 0.5, 0.01, 0.1, 0.5, 0.9, 0.5, 'periodic', 'periodic');
+    expect(thinDrx).toBeCloseTo(-0.8, 2);
+    const [, brushedDry] = evalMixwellSegmentReverseDrift(
+      0.5,
+      0.01,
+      0.0035,
+      0.5,
+      1.0,
+      0.5,
+      0.0,
+      'walled',
+      'walled',
+    );
+    expect(brushedDry).toBeGreaterThan(0.9);
+
+    // Mirror symmetry across stroke axis y = 0.5
+    const [dxUp, dyUp] = evalMixwellSegmentReverseDrift(0.55, 0.53, r, ax, ay, bx, by, 'periodic', 'periodic');
+    const [dxDn, dyDn] = evalMixwellSegmentReverseDrift(0.55, 0.47, r, ax, ay, bx, by, 'periodic', 'periodic');
+    expect(dxUp).toBeCloseTo(dxDn, 5);
+    expect(dyUp).toBeCloseTo(-dyDn, 5);
+
+    // Area preservation: det(J) ≈ 1
+    const h = 1e-4;
+    const probes: [number, number][] = [
+      [0.5, 0.54],
+      [0.62, 0.45],
+      [0.35, 0.58],
+      [0.72, 0.56],
+    ];
+    for (const [px, py] of probes) {
+      const [rxp, ryp] = evalMixwellSegmentReverseDrift(px + h, py, r, ax, ay, bx, by, 'periodic', 'periodic');
+      const [rxm, rym] = evalMixwellSegmentReverseDrift(px - h, py, r, ax, ay, bx, by, 'periodic', 'periodic');
+      const [qxp, qyp] = evalMixwellSegmentReverseDrift(px, py + h, r, ax, ay, bx, by, 'periodic', 'periodic');
+      const [qxm, qym] = evalMixwellSegmentReverseDrift(px, py - h, r, ax, ay, bx, by, 'periodic', 'periodic');
+      const dxdx = 1 + (rxp - rxm) / (2 * h);
+      const dydx = (ryp - rym) / (2 * h);
+      const dxdy = (qxp - qxm) / (2 * h);
+      const dydy = 1 + (qyp - qym) / (2 * h);
+      const det = dxdx * dydy - dxdy * dydx;
+      expect(Math.abs(det - 1.0)).toBeLessThan(1.5e-2);
+    }
+  });
+
+  it('respects walled zero-normal-flux, ignores out-of-bounds walled tines, and preserves periodic seam continuity', () => {
+    const r = 0.025;
+    const [rxWall] = evalMixwellSegmentReverseDrift(0.0, 0.5, r, 0.04, 0.25, 0.04, 0.75, 'walled', 'walled');
+    expect(Math.abs(rxWall)).toBeLessThan(1e-5);
+
+    // Tines outside [0, 1] on a walled axis must produce zero velocity (no phantom inside-tray reflection)
+    expect(evalMixwellBoundaryVel(0.65, 0.5, 1.35, 0.5, 1, 0, 0.015, 'walled', 'walled')).toEqual([0, 0]);
+    expect(evalMixwellBoundaryVel(0.30, 0.5, -0.30, 0.5, 0, 1, 0.015, 'walled', 'walled')).toEqual([0, 0]);
+    expect(evalMixwellBoundaryVel(0.5, 0.2, 0.5, -0.2, 1, 0, 0.015, 'walled', 'walled')).toEqual([0, 0]);
+
+    // Periodic seam continuity
+    const [dxL, dyL] = evalMixwellSegmentReverseDrift(0.001, 0.5, r, 0.02, 0.2, 0.02, 0.8, 'periodic', 'periodic');
+    const [dxR, dyR] = evalMixwellSegmentReverseDrift(0.999, 0.5, r, 0.02, 0.2, 0.02, 0.8, 'periodic', 'periodic');
+    expect(Math.abs(dxL - dxR)).toBeLessThan(1e-2);
+    expect(Math.abs(dyL - dyR)).toBeLessThan(1e-2);
+  });
+
+  it('simultaneous multi-stroke passes are symmetric, tear-free across stroke bounds, and smooth across polyline vertices', () => {
+    const pass: CombPass = {
+      strokes: [
+        { points: [[0.2, 0.4], [0.8, 0.4]], radius: 0.02 },
+        { points: [[0.8, 0.6], [0.2, 0.6]], radius: 0.02 },
+      ],
+    };
+    const [px1, py1] = evalMixwellPassPullback(0.5, 0.43, pass, 'periodic', 'periodic');
+    const [px2, py2] = evalMixwellPassPullback(0.5, 0.57, pass, 'periodic', 'periodic');
+    expect((px1 - 0.5) + (px2 - 0.5)).toBeCloseTo(0, 4);
+    expect((py1 - 0.43) + (py2 - 0.57)).toBeCloseTo(0, 4);
+
+    // Crossing another stroke's bounding box edge (x = 0.5 for stroke 2 at x = 0.3, rMax = 0.2) must be continuous
+    const crossPass: CombPass = {
+      strokes: [
+        { points: [[0.1, 0.5], [0.9, 0.5]], radius: 0.02 },
+        { points: [[0.3, 0.2], [0.3, 0.8]], radius: 0.02 },
+      ],
+    };
+    const [cxL, cyL] = evalMixwellPassPullback(0.499, 0.5, crossPass, 'walled', 'walled');
+    const [cxR, cyR] = evalMixwellPassPullback(0.501, 0.5, crossPass, 'walled', 'walled');
+    expect(Math.hypot(cxR - cxL, cyR - cyL)).toBeLessThan(0.02);
+
+    // Curved polyline pass (`bouquet2way` arch pass) must maintain det(J) ≈ 1 across polyline vertices
+    const bouquet2WayArches = generateCombPattern('bouquet2way', 1.0)[2];
+    for (const h of [1e-4, 1e-5]) {
+      const px = 0.068;
+      const py = 0.95;
+      const [axp, ayp] = evalMixwellPassPullback(px + h, py, bouquet2WayArches, 'periodic', 'periodic');
+      const [axm, aym] = evalMixwellPassPullback(px - h, py, bouquet2WayArches, 'periodic', 'periodic');
+      const [bxp, byp] = evalMixwellPassPullback(px, py + h, bouquet2WayArches, 'periodic', 'periodic');
+      const [bxm, bym] = evalMixwellPassPullback(px, py - h, bouquet2WayArches, 'periodic', 'periodic');
+      const wrapDiff = (a: number, b: number) => a - b - Math.round(a - b);
+      const det =
+        (wrapDiff(axp, axm) / (2 * h)) * (wrapDiff(byp, bym) / (2 * h)) -
+        (wrapDiff(bxp, bxm) / (2 * h)) * (wrapDiff(ayp, aym) / (2 * h));
+      expect(det).toBeGreaterThan(0.95);
+      expect(det).toBeLessThan(1.05);
+    }
+
+    // Infinite-line simultaneous opposing pass has exact det(J) = 1
+    const infPass: CombPass = {
+      strokes: [
+        { points: [[0.0, 0.25], [1.0, 0.25]], radius: 0.015, infinite: true },
+        { points: [[1.0, 0.75], [0.0, 0.75]], radius: 0.015, infinite: true },
+      ],
+    };
+    const h = 1e-4;
+    const [axp, ayp] = evalMixwellPassPullback(0.5 + h, 0.32, infPass, 'periodic', 'periodic');
+    const [axm, aym] = evalMixwellPassPullback(0.5 - h, 0.32, infPass, 'periodic', 'periodic');
+    const [bxp, byp] = evalMixwellPassPullback(0.5, 0.32 + h, infPass, 'periodic', 'periodic');
+    const [bxm, bym] = evalMixwellPassPullback(0.5, 0.32 - h, infPass, 'periodic', 'periodic');
+    const det =
+      ((axp - axm) / (2 * h)) * ((byp - bym) / (2 * h)) -
+      ((bxp - bxm) / (2 * h)) * ((ayp - aym) / (2 * h));
+    expect(det).toBeCloseTo(1.0, 4);
+  });
+
+  it('builds centered multi-tine interactive comb passes matching cursor tine offsets', () => {
+    const offsets = getCombTineOffsets(5, 0.05);
+    expect(offsets).toEqual([-0.1, -0.05, 0, 0.05, 0.1]);
+
+    const pass = buildInteractiveCombPass(0.2, 0.5, 0.8, 0.5, 5, 0.05, 0.012);
+    expect(pass.strokes).toHaveLength(5);
+    for (let i = 0; i < 5; i++) {
+      expect(pass.strokes[i].radius).toBeCloseTo(0.012, 6);
+      expect(pass.strokes[i].points[0][0]).toBeCloseTo(0.2, 6);
+      expect(pass.strokes[i].points[1][0]).toBeCloseTo(0.8, 6);
+      expect(pass.strokes[i].points[0][1]).toBeCloseTo(0.5 + offsets[i], 6);
+    }
+
+    // Curved polyline: rigid rake normal perpendicular to overall chord translates all tines congruently
+    const wave: [number, number][] = [
+      [0.1, 0.5],
+      [0.1, 0.5], // duplicate should be filtered
+      [0.3, 0.62],
+      [0.5, 0.38],
+      [0.7, 0.5],
+    ];
+    const curved = buildInteractiveCombPolylinePass(wave, 3, 0.06, 0.01, 1.0, 'hybrid');
+    expect(curved).not.toBeNull();
+    expect(curved!.mode).toBe('hybrid');
+    expect(curved!.strokes).toHaveLength(3);
+    for (let i = 0; i < 3; i++) {
+      expect(curved!.strokes[i].points).toHaveLength(4);
+      expect(curved!.strokes[i].points[0][0]).toBeCloseTo(0.1, 6);
+      expect(curved!.strokes[i].points[1][1]).toBeCloseTo(0.62 + (i - 1) * 0.06, 6);
+      expect(curved!.strokes[i].points[3][0]).toBeCloseTo(0.7, 6);
+    }
+
+    // Degenerate / tiny click returns null
+    expect(buildInteractiveCombPolylinePass([[0.5, 0.5]], 5, 0.05, 0.01)).toBeNull();
+    expect(buildInteractiveCombPolylinePass([[0.5, 0.5], [0.50001, 0.5]], 5, 0.05, 0.01)).toBeNull();
+
+    // Very dense polylines are decimated safely while preserving endpoints
+    const dense: [number, number][] = [];
+    for (let k = 0; k < 300; k++) {
+      dense.push([0.1 + (k / 299) * 0.8, 0.5 + 0.05 * Math.sin((k / 299) * Math.PI * 2)]);
+    }
+    const decimated = buildInteractiveCombPolylinePass(dense, 4, 0.04, 0.008);
+    expect(decimated).not.toBeNull();
+    expect(decimated!.strokes[0].points.length).toBeLessThanOrEqual(128);
+    expect(decimated!.strokes[0].points[0][0]).toBeCloseTo(0.1, 6);
+    expect(decimated!.strokes[0].points.at(-1)![0]).toBeCloseTo(0.9, 6);
+  });
+});
+
+describe('Divergence-free 2D Curl Noise math', () => {
+  it('analytical curl noise velocity is non-zero, divergence-free, and periodic on periodic axes', () => {
+    const scale = 4;
+    const strength = 1.2;
+    const seed = 42;
+    const h = 1e-5;
+
+    let maxSpeed = 0;
+    const probes: [number, number][] = [
+      [0.13, 0.27],
+      [0.42, 0.71],
+      [0.81, 0.33],
+      [0.64, 0.88],
+    ];
+    for (const [x, y] of probes) {
+      const [ux, uy] = evalCurlNoiseVelocity(x, y, scale, strength, seed, 'periodic', 'periodic');
+      maxSpeed = Math.max(maxSpeed, Math.hypot(ux, uy));
+
+      const [uxp] = evalCurlNoiseVelocity(x + h, y, scale, strength, seed, 'periodic', 'periodic');
+      const [uxm] = evalCurlNoiseVelocity(x - h, y, scale, strength, seed, 'periodic', 'periodic');
+      const [, uyp] = evalCurlNoiseVelocity(x, y + h, scale, strength, seed, 'periodic', 'periodic');
+      const [, uym] = evalCurlNoiseVelocity(x, y - h, scale, strength, seed, 'periodic', 'periodic');
+      const div = (uxp - uxm) / (2 * h) + (uyp - uym) / (2 * h);
+      expect(Math.abs(div)).toBeLessThan(1e-4);
+    }
+    expect(maxSpeed).toBeGreaterThan(0.1);
+
+    const psi0 = evalCurlNoisePotential(0.0, 0.37, scale, seed, 'periodic', 'periodic');
+    const psi1 = evalCurlNoisePotential(1.0, 0.37, scale, seed, 'periodic', 'periodic');
+    expect(psi0).toBeCloseTo(psi1, 5);
+    const [u0x, u0y] = evalCurlNoiseVelocity(0.0, 0.37, scale, strength, seed, 'periodic', 'periodic');
+    const [u1x, u1y] = evalCurlNoiseVelocity(1.0, 0.37, scale, strength, seed, 'periodic', 'periodic');
+    expect(u0x).toBeCloseTo(u1x, 4);
+    expect(u0y).toBeCloseTo(u1y, 4);
+  });
+
+  it('vanishes normal component on walled boundaries and stays divergence-free inside the wall taper band', () => {
+    const scale = 4;
+    const strength = 1.0;
+    const seed = 7;
+    const h = 1e-5;
+
+    const psiWallX = evalCurlNoisePotential(0.0, 0.45, scale, seed, 'walled', 'walled');
+    const psiWallY = evalCurlNoisePotential(0.45, 1.0, scale, seed, 'walled', 'walled');
+    expect(Math.abs(psiWallX)).toBeLessThan(1e-7);
+    expect(Math.abs(psiWallY)).toBeLessThan(1e-7);
+
+    const [uxLeft] = evalCurlNoiseVelocity(0.0, 0.45, scale, strength, seed, 'walled', 'walled');
+    const [, uyTop] = evalCurlNoiseVelocity(0.45, 1.0, scale, strength, seed, 'walled', 'walled');
+    expect(Math.abs(uxLeft)).toBeLessThan(1e-5);
+    expect(Math.abs(uyTop)).toBeLessThan(1e-5);
+
+    // Check div(u) ≈ 0 inside the wall taper band (0 < x < 0.08, 0 < y < 0.08, and near x = 0.96)
+    for (const [x, y] of [
+      [0.03, 0.04],
+      [0.05, 0.52],
+      [0.96, 0.95],
+    ] as [number, number][]) {
+      const [uxp] = evalCurlNoiseVelocity(x + h, y, scale, strength, seed, 'walled', 'walled');
+      const [uxm] = evalCurlNoiseVelocity(x - h, y, scale, strength, seed, 'walled', 'walled');
+      const [, uyp] = evalCurlNoiseVelocity(x, y + h, scale, strength, seed, 'walled', 'walled');
+      const [, uym] = evalCurlNoiseVelocity(x, y - h, scale, strength, seed, 'walled', 'walled');
+      const div = (uxp - uxm) / (2 * h) + (uyp - uym) / (2 * h);
+      expect(Math.abs(div)).toBeLessThan(1e-4);
+    }
+
+    // Inflow axis: streamfunction vanishes at Dirichlet inlet x = 0 while staying divergence-free in taper band
+    expect(Math.abs(evalCurlNoisePotential(0.0, 0.45, scale, seed, 'inflow', 'walled'))).toBeLessThan(1e-7);
+    const [uxInlet] = evalCurlNoiseVelocity(0.0, 0.45, scale, strength, seed, 'inflow', 'walled');
+    expect(Math.abs(uxInlet)).toBeLessThan(1e-5);
+    const [uxIp] = evalCurlNoiseVelocity(0.03 + h, 0.5, scale, strength, seed, 'inflow', 'walled');
+    const [uxIm] = evalCurlNoiseVelocity(0.03 - h, 0.5, scale, strength, seed, 'inflow', 'walled');
+    const [, uyIp] = evalCurlNoiseVelocity(0.03, 0.5 + h, scale, strength, seed, 'inflow', 'walled');
+    const [, uyIm] = evalCurlNoiseVelocity(0.03, 0.5 - h, scale, strength, seed, 'inflow', 'walled');
+    expect(Math.abs((uxIp - uxIm) / (2 * h) + (uyIp - uyIm) / (2 * h))).toBeLessThan(1e-4);
+  });
+
+  it('scales physical comb substeps from tine radius and stroke length without capping at 10', () => {
+    const dt = 1 / 60;
+    const defaultStroke = computePhysicalCombSubsteps(0.8, 0.012, 128, dt);
+    // At r=0.012, simRes=128 (sigma=0.0168), substep jump 0.8/substeps must stay <= ~2*sigma (~0.034)
+    expect(defaultStroke.substeps).toBeGreaterThanOrEqual(24);
+    expect(0.8 / defaultStroke.substeps).toBeLessThanOrEqual(0.035);
+    expect(defaultStroke.subDt).toBeGreaterThan(0);
+    expect(defaultStroke.subDt).toBeLessThanOrEqual(dt);
+
+    // Strokes longer than one tray width get proportionally more substeps up to cap 64
+    const longStroke = computePhysicalCombSubsteps(1.6, 0.012, 128, dt);
+    expect(longStroke.substeps).toBeGreaterThan(defaultStroke.substeps);
+    expect(longStroke.substeps).toBeLessThanOrEqual(64);
+
+    // Very short strokes respect minimum substep floor of 4
+    const tinyStroke = computePhysicalCombSubsteps(0.04, 0.02, 64, dt);
+    expect(tinyStroke.substeps).toBe(4);
+    expect(tinyStroke.subDt).toBeGreaterThanOrEqual(0.2 * dt - 1e-12);
+  });
+});

@@ -79,9 +79,23 @@ A running log of papers, blog posts, and algorithms informing this digital marbl
 
 ---
 
-## Planned for Upcoming Milestones
+## Implemented in Milestone 4
 
-### Milestone 4 — Combing, Curl Noise & SVG Patterns
-- **Mixwell:** James, D. L., & James, E. (2026). *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing*. ACM Trans. Graph. 45(4) (SIGGRAPH 2026 Best Paper). *(Potential-flow cylindrical tine brushes and composable Reverse-Drift Functions for zero-blur combing.)*
-- **Curl Noise:** Bridson, R., Hourihan, J., & Nordenstam, M. (2007). *Curl-Noise for Procedural Fluid Flow*. ACM Trans. Graph. (SIGGRAPH 2007). *(Divergence-free procedural air distortion, as used in Amanda's marbling prototype.)*
-- **Amanda Ghassaei — Vector Combing & Novel Patterns (2022):** SVG layer-per-pass + `stroke-width`-to-tine-diameter format; two-way bouquet, two-way birdwing, dovetail, spiked, and dense-tine brushed styles.
+### Doug L. James & Ethan James — *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing* (SIGGRAPH 2026)
+- **Source:** James, D. L., & James, E. (2026). *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing*. ACM Trans. Graph. 45(4) (SIGGRAPH 2026 Best Paper); reference GLSL implementation [`dougjam/mixwell-2026`](https://github.com/dougjam/mixwell-2026) (MIT License).
+- **Ideas adopted:**
+  - Exact divergence-free 2D Stokes/potential-flow cylindrical-tine brush matrix $\mathbf{K}(\mathbf{v}; \varepsilon)$ with closed-form streamfunction $\psi(\mathbf{v}) = (\mathbf{v} \cdot \mathbf{d}^\perp)(1 - R/\sqrt{R^2 + \varepsilon^2})$ and $C^3$ septic-windowed compact-support cutoff for $C^2$-smooth zero-divergence pullback across periodic & walled (method-of-images) domains (`src/sim/combMath.ts`, `src/sim/shaders/combs.wgsl`).
+  - Closed-form infinite-stroke matched 1D series (`mixwellRdLine1D` in `src/sim/combMath.ts`, `rd_line_1d` / `apply_comb_infinite_pass` in `src/sim/shaders/combs.wgsl`), CPU reference tine insertion/removal maps (`mixwellTineInsertionMap`/`mixwellTineRemovalMap` in `src/sim/combMath.ts`), adaptive RK2 finite-stroke & simultaneous multi-stroke polyline Reverse-Drift Functions (`apply_comb_mixwell_pass`), and composable progressive warping of the decoupled `inkRes` 8-channel ink buffer (`src/sim/combs.ts`, `src/sim/shaders/combs.wgsl`).
+  - Three unified comb modes sharing one `CombPass`/`CombStroke` schema: `Analytic (Mixwell RDF)`, `Hybrid (RDF + Wake)` (divergence-free MAC wake impulse injection), and `Physical (Moving Tines)` (immersed-boundary cylindrical tines moving through the fluid solver).
+
+### Robert Bridson, Jim Hourihan & Marcus Nordenstam — *Curl-Noise for Procedural Fluid Flow* (SIGGRAPH 2007)
+- **Source:** Bridson, R., Hourihan, J., & Nordenstam, M. (2007). *Curl-Noise for Procedural Fluid Flow*. ACM Trans. Graph. 26(3) (SIGGRAPH 2007). *(Also used for the `Distortion (d)` air-puff mode in Amanda Ghassaei's Digital Marbling simulator.)*
+- **Ideas adopted:**
+  - Multi-octave gradient-noise corner streamfunction $\psi(x, y)$ with discrete MAC finite-difference curl $(u_{i,j}, v_{i,j}) = (\partial_y \psi, -\partial_x \psi)$ that telescopes identically to zero divergence across every fluid cell, periodic corner wrapping on periodic axes, smooth quintic wall/inlet taper on walled and Dirichlet-inflow edges, and solid-corner masking (`evalCurlNoisePotential`/`evalCurlNoiseVelocity` in `src/sim/combMath.ts`, `apply_curl_noise_u`/`apply_curl_noise_v` in `src/sim/shaders/combs.wgsl`).
+
+### Amanda Ghassaei — *Vector Combing, Novel Patterns & Print Export* (2022)
+- **Source:** [Digital Marbling blog post](https://blog.amandaghassaei.com/2022/10/25/digital-marbling/) (Oct 25, 2022).
+- **Ideas adopted:**
+  - SVG vector combing pattern importer (`src/sim/svgCombing.ts`): `<g>` layers as ordered simultaneous passes, `<line>`/`<polyline>`/`<polygon>`/`<path>` (discretized Béziers & elliptical arcs) preserving start→end stroke direction, `stroke-width` → tine diameter scaling (`Tine Width Scale`), `viewBox` + Y-flip mapping, nested SVG transforms, and per-pass/per-shape `data-mode`/`data-speed` attributes.
+  - Eight traditional & modern built-in marbling pattern presets (`bouquet`, `bouquet2way`, `birdwing`, `birdwing2way`, `dovetail`, `chrysanthemum`, `spiked`, `brushed`) in `src/sim/combPatterns.ts`.
+  - $2\times2$ seamless tiled preview, `Reset marbling`, GPU snapshot undo stack (`src/sim/history.ts`), replayable JSON recipe export/import, and High-DPI PNG export with injected `pHYs` DPI metadata (`src/sim/pngMetadata.ts`, `src/ui/export.ts`).

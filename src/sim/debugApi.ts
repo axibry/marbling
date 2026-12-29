@@ -1,6 +1,9 @@
 import type { GpuAdapterSummary, GpuDiagnosticError } from '../gpu/context';
 import type { SimulationEngine } from './engine';
 import type {
+  CombMode,
+  CombPass,
+  CombPatternName,
   FieldRect,
   InspectableField,
   ParametricObstacle,
@@ -17,6 +20,7 @@ export interface MarblingDebugApi {
   resume(): void;
   isPaused(): boolean;
   reset(): Promise<void>;
+  resetMarbling(): Promise<void>;
   setSeed(seed: number): void;
   step(count?: number, dt?: number): Promise<SimMetrics>;
   getConfig(): SimConfig;
@@ -25,13 +29,33 @@ export interface MarblingDebugApi {
   loadPreset(name: PresetName): Promise<void>;
   applyOp(op: RecipeOp): Promise<void>;
   runRecipe(ops: RecipeOp[]): Promise<SimMetrics>;
+  importRecipeJson(jsonText: string): Promise<SimMetrics>;
   exportRecipe(): RecipeOp[];
+  undo(): Promise<boolean>;
+  getUndoDepth(): number;
+  getUndoCapacity(): number;
+  canUndo(): boolean;
   getMetrics(): Promise<SimMetrics>;
   readField(field: InspectableField, rect?: FieldRect): Promise<number[]>;
   setViewMode(mode: ViewMode): void;
   refreshColors(style?: 'marbling' | 'suminagashi' | 'jovian'): Promise<void>;
   refreshDrops(): Promise<void>;
-  capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number }): Promise<string>;
+  applyCombPass(pass: CombPass, mode?: CombMode): Promise<void>;
+  applyCombPattern(
+    name?: CombPatternName,
+    opts?: { mode?: CombMode; tineWidthScale?: number },
+  ): Promise<void>;
+  importSvgPattern(
+    svgText: string,
+    opts?: { tineWidthScale?: number; mode?: CombMode },
+  ): Promise<CombPass[]>;
+  applyCurlNoise(opts?: {
+    strength?: number;
+    scale?: number;
+    seed?: number;
+    steps?: number;
+  }): Promise<void>;
+  capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number; dpi?: number }): Promise<string>;
   getErrors(): GpuDiagnosticError[];
   clearErrors(): void;
   getAdapterInfo(): GpuAdapterSummary;
@@ -64,6 +88,11 @@ export function attachDebugApi(
     },
     async reset() {
       await engine.reset();
+      engine.render();
+      onUiSync();
+    },
+    async resetMarbling() {
+      await engine.resetMarbling();
       engine.render();
       onUiSync();
     },
@@ -105,8 +134,31 @@ export function attachDebugApi(
       onUiSync();
       return m;
     },
+    async importRecipeJson(jsonText: string) {
+      const m = await engine.importRecipeJson(jsonText);
+      engine.render();
+      onUiSync();
+      return m;
+    },
     exportRecipe() {
       return engine.exportRecipe();
+    },
+    async undo() {
+      const restored = await engine.undo();
+      if (restored) {
+        engine.render();
+        onUiSync();
+      }
+      return restored;
+    },
+    getUndoDepth() {
+      return engine.getUndoDepth();
+    },
+    getUndoCapacity() {
+      return engine.getUndoCapacity();
+    },
+    canUndo() {
+      return engine.canUndo();
     },
     async getMetrics() {
       return engine.getMetrics();
@@ -129,6 +181,42 @@ export function attachDebugApi(
     },
     async refreshDrops() {
       await engine.refreshDrops();
+      await engine.gpu.device.queue.onSubmittedWorkDone();
+      engine.render();
+      onUiSync();
+    },
+    async applyCombPass(pass: CombPass, mode?: CombMode) {
+      await engine.applyCombPass(pass, mode);
+      await engine.gpu.device.queue.onSubmittedWorkDone();
+      engine.render();
+      onUiSync();
+    },
+    async applyCombPattern(
+      name?: CombPatternName,
+      opts?: { mode?: CombMode; tineWidthScale?: number },
+    ) {
+      await engine.applyCombPattern(name, opts);
+      await engine.gpu.device.queue.onSubmittedWorkDone();
+      engine.render();
+      onUiSync();
+    },
+    async importSvgPattern(
+      svgText: string,
+      opts?: { tineWidthScale?: number; mode?: CombMode },
+    ) {
+      const passes = await engine.importSvgPattern(svgText, opts);
+      await engine.gpu.device.queue.onSubmittedWorkDone();
+      engine.render();
+      onUiSync();
+      return passes;
+    },
+    async applyCurlNoise(opts?: {
+      strength?: number;
+      scale?: number;
+      seed?: number;
+      steps?: number;
+    }) {
+      await engine.applyCurlNoise(opts);
       await engine.gpu.device.queue.onSubmittedWorkDone();
       engine.render();
       onUiSync();

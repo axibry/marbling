@@ -1,0 +1,359 @@
+import type { GpuContext } from '../gpu/context';
+import { StorageBuffer } from '../gpu/bufferPool';
+import { cloneObstacles } from './obstacles';
+import { RECIPE_STATE_KEYS } from './recipeLog';
+import {
+  MAX_PIGMENTS,
+  clonePigments,
+  type BoundaryMode,
+  type ParametricObstacle,
+  type PigmentSpec,
+  type PresetName,
+  type RecipeOp,
+  type SimConfig,
+} from './types';
+
+/** Default maximum number of GPU undo snapshots kept in memory (spec: 10–15 steps). */
+export const DEFAULT_MAX_UNDO_STEPS = 15;
+/** Soft GPU memory budget (~420 MB) so <=512² holds 15, 1024² holds 10–12, and 2048² caps at 3. */
+export const DEFAULT_UNDO_BYTE_BUDGET = 420_000_000;
+
+/** Non-resolution recipe/physics config fields captured & restored atomically with each GPU snapshot. */
+export type UndoConfigSnapshot = {
+  preset: PresetName;
+  bcX: BoundaryMode;
+  bcY: BoundaryMode;
+} & Partial<Omit<SimConfig, 'simRes' | 'inkRes' | 'preset' | 'bcX' | 'bcY'>>;
+
+/**
+ * Declares which config settings a snapshot owns and should revert on `undo()`:
+ * - `'canvas'`: ink/velocity/obstacle ops — keeps user setting tweaks made after the snapshot.
+ * - `'palette'`: palette mutations (`set-palette` / `refreshColors`) — reverts palette fields only.
+ * - `'preset'`: preset switches (`loadPreset` / `setConfig({ preset })`) — reverts preset-owned fields only.
+ */
+export type UndoRestoreScope = 'canvas' | 'palette' | 'preset';
+
+export const PALETTE_UNDO_KEYS = ['pigments', 'paperColor', 'numColors'] as const;
+export const PRESET_UNDO_KEYS = [
+  'preset',
+  'bcX',
+  'bcY',
+  'buoyancy',
+  'pigments',
+  'paperColor',
+  'numColors',
+] as const;
+
+export interface UndoMetadata {
+  scope: UndoRestoreScope;
+  config: UndoConfigSnapshot;
+  obstacles: ParametricObstacle[];
+  stepCount: number;
+  simTime: number;
+  recipeOps: RecipeOp[];
+  autoPigmentCursor: number;
+  paletteSeedCounter: number;
+  stoneSeedCounter: number;
+  curlNoiseSeedCounter: number;
+  uiPreviewInkVolume: number;
+}
+
+export interface PoppedUndoRestore {
+  meta: UndoMetadata;
+  /**
+   * Releases the popped snapshot's GPU buffers. Callers MUST invoke this AFTER submitting the
+   * command encoder passed to `popAndRestore` (pass `sync = true` after awaiting `onSubmittedWorkDone()`,
+   * or `sync = false` right after `queue.submit()` to defer destruction until queue completion).
+   */
+  release: (sync?: boolean) => void;
+}
+
+export type SnapshotBufferFactory = (
+  label: string,
+  count: number,
+  elementBytes: number,
+) => StorageBuffer;
+
+interface UndoSnapshot {
+  dye: StorageBuffer;
+  u: StorageBuffer;
+  v: StorageBuffer;
+  meta: UndoMetadata;
+}
+
+/**
+ * Extracts all non-resolution recipe & physics config fields from a live `SimConfig`
+ * (deep-cloning `pigments`) so `undo()` can restore scoped fields and diff preserved settings.
+ */
+export function extractUndoConfigSnapshot(cfg: SimConfig): UndoConfigSnapshot {
+  const snap: UndoConfigSnapshot = {
+    preset: cfg.preset,
+    bcX: cfg.bcX,
+    bcY: cfg.bcY,
+  };
+  for (const key of RECIPE_STATE_KEYS) {
+    if (key === 'simRes' || key === 'inkRes') continue;
+    const val = cfg[key];
+    (snap as Record<string, unknown>)[key] =
+      key === 'pigments' ? clonePigments(val as PigmentSpec[]) : val;
+  }
+  return snap;
+}
+
+function pigmentsEqual(a: readonly PigmentSpec[] | undefined, b: readonly PigmentSpec[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].color !== b[i].color ||
+      a[i].opacity !== b[i].opacity ||
+      a[i].density !== b[i].density ||
+      a[i].surfactant !== b[i].surfactant ||
+      a[i].viscosity !== b[i].viscosity
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Applies only the config fields owned by `scope` from `snapCfg` onto `liveCfg`
+ * (plus `bcX`/`bcY` when `forceRestoreBcs` is set for obstacle/domain topology safety),
+ * leaving unrelated user settings modified after the snapshot untouched.
+ */
+export function applyScopedUndoConfig(
+  liveCfg: SimConfig,
+  snapCfg: UndoConfigSnapshot,
+  scope: UndoRestoreScope,
+  forceRestoreBcs = false,
+): void {
+  const keys: readonly (keyof UndoConfigSnapshot)[] =
+    scope === 'preset' ? PRESET_UNDO_KEYS : scope === 'palette' ? PALETTE_UNDO_KEYS : [];
+
+  for (const key of keys) {
+    const val = snapCfg[key];
+    if (val === undefined) continue;
+    (liveCfg as unknown as Record<string, unknown>)[key] =
+      key === 'pigments' ? clonePigments(val as PigmentSpec[]) : val;
+  }
+  if (forceRestoreBcs) {
+    liveCfg.bcX = snapCfg.bcX;
+    liveCfg.bcY = snapCfg.bcY;
+  }
+}
+
+/**
+ * Computes the minimal recipe-state config patch for settings kept across a scoped undo
+ * (i.e. fields that differ between the snapshot's original config and the post-undo live config).
+ */
+export function diffUndoKeptRecipeConfig(
+  snapCfg: UndoConfigSnapshot,
+  postUndoCfg: SimConfig,
+): Partial<SimConfig> {
+  const diff: Partial<SimConfig> = {};
+  if (postUndoCfg.bcX !== snapCfg.bcX) diff.bcX = postUndoCfg.bcX;
+  if (postUndoCfg.bcY !== snapCfg.bcY) diff.bcY = postUndoCfg.bcY;
+  for (const key of RECIPE_STATE_KEYS) {
+    if (key === 'simRes' || key === 'inkRes') continue;
+    if (key === 'pigments') {
+      if (!pigmentsEqual(snapCfg.pigments, postUndoCfg.pigments)) {
+        diff.pigments = clonePigments(postUndoCfg.pigments);
+      }
+    } else if (postUndoCfg[key] !== snapCfg[key]) {
+      (diff as Record<string, unknown>)[key] = postUndoCfg[key];
+    }
+  }
+  return diff;
+}
+
+function cloneUndoConfigSnapshot(cfg: UndoConfigSnapshot): UndoConfigSnapshot {
+  const out: UndoConfigSnapshot = { ...cfg };
+  if (cfg.pigments !== undefined) {
+    out.pigments = clonePigments(cfg.pigments);
+  }
+  return out;
+}
+
+/**
+ * Computes memory-safe undo capacity for `(simRes, inkRes)`:
+ * - `<= 512²` ink: 15 snapshots (<= 135 MB)
+ * - `(256, 1024)` ink: 12 snapshots; `(1024, 1024)`: 10 snapshots (within 10–15 spec)
+ * - `2048²` ink: 3 snapshots (prevents VRAM exhaustion)
+ */
+export function computeUndoCapacity(
+  simRes: number,
+  inkRes: number,
+  maxSteps = DEFAULT_MAX_UNDO_STEPS,
+  byteBudget = DEFAULT_UNDO_BYTE_BUDGET,
+): number {
+  const capMax = Math.max(1, Math.floor(maxSteps));
+  const dyeBytes = inkRes * inkRes * MAX_PIGMENTS * 4;
+  const velBytes = ((simRes + 1) * simRes + simRes * (simRes + 1)) * 4;
+  const snapshotBytes = Math.max(1, dyeBytes + velBytes);
+  const byBudget = Math.floor(byteBudget / snapshotBytes);
+  return Math.min(capMax, Math.max(3, byBudget));
+}
+
+function cloneUndoMetadata(meta: UndoMetadata): UndoMetadata {
+  return {
+    scope: meta.scope,
+    config: cloneUndoConfigSnapshot(meta.config),
+    obstacles: cloneObstacles(meta.obstacles),
+    stepCount: meta.stepCount,
+    simTime: meta.simTime,
+    recipeOps: meta.recipeOps.map((op) => structuredClone(op)),
+    autoPigmentCursor: meta.autoPigmentCursor,
+    paletteSeedCounter: meta.paletteSeedCounter,
+    stoneSeedCounter: meta.stoneSeedCounter,
+    curlNoiseSeedCounter: meta.curlNoiseSeedCounter,
+    uiPreviewInkVolume: meta.uiPreviewInkVolume,
+  };
+}
+
+/**
+ * Lazy GPU snapshot undo stack capturing full 8-channel ink thickness (`dye`), staggered MAC
+ * velocity (`u`, `v`), full non-resolution physics/palette config, obstacles, recipe history,
+ * and deterministic counters.
+ *
+ * Recycles evicted oldest snapshot GPU buffers when at capacity to avoid reallocation churn,
+ * and ensures popped/cleared GPU buffers are never destroyed before their copy work finishes.
+ */
+export class UndoHistory {
+  private readonly gpu: GpuContext;
+  private readonly makeBuffer: SnapshotBufferFactory;
+  private simRes: number;
+  private inkRes: number;
+  private _capacity: number;
+  private stack: UndoSnapshot[] = [];
+  private serial = 0;
+
+  constructor(
+    gpu: GpuContext,
+    simRes: number,
+    inkRes: number,
+    bufferFactory?: SnapshotBufferFactory,
+  ) {
+    this.gpu = gpu;
+    this.simRes = simRes;
+    this.inkRes = inkRes;
+    this._capacity = computeUndoCapacity(simRes, inkRes);
+    this.makeBuffer =
+      bufferFactory ?? ((label, count, elementBytes) => new StorageBuffer(gpu, label, count, elementBytes));
+  }
+
+  get depth(): number {
+    return this.stack.length;
+  }
+
+  get capacity(): number {
+    return this._capacity;
+  }
+
+  get canUndo(): boolean {
+    return this.stack.length > 0;
+  }
+
+  private destroySnapshot(snap: UndoSnapshot, sync: boolean): void {
+    const destroyAll = () => {
+      snap.dye.destroy();
+      snap.u.destroy();
+      snap.v.destroy();
+    };
+    if (sync) {
+      destroyAll();
+      return;
+    }
+    void this.gpu.device.queue.onSubmittedWorkDone().then(destroyAll, destroyAll);
+  }
+
+  /**
+   * Encodes GPU copies of `dye`, `u`, `v` into a snapshot (recycling the oldest evicted slot
+   * if already at capacity) and deep-clones CPU metadata.
+   */
+  pushSnapshot(
+    encoder: GPUCommandEncoder,
+    dyeSrc: StorageBuffer,
+    uSrc: StorageBuffer,
+    vSrc: StorageBuffer,
+    meta: UndoMetadata,
+  ): void {
+    let dye: StorageBuffer;
+    let u: StorageBuffer;
+    let v: StorageBuffer;
+
+    if (this.stack.length >= this._capacity) {
+      const recycled = this.stack.shift()!;
+      dye = recycled.dye;
+      u = recycled.u;
+      v = recycled.v;
+    } else {
+      const id = ++this.serial;
+      const m = this.inkRes;
+      const n = this.simRes;
+      dye = this.makeBuffer(`undo:dye:${id}`, m * m * 2, 16);
+      u = this.makeBuffer(`undo:u:${id}`, (n + 1) * n, 4);
+      v = this.makeBuffer(`undo:v:${id}`, n * (n + 1), 4);
+    }
+
+    dye.copyFrom(encoder, dyeSrc);
+    u.copyFrom(encoder, uSrc);
+    v.copyFrom(encoder, vSrc);
+
+    this.stack.push({
+      dye,
+      u,
+      v,
+      meta: cloneUndoMetadata(meta),
+    });
+  }
+
+  /**
+   * Pops the most recent snapshot and encodes GPU restoration copies into `dyeDst`/`uDst`/`vDst`.
+   * Returns `{ meta, release }` without scheduling buffer destruction yet; the caller MUST invoke
+   * `release(false)` AFTER submitting `encoder` (or `release(true)` after awaiting `onSubmittedWorkDone`).
+   */
+  popAndRestore(
+    encoder: GPUCommandEncoder,
+    dyeDst: StorageBuffer,
+    uDst: StorageBuffer,
+    vDst: StorageBuffer,
+  ): PoppedUndoRestore | null {
+    const snap = this.stack.pop();
+    if (!snap) return null;
+
+    dyeDst.copyFrom(encoder, snap.dye);
+    uDst.copyFrom(encoder, snap.u);
+    vDst.copyFrom(encoder, snap.v);
+
+    let released = false;
+    return {
+      meta: cloneUndoMetadata(snap.meta),
+      release: (sync = false) => {
+        if (released) return;
+        released = true;
+        this.destroySnapshot(snap, sync);
+      },
+    };
+  }
+
+  /** Clears all stored snapshots and destroys their GPU buffers (deferred by default). */
+  clear(sync = false): void {
+    const old = this.stack;
+    this.stack = [];
+    for (const snap of old) {
+      this.destroySnapshot(snap, sync);
+    }
+  }
+
+  /** Clears stale snapshots and updates capacity after a `simRes` or `inkRes` change. */
+  resetDimensions(newSimRes: number, newInkRes: number): void {
+    this.clear(false);
+    this.simRes = newSimRes;
+    this.inkRes = newInkRes;
+    this._capacity = computeUndoCapacity(newSimRes, newInkRes);
+  }
+
+  destroy(): void {
+    this.clear(true);
+  }
+}

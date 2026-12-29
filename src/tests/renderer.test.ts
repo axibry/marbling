@@ -240,6 +240,14 @@ describe('FluidRenderer per-view shader split', () => {
       renderer.renderToCanvas(grid, flowMap, 'dye', false, 'periodic', 'periodic', 1.0);
       expect(createdBindGroups.length).toBe(7);
 
+      // Verify renderToCanvas enables showTileLines (paramsU32[7] === 1)
+      const writeCalls = mockDevice.queue.writeBuffer.mock.calls;
+      const lastArg = writeCalls[writeCalls.length - 1][2];
+      const lastBuf =
+        lastArg instanceof ArrayBuffer ? lastArg : (lastArg as ArrayBufferView).buffer;
+      const lastU32 = new Uint32Array(lastBuf);
+      expect(lastU32[7]).toBe(1);
+
       // clearCache forces recreation on next draw
       renderer.clearCache();
       renderer.renderToCanvas(grid, flowMap, 'dye', false, 'periodic', 'periodic', 1.0);
@@ -249,5 +257,18 @@ describe('FluidRenderer per-view shader split', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('gates 2x2 tile guide lines on showTileLines in render.wgsl and doubles default 2x2 PNG export size up to GPU limits', async () => {
+    expect(renderWgsl).toMatch(/\bshowTileLines:\s*u32/);
+    expect(renderWgsl).toMatch(/if\s*\(\s*params\.showTileLines\s*!=\s*0u\s*\)/);
+
+    const { computeExportPngSize } = await import('../ui/export');
+    expect(computeExportPngSize(1024, false, 8192)).toBe(1024);
+    expect(computeExportPngSize(1024, true, 8192)).toBe(2048);
+    expect(computeExportPngSize(512, false, 8192)).toBe(1024);
+    expect(computeExportPngSize(512, true, 8192)).toBe(2048);
+    expect(computeExportPngSize(2048, true, 8192)).toBe(4096);
+    expect(computeExportPngSize(2048, true, 2048)).toBe(2048);
   });
 });

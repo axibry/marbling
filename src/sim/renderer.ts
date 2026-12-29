@@ -187,6 +187,7 @@ export class FluidRenderer {
     bcX: BoundaryMode,
     bcY: BoundaryMode,
     gain: number,
+    showTileLines: boolean,
   ): void {
     this.paramsU32[0] = grid.n;
     this.paramsU32[1] = viewModeToInt(viewMode);
@@ -195,7 +196,7 @@ export class FluidRenderer {
     this.paramsU32[4] = boundaryModeToInt(bcY);
     this.paramsF32[5] = gain;
     this.paramsU32[6] = flowMap.inkRes;
-    this.paramsU32[7] = 0;
+    this.paramsU32[7] = showTileLines ? 1 : 0;
     this.paramsBuf.write(new Uint8Array(this.paramsData));
   }
 
@@ -215,7 +216,7 @@ export class FluidRenderer {
       const w = Math.max(64, Math.min(this.gpu.canvas.width || 512, 1024));
       const h = Math.max(64, Math.min(this.gpu.canvas.height || 512, 1024));
       this.offscreenBlitInFlight = true;
-      void this.renderOffscreenPixels(grid, flowMap, viewMode, tiled, bcX, bcY, gain, w, h)
+      void this.renderOffscreenPixels(grid, flowMap, viewMode, tiled, bcX, bcY, gain, w, h, true)
         .then((rgba) => {
           const ctx2d = this.gpu.context2d;
           if (!ctx2d) return;
@@ -232,7 +233,7 @@ export class FluidRenderer {
       return true;
     }
 
-    this.writeParams(grid, flowMap, viewMode, tiled, bcX, bcY, gain);
+    this.writeParams(grid, flowMap, viewMode, tiled, bcX, bcY, gain, true);
     const { pipeline, bindGroup } = this.getBindGroup(grid, flowMap, viewMode, 'canvas');
     const textureView = this.gpu.context.getCurrentTexture().createView();
     const encoder = this.gpu.device.createCommandEncoder({ label: 'render:canvas' });
@@ -264,8 +265,9 @@ export class FluidRenderer {
     gain: number,
     width: number,
     height: number,
+    showTileLines: boolean,
   ): Promise<Uint8ClampedArray<ArrayBuffer>> {
-    this.writeParams(grid, flowMap, viewMode, tiled, bcX, bcY, gain);
+    this.writeParams(grid, flowMap, viewMode, tiled, bcX, bcY, gain, showTileLines);
     const { pipeline, bindGroup } = this.getBindGroup(grid, flowMap, viewMode, 'capture');
 
     const tex = this.gpu.device.createTexture({
@@ -340,6 +342,7 @@ export class FluidRenderer {
       gain,
       width,
       height,
+      false,
     );
 
     const canvas2d = document.createElement('canvas');

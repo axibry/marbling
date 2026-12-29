@@ -48,6 +48,15 @@ export const RECIPE_STATE_KEYS = [
   'dropSurfactant',
   'surfacePressure',
   'suminagashiRings',
+  'combMode',
+  'combTines',
+  'combSpacing',
+  'combTineRadius',
+  'combTineWidthScale',
+  'combWakeStrength',
+  'combPattern',
+  'curlNoiseStrength',
+  'curlNoiseScale',
 ] as const;
 
 export function buildInitialRecipe(config: SimConfig, name: PresetName): RecipeOp[] {
@@ -135,6 +144,10 @@ export class RecipeLog {
       delete logged.project;
     }
     this.ops.push(logged);
+  }
+
+  replace(ops: readonly RecipeOp[]): void {
+    this.ops = ops.map((op) => structuredClone(op));
   }
 
   export(): RecipeOp[] {
