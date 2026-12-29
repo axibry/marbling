@@ -8,9 +8,15 @@ import {
   type VelocityFieldBlend,
   type VelocityImageMode,
 } from '../sim/velocityField';
-import { clonePigments, type SimConfig, type SimMetrics } from '../sim/types';
+import { clonePigments, type InkRes, type SimConfig, type SimMetrics } from '../sim/types';
 import { VALID_WORKFLOWS, WORKFLOW_PRESETS } from '../sim/workflows';
-import { exportPngFile, exportRecipeFile, promptImageFile, promptTextFile } from './export';
+import {
+  exportPngFile,
+  exportPrintPngFile,
+  exportRecipeFile,
+  promptImageFile,
+  promptTextFile,
+} from './export';
 
 export interface PaneController {
   syncFromEngine(): void;
@@ -729,6 +735,57 @@ export function createControlPane(
     void exportPngFile(engine, { tiled: true }).catch((err) => {
       onNotice?.(`2×2 PNG export failed: ${err instanceof Error ? err.message : String(err)}`);
     });
+  });
+
+  const printUi: { size: number; replayInkRes: InkRes | 'current' } = {
+    size: 4096,
+    replayInkRes: 'current',
+  };
+  viewFolder.addBinding(printUi, 'size', {
+    label: 'Print Size',
+    options: {
+      '2048px (2K)': 2048,
+      '4096px (4K)': 4096,
+      '8192px (8K)': 8192,
+    },
+  });
+  viewFolder.addBinding(printUi, 'replayInkRes', {
+    label: 'Print Ink Res',
+    options: {
+      Current: 'current',
+      '1024×1024': 1024,
+      '2048×2048': 2048,
+    },
+  });
+  const printExportBtn = viewFolder.addButton({ title: 'Export 4K–8K Print' });
+  let printExportInFlight = false;
+  printExportBtn.on('click', () => {
+    if (printExportInFlight) return;
+    printExportInFlight = true;
+    printExportBtn.disabled = true;
+    onNotice?.(`Preparing ${printUi.size}px print export…`);
+    void exportPrintPngFile(engine, {
+      size: printUi.size,
+      dpi: state.exportDpi,
+      tiled: state.tiledPreview,
+      replayInkRes: printUi.replayInkRes,
+      onProgress: (phase, done, total) => {
+        const label = phase === 'replay' ? 'Replaying recipe' : 'Rendering tile';
+        onNotice?.(`${label} (${done}/${total})…`);
+      },
+    })
+      .then((res) => {
+        onNotice?.(
+          `Exported ${res.width}×${res.height} PNG at ${res.dpi} DPI (${res.tilesRendered} tiles, ${res.replayInkRes}² ink).`,
+        );
+      })
+      .catch((err) => {
+        onNotice?.(`Print export failed: ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => {
+        printExportInFlight = false;
+        printExportBtn.disabled = false;
+      });
   });
 
   viewFolder.addButton({ title: 'Export Recipe JSON' }).on('click', () => {

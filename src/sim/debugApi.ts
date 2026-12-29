@@ -1,10 +1,12 @@
 import type { GpuAdapterSummary, GpuDiagnosticError } from '../gpu/context';
 import type { SimulationEngine } from './engine';
+import { bytesToDataUrl } from './pngMetadata';
 import type {
   CombMode,
   CombPass,
   CombPatternName,
   FieldRect,
+  InkRes,
   InspectableField,
   ParametricObstacle,
   PresetName,
@@ -63,6 +65,21 @@ export interface MarblingDebugApi {
   }): Promise<void>;
   applyVelocityField(field: VelocityFieldSpec): Promise<void>;
   capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number; dpi?: number }): Promise<string>;
+  exportPrintPNG(opts: {
+    size: number;
+    dpi?: number;
+    tiled?: boolean;
+    replayInkRes?: InkRes | 'current';
+    tileSize?: number;
+    viewMode?: ViewMode;
+  }): Promise<{
+    dataUrl: string;
+    width: number;
+    height: number;
+    dpi: number;
+    replayInkRes: InkRes;
+    tilesRendered: number;
+  }>;
   getErrors(): GpuDiagnosticError[];
   clearErrors(): void;
   getAdapterInfo(): GpuAdapterSummary;
@@ -244,6 +261,17 @@ export function attachDebugApi(
     },
     async capturePNG(opts) {
       return engine.capturePNG(opts);
+    },
+    async exportPrintPNG(opts) {
+      const res = await engine.exportPrintPNG(opts);
+      return {
+        dataUrl: bytesToDataUrl(res.bytes, 'image/png'),
+        width: res.width,
+        height: res.height,
+        dpi: res.dpi,
+        replayInkRes: res.replayInkRes,
+        tilesRendered: res.tilesRendered,
+      };
     },
     getErrors() {
       return engine.gpu.getErrors();

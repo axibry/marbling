@@ -10,6 +10,7 @@ import { DropSystem } from './drops';
 import { CombSystem } from './combs';
 import { TurbulenceSystem } from './turbulence';
 import { VelocityFieldSystem } from './velocityField';
+import { computePrintExportPlan, preparePrintReplayRecipe } from './offlineExport';
 import { buildWorkflowRecipe, sanitizeWorkflowOverrides } from './workflows';
 import {
   UndoHistory,
@@ -86,6 +87,7 @@ import {
   type CombPass,
   type CombPatternName,
   type FieldRect,
+  type InkRes,
   type InspectableField,
   type ParametricObstacle,
   type PigmentSpec,
@@ -178,6 +180,7 @@ export class SimulationEngine {
   private interactiveRenderDirty = false;
   private pendingVelWindowReset = false;
   private suspendUndoReset = false;
+  private suppressConfigEmit = false;
   private dragObstacleSessionId = 0;
   private dragObstacleTargetIndex = -1;
   private dragObstacleOrigin: [number, number] = [0.5, 0.5];
@@ -818,6 +821,7 @@ export class SimulationEngine {
 
   private emitConfig(): void {
     this.markStateDirty();
+    if (this.suppressConfigEmit) return;
     const snap = this.getConfig();
     for (const listener of this.configListeners) {
       listener(snap);
@@ -1225,6 +1229,7 @@ export class SimulationEngine {
     patch: Partial<SimConfig>,
     record: boolean,
     pushUndo = record,
+    skipPresetReload = false,
   ): Promise<void> {
     validateConfigPatch(patch);
     this.resetDragObstacleBurst();
@@ -1283,7 +1288,7 @@ export class SimulationEngine {
 
     let didResetGrid = false;
     if (this.config.simRes !== prevRes) {
-      await this.reallocateGrid(this.config.simRes, this.config.inkRes);
+      await this.reallocateGrid(this.config.simRes, this.config.inkRes, !skipPresetReload);
       didResetGrid = true;
     } else if (this.config.inkRes !== prevInkRes) {
       await this.gpu.device.queue.onSubmittedWorkDone();
@@ -1294,7 +1299,9 @@ export class SimulationEngine {
       }
       this.renderer.clearCache();
       this.clearKernelBindCaches();
-      await this.loadPresetUnlocked(this.config.preset, false, false, false, false, false);
+      if (!skipPresetReload) {
+        await this.loadPresetUnlocked(this.config.preset, false, false, false, false, false);
+      }
       didResetGrid = true;
     } else if (patch.preset !== undefined && patch.preset !== prevPreset) {
       await this.loadPresetUnlocked(this.config.preset, false, false, false, false, false);
@@ -1574,6 +1581,7 @@ export class SimulationEngine {
     record: boolean,
     pushUndo = false,
     overrides?: Partial<SimConfig>,
+    skipBackup = false,
   ): Promise<void> {
     if (!isValidWorkflow(name)) {
       throw new Error(`Invalid workflow "${String(name)}". Expected one of: ${VALID_WORKFLOWS.join(', ')}`);
@@ -1591,6 +1599,39 @@ export class SimulationEngine {
     const ops = buildWorkflowRecipe(name, wfSeed, overrides);
     for (const op of ops) {
       validateRecipeOp(op);
+    }
+
+    if (skipBackup && !pushUndo) {
+      try {
+        let explicitBuoyancy = false;
+        let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
+        let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
+        for (const op of ops) {
+          const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
+          const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
+          const preserveTurbulence = op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
+          await this.applyOpUnlocked(
+            op,
+            false,
+            preserveBuoyancy,
+            preservePalette,
+            false,
+            preserveTurbulence,
+          );
+          explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
+          explicitPalette = nextExplicitPalette(explicitPalette, op);
+          explicitTurbulence = nextExplicitTurbulence(explicitTurbulence, op);
+        }
+        await this.gpu.device.queue.onSubmittedWorkDone();
+        if (record) {
+          this.recipeLog.resetFromWorkflow(this.config, name, wfSeed, overrides);
+        }
+        this.emitNotice('');
+        this.emitConfig();
+        return;
+      } finally {
+        this.clearDragObstacleSession();
+      }
     }
 
     const backupConfig = this.getConfig();
@@ -2760,6 +2801,8 @@ export class SimulationEngine {
     preservePaletteOnPreset: ExplicitPaletteFlags = NO_EXPLICIT_PALETTE,
     pushUndo = false,
     preserveTurbulenceOnPreset: ExplicitTurbulenceFlags = NO_EXPLICIT_TURBULENCE,
+    skipPresetReload = false,
+    skipWorkflowBackup = false,
   ): Promise<void> {
     validateRecipeOp(op);
     this.resetDragObstacleBurst();
@@ -3168,7 +3211,7 @@ export class SimulationEngine {
       }
 
       case 'config': {
-        await this.setConfigUnlocked(op.patch, record, pushUndo);
+        await this.setConfigUnlocked(op.patch, record, pushUndo, skipPresetReload);
         return;
       }
 
@@ -3202,7 +3245,14 @@ export class SimulationEngine {
       }
 
       case 'workflow': {
-        await this.applyWorkflowUnlocked(op.name, op.seed, record, pushUndo, op.overrides);
+        await this.applyWorkflowUnlocked(
+          op.name,
+          op.seed,
+          record,
+          pushUndo,
+          op.overrides,
+          skipWorkflowBackup,
+        );
         return;
       }
     }
@@ -3422,6 +3472,273 @@ export class SimulationEngine {
       return bytesToDataUrl(injected, 'image/png');
     }
     return rawDataUrl;
+  }
+
+  /**
+   * Renders a high-resolution (up to 8K) tiled PNG with injected `pHYs` DPI metadata.
+   * When `replayInkRes` differs from the live `inkRes`, atomically backs up the live session
+   * (`dye`, `u`, `v`, `p`, and `mapStats.inkReinitCount`), replays the active recipe at the target
+   * resolution (keeping the live undo stack untouched and suppressing intermediate UI emits),
+   * renders all tiles, and unconditionally restores the live state in `finally`. Like `undo()`,
+   * restoring rebakes the flow-map/LFM windows to identity on top of the restored fields.
+   */
+  async exportPrintPNG(opts: {
+    size: number;
+    dpi?: number;
+    tiled?: boolean;
+    replayInkRes?: InkRes | 'current';
+    tileSize?: number;
+    viewMode?: ViewMode;
+    onProgress?: (phase: 'replay' | 'render', done: number, total: number) => void;
+    signal?: AbortSignal;
+  }): Promise<{
+    bytes: Uint8Array;
+    width: number;
+    height: number;
+    dpi: number;
+    replayInkRes: InkRes;
+    tilesRendered: number;
+  }> {
+    if (opts.viewMode !== undefined && !isValidViewMode(opts.viewMode)) {
+      throw new Error(
+        `Invalid viewMode "${String(opts.viewMode)}". Expected one of: ${VALID_VIEW_MODES.join(', ')}`,
+      );
+    }
+    return this.runExclusive(async () => {
+      if (opts.signal?.aborted) {
+        throw new Error('Print export cancelled.');
+      }
+      const dpi = opts.dpi ?? this.config.exportDpi;
+      const limits = {
+        maxStorageBufferBindingSize: this.gpu.device.limits.maxStorageBufferBindingSize,
+        maxTextureDimension2D: this.gpu.device.limits.maxTextureDimension2D,
+      };
+      const plan = computePrintExportPlan(
+        {
+          size: opts.size,
+          dpi,
+          tileSize: opts.tileSize,
+          currentInkRes: this.flowMap.inkRes,
+          replayInkRes: opts.replayInkRes,
+        },
+        limits,
+      );
+      const viewMode = opts.viewMode ?? this.config.viewMode;
+      const tiled = opts.tiled ?? this.config.tiledPreview;
+      const viewGain = this.config.viewGain;
+
+      const liveRecipe = plan.needsReplay ? this.exportRecipe() : [];
+      if (!plan.needsReplay || liveRecipe.length === 0) {
+        const rawBytes = await this.renderer.captureTiledPngBytes(
+          this.grid,
+          this.flowMap,
+          viewMode,
+          tiled,
+          this.config.bcX,
+          this.config.bcY,
+          viewGain,
+          plan,
+          (done, total) => opts.onProgress?.('render', done, total),
+          opts.signal,
+        );
+        const bytes = injectPngDpi(rawBytes, plan.dpi);
+        return {
+          bytes,
+          width: plan.size,
+          height: plan.size,
+          dpi: plan.dpi,
+          replayInkRes: this.flowMap.inkRes,
+          tilesRendered: plan.tiles.length,
+        };
+      }
+
+      const backupConfig = this.getConfig();
+      const backupObstacles = cloneObstacles(this.obstacles);
+      const backupRecipe = liveRecipe;
+      const backupStepCount = this.stepCount;
+      const backupSimTime = this.simTime;
+      const backupAutoPigmentCursor = this.autoPigmentCursor;
+      const backupPaletteSeedCounter = this.paletteSeedCounter;
+      const backupStoneSeedCounter = this.stoneSeedCounter;
+      const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
+      const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
+      const backupPendingVelWindowReset = this.pendingVelWindowReset;
+      const backupN = this.grid.n;
+      const backupM = this.flowMap.inkRes;
+
+      const allocatedBackups: StorageBuffer[] = [];
+      let backupDye: StorageBuffer;
+      let backupU: StorageBuffer;
+      let backupV: StorageBuffer;
+      let backupP: StorageBuffer;
+      let backupMapStats: StorageBuffer;
+      try {
+        backupDye = new StorageBuffer(this.gpu, 'print:backup:dye', backupM * backupM * 2, 16);
+        allocatedBackups.push(backupDye);
+        backupU = new StorageBuffer(this.gpu, 'print:backup:u', (backupN + 1) * backupN, 4);
+        allocatedBackups.push(backupU);
+        backupV = new StorageBuffer(this.gpu, 'print:backup:v', backupN * (backupN + 1), 4);
+        allocatedBackups.push(backupV);
+        backupP = new StorageBuffer(this.gpu, 'print:backup:p', backupN * backupN, 4);
+        allocatedBackups.push(backupP);
+        backupMapStats = new StorageBuffer(this.gpu, 'print:backup:mapStats', 8, 4);
+        allocatedBackups.push(backupMapStats);
+      } catch (err) {
+        for (const buf of allocatedBackups) {
+          buf.destroy();
+        }
+        throw err;
+      }
+
+      {
+        const capEnc = this.gpu.device.createCommandEncoder({ label: 'print:backup-capture' });
+        backupDye.copyFrom(capEnc, this.flowMap.dye.read);
+        backupU.copyFrom(capEnc, this.grid.u.read);
+        backupV.copyFrom(capEnc, this.grid.v.read);
+        backupP.copyFrom(capEnc, this.grid.p);
+        this.flowMap.copyMapStatsTo(capEnc, backupMapStats);
+        this.gpu.device.queue.submit([capEnc.finish()]);
+      }
+
+      let backupSynced = false;
+      this.suspendUndoReset = true;
+      this.suppressConfigEmit = true;
+      try {
+        const replayOps = preparePrintReplayRecipe(liveRecipe, plan.replayInkRes);
+        for (const op of replayOps) {
+          validateRecipeOp(op);
+        }
+
+        let explicitBuoyancy = false;
+        let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
+        let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
+        for (let i = 0; i < replayOps.length; i++) {
+          if (opts.signal?.aborted) {
+            throw new Error('Print export cancelled.');
+          }
+          const op = replayOps[i];
+          const nextOp = replayOps[i + 1];
+          const skipPresetReload =
+            op.type === 'config' && (nextOp?.type === 'preset' || nextOp?.type === 'workflow');
+          const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
+          const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
+          const preserveTurbulence =
+            op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
+          await this.applyOpUnlocked(
+            op,
+            false,
+            preserveBuoyancy,
+            preservePalette,
+            false,
+            preserveTurbulence,
+            skipPresetReload,
+            true,
+          );
+          explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
+          explicitPalette = nextExplicitPalette(explicitPalette, op);
+          explicitTurbulence = nextExplicitTurbulence(explicitTurbulence, op);
+          opts.onProgress?.('replay', i + 1, replayOps.length);
+        }
+        await this.gpu.device.queue.onSubmittedWorkDone();
+
+        const rawBytes = await this.renderer.captureTiledPngBytes(
+          this.grid,
+          this.flowMap,
+          viewMode,
+          tiled,
+          this.config.bcX,
+          this.config.bcY,
+          viewGain,
+          plan,
+          (done, total) => opts.onProgress?.('render', done, total),
+          opts.signal,
+        );
+        const bytes = injectPngDpi(rawBytes, plan.dpi);
+        return {
+          bytes,
+          width: plan.size,
+          height: plan.size,
+          dpi: plan.dpi,
+          replayInkRes: plan.replayInkRes,
+          tilesRendered: plan.tiles.length,
+        };
+      } finally {
+        try {
+          this.config = {
+            ...backupConfig,
+            pigments: clonePigments(backupConfig.pigments),
+          };
+          if (this.grid.n !== backupN) {
+            await this.reallocateGrid(backupConfig.simRes, backupConfig.inkRes, false);
+          } else if (this.flowMap.inkRes !== backupM) {
+            await this.gpu.device.queue.onSubmittedWorkDone();
+            this.flowMap.reallocateInk(backupConfig.inkRes);
+            this.renderer.clearCache();
+            this.clearKernelBindCaches();
+          }
+          this.rng.reseed(this.config.seed);
+          this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
+          this.writeSimParams(this.config.dt);
+          this.renderer.updatePalette(
+            this.config.pigments,
+            this.config.paperColor,
+            this.config.opticalMode,
+          );
+
+          this.obstacles = cloneObstacles(backupObstacles);
+          this.solidCount = rasterizeObstacles(
+            this.obstacles,
+            this.solidCpu,
+            this.grid.n,
+            this.config.bcX,
+            this.config.bcY,
+          );
+          this.grid.solid.write(this.solidCpu);
+          this.solver.markSolidDirty();
+
+          const restoreEnc = this.gpu.device.createCommandEncoder({
+            label: 'print:rollback-restore',
+          });
+          this.flowMap.dye.read.copyFrom(restoreEnc, backupDye);
+          this.grid.u.read.copyFrom(restoreEnc, backupU);
+          this.grid.v.read.copyFrom(restoreEnc, backupV);
+          this.encodePostStateRestore(restoreEnc, false);
+          this.grid.p.copyFrom(restoreEnc, backupP);
+          this.flowMap.restoreMapStatsReinitCount(restoreEnc, backupMapStats);
+          this.pendingVelWindowReset = backupPendingVelWindowReset;
+          this.gpu.device.queue.submit([restoreEnc.finish()]);
+
+          this.stepCount = backupStepCount;
+          this.simTime = backupSimTime;
+          this.recipeLog.replace(backupRecipe);
+          this.autoPigmentCursor = backupAutoPigmentCursor;
+          this.paletteSeedCounter = backupPaletteSeedCounter;
+          this.stoneSeedCounter = backupStoneSeedCounter;
+          this.curlNoiseSeedCounter = backupCurlNoiseSeedCounter;
+          this.uiPreviewInkVolume = backupUiPreviewInkVolume;
+
+          await this.gpu.device.queue.onSubmittedWorkDone();
+          backupSynced = true;
+          this.suppressConfigEmit = false;
+          this.markStateDirty();
+          this.emitConfig();
+        } finally {
+          this.suppressConfigEmit = false;
+          this.suspendUndoReset = false;
+          this.clearDragObstacleSession();
+          const destroyBackups = () => {
+            for (const buf of allocatedBackups) {
+              buf.destroy();
+            }
+          };
+          if (backupSynced) {
+            destroyBackups();
+          } else {
+            void this.gpu.device.queue.onSubmittedWorkDone().then(destroyBackups, destroyBackups);
+          }
+        }
+      }
+    });
   }
 
   async getMetrics(): Promise<SimMetrics> {

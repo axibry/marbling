@@ -12,6 +12,10 @@ struct RenderParams {
   gain: f32,
   inkRes: u32,
   showTileLines: u32,
+  uvMinX: f32,
+  uvMinY: f32,
+  uvSpanX: f32,
+  uvSpanY: f32,
 };
 
 struct PaletteUniform {
@@ -294,7 +298,10 @@ struct FragCtx {
 };
 
 fn prepare_fragment(uvIn: vec2<f32>) -> FragCtx {
-  var uv = uvIn;
+  var uv = vec2<f32>(
+    params.uvMinX + uvIn.x * params.uvSpanX,
+    params.uvMinY + uvIn.y * params.uvSpanY,
+  );
   var tileLine = 0.0;
   if (params.tiled != 0u) {
     let f = fract(uv * 2.0);

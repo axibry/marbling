@@ -1,6 +1,6 @@
 import type { SimulationEngine } from '../sim/engine';
 import { dataUrlToBytes } from '../sim/pngMetadata';
-import type { ViewMode } from '../sim/types';
+import type { InkRes, ViewMode } from '../sim/types';
 
 function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -53,6 +53,48 @@ export async function exportPngFile(
   const blob = new Blob([bytes.slice()], { type: 'image/png' });
   const suffix = tiled ? '_2x2' : '';
   downloadBlob(blob, `marbling_${cfg.preset}_${dpi}dpi${suffix}.png`);
+}
+
+/**
+ * Renders and downloads a high-resolution (2K–8K) tiled print PNG directly from binary bytes,
+ * optionally replaying the recipe log at higher `inkRes` while keeping the live session untouched.
+ */
+export async function exportPrintPngFile(
+  engine: SimulationEngine,
+  opts: {
+    size: number;
+    dpi?: number;
+    tiled?: boolean;
+    replayInkRes?: InkRes | 'current';
+    tileSize?: number;
+    viewMode?: ViewMode;
+    onProgress?: (phase: 'replay' | 'render', done: number, total: number) => void;
+    signal?: AbortSignal;
+  },
+): Promise<{ width: number; height: number; dpi: number; replayInkRes: InkRes; tilesRendered: number }> {
+  const cfg = engine.getConfig();
+  const dpi = opts.dpi ?? cfg.exportDpi;
+  const tiled = opts.tiled ?? cfg.tiledPreview;
+  const result = await engine.exportPrintPNG({
+    size: opts.size,
+    dpi,
+    tiled,
+    replayInkRes: opts.replayInkRes,
+    tileSize: opts.tileSize,
+    viewMode: opts.viewMode ?? cfg.viewMode,
+    onProgress: opts.onProgress,
+    signal: opts.signal,
+  });
+  const blob = new Blob([result.bytes as Uint8Array<ArrayBuffer>], { type: 'image/png' });
+  const suffix = tiled ? '_2x2' : '';
+  downloadBlob(blob, `marbling_${cfg.preset}_${result.width}px_${dpi}dpi${suffix}.png`);
+  return {
+    width: result.width,
+    height: result.height,
+    dpi: result.dpi,
+    replayInkRes: result.replayInkRes,
+    tilesRendered: result.tilesRendered,
+  };
 }
 
 /**

@@ -5,7 +5,17 @@ import type { FlowMapSystem } from './flowMap';
 import { PALETTE_UNIFORM_BYTES, packPaletteUniform } from './kubelkaMunk';
 import type { BoundaryMode, OpticalMode, PigmentSpec, ViewMode } from './types';
 import { boundaryModeToInt, viewModeToInt } from './types';
+import type { PrintExportPlan } from './offlineExport';
 import renderWgsl from './shaders/render.wgsl?raw';
+
+export interface UvRect {
+  minX: number;
+  minY: number;
+  spanX: number;
+  spanY: number;
+}
+
+const FULL_UV_RECT: UvRect = { minX: 0, minY: 0, spanX: 1, spanY: 1 };
 
 export type RenderKind = 'ink' | 'velocity' | 'scalar' | 'displacement';
 
@@ -45,7 +55,7 @@ export class FluidRenderer {
   private readonly captureSet: PipelineSet;
   private readonly paramsBuf: UniformBuffer;
   private readonly paletteBuf: UniformBuffer;
-  private readonly paramsData = new ArrayBuffer(32);
+  private readonly paramsData = new ArrayBuffer(48);
   private readonly paramsU32 = new Uint32Array(this.paramsData);
   private readonly paramsF32 = new Float32Array(this.paramsData);
   private readonly bindGroupCache = new Map<string, GPUBindGroup>();
@@ -54,7 +64,7 @@ export class FluidRenderer {
     this.gpu = gpu;
     this.canvasSet = canvasSet;
     this.captureSet = captureSet;
-    this.paramsBuf = new UniformBuffer(gpu, 'render:params', 32);
+    this.paramsBuf = new UniformBuffer(gpu, 'render:params', 48);
     this.paletteBuf = new UniformBuffer(gpu, 'render:palette', PALETTE_UNIFORM_BYTES);
   }
 
@@ -188,6 +198,7 @@ export class FluidRenderer {
     bcY: BoundaryMode,
     gain: number,
     showTileLines: boolean,
+    uvRect: UvRect = FULL_UV_RECT,
   ): void {
     this.paramsU32[0] = grid.n;
     this.paramsU32[1] = viewModeToInt(viewMode);
@@ -197,6 +208,10 @@ export class FluidRenderer {
     this.paramsF32[5] = gain;
     this.paramsU32[6] = flowMap.inkRes;
     this.paramsU32[7] = showTileLines ? 1 : 0;
+    this.paramsF32[8] = uvRect.minX;
+    this.paramsF32[9] = uvRect.minY;
+    this.paramsF32[10] = uvRect.spanX;
+    this.paramsF32[11] = uvRect.spanY;
     this.paramsBuf.write(new Uint8Array(this.paramsData));
   }
 
@@ -255,7 +270,7 @@ export class FluidRenderer {
     return true;
   }
 
-  private async renderOffscreenPixels(
+  private async renderRegionWithResources(
     grid: MacGrid,
     flowMap: FlowMapSystem,
     viewMode: ViewMode,
@@ -266,23 +281,13 @@ export class FluidRenderer {
     width: number,
     height: number,
     showTileLines: boolean,
+    uvRect: UvRect,
+    tex: GPUTexture,
+    readBuf: GPUBuffer,
+    bytesPerRow: number,
   ): Promise<Uint8ClampedArray<ArrayBuffer>> {
-    this.writeParams(grid, flowMap, viewMode, tiled, bcX, bcY, gain, showTileLines);
+    this.writeParams(grid, flowMap, viewMode, tiled, bcX, bcY, gain, showTileLines, uvRect);
     const { pipeline, bindGroup } = this.getBindGroup(grid, flowMap, viewMode, 'capture');
-
-    const tex = this.gpu.device.createTexture({
-      label: 'offscreen:rgba8',
-      size: [width, height, 1],
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
-    });
-
-    const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
-    const readBuf = this.gpu.device.createBuffer({
-      label: 'offscreen:readback',
-      size: bytesPerRow * height,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
 
     const encoder = this.gpu.device.createCommandEncoder({ label: 'offscreen:encode' });
     const pass = encoder.beginRenderPass({
@@ -315,9 +320,195 @@ export class FluidRenderer {
       rgba.set(mapped.subarray(srcStart, srcStart + width * 4), row * width * 4);
     }
     readBuf.unmap();
-    readBuf.destroy();
-    tex.destroy();
     return rgba;
+  }
+
+  async renderRegionPixels(
+    grid: MacGrid,
+    flowMap: FlowMapSystem,
+    viewMode: ViewMode,
+    tiled: boolean,
+    bcX: BoundaryMode,
+    bcY: BoundaryMode,
+    gain: number,
+    width: number,
+    height: number,
+    showTileLines: boolean,
+    uvRect: UvRect = FULL_UV_RECT,
+  ): Promise<Uint8ClampedArray<ArrayBuffer>> {
+    const tex = this.gpu.device.createTexture({
+      label: 'offscreen:rgba8',
+      size: [width, height, 1],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
+    const readBuf = this.gpu.device.createBuffer({
+      label: 'offscreen:readback',
+      size: bytesPerRow * height,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    try {
+      return await this.renderRegionWithResources(
+        grid,
+        flowMap,
+        viewMode,
+        tiled,
+        bcX,
+        bcY,
+        gain,
+        width,
+        height,
+        showTileLines,
+        uvRect,
+        tex,
+        readBuf,
+        bytesPerRow,
+      );
+    } finally {
+      readBuf.destroy();
+      tex.destroy();
+    }
+  }
+
+  private renderOffscreenPixels(
+    grid: MacGrid,
+    flowMap: FlowMapSystem,
+    viewMode: ViewMode,
+    tiled: boolean,
+    bcX: BoundaryMode,
+    bcY: BoundaryMode,
+    gain: number,
+    width: number,
+    height: number,
+    showTileLines: boolean,
+  ): Promise<Uint8ClampedArray<ArrayBuffer>> {
+    return this.renderRegionPixels(
+      grid,
+      flowMap,
+      viewMode,
+      tiled,
+      bcX,
+      bcY,
+      gain,
+      width,
+      height,
+      showTileLines,
+      FULL_UV_RECT,
+    );
+  }
+
+  /**
+   * Renders a full print-resolution image tile-by-tile onto an offscreen 2D canvas, reusing GPU
+   * tile resources across matching tile dimensions and encoding via `canvas.toBlob('image/png')`.
+   */
+  async captureTiledPngBytes(
+    grid: MacGrid,
+    flowMap: FlowMapSystem,
+    viewMode: ViewMode,
+    tiled: boolean,
+    bcX: BoundaryMode,
+    bcY: BoundaryMode,
+    gain: number,
+    plan: PrintExportPlan,
+    onTileDone?: (completed: number, total: number) => void,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array> {
+    if (signal?.aborted) {
+      throw new Error('Print export cancelled.');
+    }
+
+    const canvas2d = document.createElement('canvas');
+    canvas2d.width = plan.size;
+    canvas2d.height = plan.size;
+    const ctx2d = canvas2d.getContext('2d');
+    if (!ctx2d) {
+      canvas2d.width = 0;
+      canvas2d.height = 0;
+      throw new Error('Failed to create 2D canvas for tiled PNG export.');
+    }
+
+    const tileCache = new Map<
+      string,
+      { tex: GPUTexture; readBuf: GPUBuffer; bytesPerRow: number }
+    >();
+
+    const releaseTileResources = () => {
+      for (const entry of tileCache.values()) {
+        entry.readBuf.destroy();
+        entry.tex.destroy();
+      }
+      tileCache.clear();
+    };
+
+    try {
+      await this.gpu.runChecked('renderer:print-export', async () => {
+        for (let i = 0; i < plan.tiles.length; i++) {
+          if (signal?.aborted) {
+            throw new Error('Print export cancelled.');
+          }
+          const tile = plan.tiles[i];
+          const key = `${tile.width}x${tile.height}`;
+          let res = tileCache.get(key);
+          if (!res) {
+            const bytesPerRow = Math.ceil((tile.width * 4) / 256) * 256;
+            const tex = this.gpu.device.createTexture({
+              label: `print:tile:${key}`,
+              size: [tile.width, tile.height, 1],
+              format: 'rgba8unorm',
+              usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+            });
+            const readBuf = this.gpu.device.createBuffer({
+              label: `print:readback:${key}`,
+              size: bytesPerRow * tile.height,
+              usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+            });
+            res = { tex, readBuf, bytesPerRow };
+            tileCache.set(key, res);
+          }
+
+          const rgba = await this.renderRegionWithResources(
+            grid,
+            flowMap,
+            viewMode,
+            tiled,
+            bcX,
+            bcY,
+            gain,
+            tile.width,
+            tile.height,
+            false,
+            {
+              minX: tile.uvMinX,
+              minY: tile.uvMinY,
+              spanX: tile.uvSpanX,
+              spanY: tile.uvSpanY,
+            },
+            res.tex,
+            res.readBuf,
+            res.bytesPerRow,
+          );
+          ctx2d.putImageData(new ImageData(rgba, tile.width, tile.height), tile.px, tile.py);
+          onTileDone?.(i + 1, plan.tiles.length);
+        }
+      });
+
+      if (signal?.aborted) {
+        throw new Error('Print export cancelled.');
+      }
+
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        canvas2d.toBlob((out) => {
+          if (out) resolve(out);
+          else reject(new Error('canvas.toBlob returned null while encoding PNG.'));
+        }, 'image/png');
+      });
+      return new Uint8Array(await blob.arrayBuffer());
+    } finally {
+      releaseTileResources();
+      canvas2d.width = 0;
+      canvas2d.height = 0;
+    }
   }
 
   async capturePNG(
