@@ -172,8 +172,17 @@ describe('WebGPU Digital Marbling integration suite', () => {
     expect(a.m.enstrophy).toBeCloseTo(b.m.enstrophy, 5);
     expect(a.dyeSample[0]).toBeCloseTo(b.dyeSample[0], 5);
 
-    // Verify capturePNG returns valid PNG data URLs for every debug view mode
-    const views: ViewMode[] = ['dye', 'displacement', 'velocity', 'vorticity', 'pressure', 'divergence'];
+    // Verify capturePNG returns valid, distinct PNGs across all 7 view modes (all 4 fragment pipelines)
+    const views: ViewMode[] = [
+      'dye',
+      'thickness',
+      'displacement',
+      'velocity',
+      'vorticity',
+      'pressure',
+      'divergence',
+    ];
+    const captured = new Map<ViewMode, string>();
     for (const viewMode of views) {
       const pngUrl = await page.evaluate(
         (mode) => window.__marbling!.capturePNG({ viewMode: mode, size: 128 }),
@@ -186,7 +195,13 @@ describe('WebGPU Digital Marbling integration suite', () => {
         true,
       );
       expect(bytes.length).toBeGreaterThan(200);
+      captured.set(viewMode, pngUrl);
     }
+    // Verify shared pipelines (fs_ink and fs_scalar) bind distinct buffers/modes without stale cache hits
+    expect(captured.get('dye')).not.toBe(captured.get('thickness'));
+    expect(captured.get('vorticity')).not.toBe(captured.get('pressure'));
+    expect(captured.get('vorticity')).not.toBe(captured.get('divergence'));
+    expect(captured.get('pressure')).not.toBe(captured.get('divergence'));
     expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
     expect(sharedConsoleErrors).toEqual([]);
     expect(sharedPageErrors).toEqual([]);

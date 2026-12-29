@@ -7,11 +7,42 @@ import type { BoundaryMode, OpticalMode, PigmentSpec, ViewMode } from './types';
 import { boundaryModeToInt, viewModeToInt } from './types';
 import renderWgsl from './shaders/render.wgsl?raw';
 
+export type RenderKind = 'ink' | 'velocity' | 'scalar' | 'displacement';
+
+const RENDER_KINDS: readonly RenderKind[] = ['ink', 'velocity', 'scalar', 'displacement'];
+
+const RENDER_ENTRY_POINTS: Record<RenderKind, string> = {
+  ink: 'fs_ink',
+  velocity: 'fs_velocity',
+  scalar: 'fs_scalar',
+  displacement: 'fs_displacement',
+};
+
+export function viewModeToRenderKind(viewMode: ViewMode): RenderKind {
+  switch (viewMode) {
+    case 'dye':
+    case 'thickness':
+      return 'ink';
+    case 'velocity':
+      return 'velocity';
+    case 'vorticity':
+    case 'pressure':
+    case 'divergence':
+      return 'scalar';
+    case 'displacement':
+      return 'displacement';
+  }
+}
+
+interface PipelineSet {
+  pipelines: Record<RenderKind, GPURenderPipeline>;
+  layouts: Record<RenderKind, GPUBindGroupLayout>;
+}
+
 export class FluidRenderer {
   private readonly gpu: GpuContext;
-  private readonly canvasPipeline: GPURenderPipeline;
-  private readonly capturePipeline: GPURenderPipeline;
-  private readonly bindGroupLayout: GPUBindGroupLayout;
+  private readonly canvasSet: PipelineSet;
+  private readonly captureSet: PipelineSet;
   private readonly paramsBuf: UniformBuffer;
   private readonly paletteBuf: UniformBuffer;
   private readonly paramsData = new ArrayBuffer(32);
@@ -19,43 +50,52 @@ export class FluidRenderer {
   private readonly paramsF32 = new Float32Array(this.paramsData);
   private readonly bindGroupCache = new Map<string, GPUBindGroup>();
 
-  private constructor(
-    gpu: GpuContext,
-    canvasPipeline: GPURenderPipeline,
-    capturePipeline: GPURenderPipeline,
-  ) {
+  private constructor(gpu: GpuContext, canvasSet: PipelineSet, captureSet: PipelineSet) {
     this.gpu = gpu;
-    this.canvasPipeline = canvasPipeline;
-    this.capturePipeline = capturePipeline;
-    this.bindGroupLayout = canvasPipeline.getBindGroupLayout(0);
+    this.canvasSet = canvasSet;
+    this.captureSet = captureSet;
     this.paramsBuf = new UniformBuffer(gpu, 'render:params', 32);
     this.paletteBuf = new UniformBuffer(gpu, 'render:palette', PALETTE_UNIFORM_BYTES);
   }
 
   static async create(gpu: GpuContext): Promise<FluidRenderer> {
     const module = await gpu.createShaderModule('render.wgsl', renderWgsl);
-    const makePipeline = (format: GPUTextureFormat, label: string) =>
-      gpu.runChecked(`renderPipeline:${label}`, () =>
-        gpu.device.createRenderPipelineAsync({
-          label,
-          layout: 'auto',
-          vertex: { module, entryPoint: 'vs_main' },
-          fragment: {
-            module,
-            entryPoint: 'fs_main',
-            targets: [{ format }],
-          },
-          primitive: { topology: 'triangle-list' },
+    const makePipelineSet = async (format: GPUTextureFormat, prefix: string): Promise<PipelineSet> => {
+      const created = await Promise.all(
+        RENDER_KINDS.map((kind) => {
+          const entryPoint = RENDER_ENTRY_POINTS[kind];
+          const label = `render:${prefix}:${kind}`;
+          return gpu.runChecked(`renderPipeline:${label}`, () =>
+            gpu.device.createRenderPipelineAsync({
+              label,
+              layout: 'auto',
+              vertex: { module, entryPoint: 'vs_main' },
+              fragment: {
+                module,
+                entryPoint,
+                targets: [{ format }],
+              },
+              primitive: { topology: 'triangle-list' },
+            }),
+          );
         }),
       );
+      const pipelines = {} as Record<RenderKind, GPURenderPipeline>;
+      const layouts = {} as Record<RenderKind, GPUBindGroupLayout>;
+      RENDER_KINDS.forEach((kind, i) => {
+        pipelines[kind] = created[i];
+        layouts[kind] = created[i].getBindGroupLayout(0);
+      });
+      return { pipelines, layouts };
+    };
 
-    const canvasPipeline = await makePipeline(gpu.presentationFormat, 'render:canvas');
-    const capturePipeline =
+    const canvasSet = await makePipelineSet(gpu.presentationFormat, 'canvas');
+    const captureSet =
       gpu.presentationFormat === 'rgba8unorm'
-        ? canvasPipeline
-        : await makePipeline('rgba8unorm', 'render:capture');
+        ? canvasSet
+        : await makePipelineSet('rgba8unorm', 'capture');
 
-    return new FluidRenderer(gpu, canvasPipeline, capturePipeline);
+    return new FluidRenderer(gpu, canvasSet, captureSet);
   }
 
   clearCache(): void {
@@ -71,29 +111,72 @@ export class FluidRenderer {
     this.paletteBuf.write(packed);
   }
 
-  private getBindGroup(grid: MacGrid, flowMap: FlowMapSystem, pipeline: GPURenderPipeline): GPUBindGroup {
-    const key = `${pipeline === this.canvasPipeline ? 'c' : 'o'}:${flowMap.dye.read.id}:${grid.u.read.id}:${grid.v.read.id}:${grid.p.id}:${grid.div.id}:${grid.vort.id}:${grid.solid.id}:${flowMap.psi.read.id}`;
-    const cached = this.bindGroupCache.get(key);
-    if (cached) return cached;
+  private getBindGroup(
+    grid: MacGrid,
+    flowMap: FlowMapSystem,
+    viewMode: ViewMode,
+    target: 'canvas' | 'capture',
+  ): { pipeline: GPURenderPipeline; bindGroup: GPUBindGroup } {
+    const kind = viewModeToRenderKind(viewMode);
+    const set = target === 'canvas' ? this.canvasSet : this.captureSet;
+    const tag = set === this.canvasSet ? 'c' : 'o';
 
-    const bg = this.gpu.device.createBindGroup({
-      label: `render:bg:${key}`,
-      layout: pipeline === this.canvasPipeline ? this.bindGroupLayout : pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.paramsBuf.buffer } },
-        { binding: 1, resource: { buffer: flowMap.dye.read.buffer } },
-        { binding: 2, resource: { buffer: grid.u.read.buffer } },
-        { binding: 3, resource: { buffer: grid.v.read.buffer } },
-        { binding: 4, resource: { buffer: grid.p.buffer } },
-        { binding: 5, resource: { buffer: grid.div.buffer } },
-        { binding: 6, resource: { buffer: grid.vort.buffer } },
-        { binding: 7, resource: { buffer: grid.solid.buffer } },
-        { binding: 8, resource: { buffer: flowMap.psi.read.buffer } },
-        { binding: 9, resource: { buffer: this.paletteBuf.buffer } },
-      ],
-    });
-    this.bindGroupCache.set(key, bg);
-    return bg;
+    let key: string;
+    let entries: GPUBindGroupEntry[];
+    switch (kind) {
+      case 'ink':
+        key = `${tag}:ink:${flowMap.dye.read.id}:${grid.solid.id}`;
+        entries = [
+          { binding: 0, resource: { buffer: this.paramsBuf.buffer } },
+          { binding: 1, resource: { buffer: grid.solid.buffer } },
+          { binding: 2, resource: { buffer: this.paletteBuf.buffer } },
+          { binding: 3, resource: { buffer: flowMap.dye.read.buffer } },
+        ];
+        break;
+      case 'velocity':
+        key = `${tag}:vel:${grid.u.read.id}:${grid.v.read.id}:${grid.solid.id}`;
+        entries = [
+          { binding: 0, resource: { buffer: this.paramsBuf.buffer } },
+          { binding: 1, resource: { buffer: grid.solid.buffer } },
+          { binding: 4, resource: { buffer: grid.u.read.buffer } },
+          { binding: 5, resource: { buffer: grid.v.read.buffer } },
+        ];
+        break;
+      case 'scalar': {
+        const scalarBuf =
+          viewMode === 'vorticity'
+            ? grid.vort
+            : viewMode === 'pressure'
+              ? grid.p
+              : grid.div;
+        key = `${tag}:scalar:${scalarBuf.id}:${grid.solid.id}`;
+        entries = [
+          { binding: 0, resource: { buffer: this.paramsBuf.buffer } },
+          { binding: 1, resource: { buffer: grid.solid.buffer } },
+          { binding: 6, resource: { buffer: scalarBuf.buffer } },
+        ];
+        break;
+      }
+      case 'displacement':
+        key = `${tag}:disp:${flowMap.psi.read.id}:${grid.solid.id}`;
+        entries = [
+          { binding: 0, resource: { buffer: this.paramsBuf.buffer } },
+          { binding: 1, resource: { buffer: grid.solid.buffer } },
+          { binding: 7, resource: { buffer: flowMap.psi.read.buffer } },
+        ];
+        break;
+    }
+
+    let bg = this.bindGroupCache.get(key);
+    if (!bg) {
+      bg = this.gpu.device.createBindGroup({
+        label: `render:bg:${key}`,
+        layout: set.layouts[kind],
+        entries,
+      });
+      this.bindGroupCache.set(key, bg);
+    }
+    return { pipeline: set.pipelines[kind], bindGroup: bg };
   }
 
   private writeParams(
@@ -150,6 +233,7 @@ export class FluidRenderer {
     }
 
     this.writeParams(grid, flowMap, viewMode, tiled, bcX, bcY, gain);
+    const { pipeline, bindGroup } = this.getBindGroup(grid, flowMap, viewMode, 'canvas');
     const textureView = this.gpu.context.getCurrentTexture().createView();
     const encoder = this.gpu.device.createCommandEncoder({ label: 'render:canvas' });
     const pass = encoder.beginRenderPass({
@@ -162,8 +246,8 @@ export class FluidRenderer {
         },
       ],
     });
-    pass.setPipeline(this.canvasPipeline);
-    pass.setBindGroup(0, this.getBindGroup(grid, flowMap, this.canvasPipeline));
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
     pass.draw(3);
     pass.end();
     this.gpu.device.queue.submit([encoder.finish()]);
@@ -182,6 +266,7 @@ export class FluidRenderer {
     height: number,
   ): Promise<Uint8ClampedArray<ArrayBuffer>> {
     this.writeParams(grid, flowMap, viewMode, tiled, bcX, bcY, gain);
+    const { pipeline, bindGroup } = this.getBindGroup(grid, flowMap, viewMode, 'capture');
 
     const tex = this.gpu.device.createTexture({
       label: 'offscreen:rgba8',
@@ -208,8 +293,8 @@ export class FluidRenderer {
         },
       ],
     });
-    pass.setPipeline(this.capturePipeline);
-    pass.setBindGroup(0, this.getBindGroup(grid, flowMap, this.capturePipeline));
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
     pass.draw(3);
     pass.end();
 
@@ -269,6 +354,7 @@ export class FluidRenderer {
   }
 
   destroy(): void {
+    this.bindGroupCache.clear();
     this.paramsBuf.destroy();
     this.paletteBuf.destroy();
   }

@@ -45,16 +45,19 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
   return out;
 }
 
+// Per-entry-point storage buffer budget (all <= 3 / 8 maxStorageBuffersPerShaderStage):
+// - fs_ink (dye, thickness):        params(0), solid(1), palette(2), ink(3)                -> 2 storage
+// - fs_velocity (velocity):         params(0), solid(1), u_field(4), v_field(5)            -> 3 storage
+// - fs_scalar (vort/press/div):     params(0), solid(1), scalar_field(6)                   -> 2 storage
+// - fs_displacement (displacement): params(0), solid(1), psi_field(7)                      -> 2 storage
 @group(0) @binding(0) var<uniform> params: RenderParams;
-@group(0) @binding(1) var<storage, read> ink: array<vec4<f32>>;      // packed 2*M*M: h03, h47
-@group(0) @binding(2) var<storage, read> u_field: array<f32>;
-@group(0) @binding(3) var<storage, read> v_field: array<f32>;
-@group(0) @binding(4) var<storage, read> p_field: array<f32>;
-@group(0) @binding(5) var<storage, read> div_field: array<f32>;
-@group(0) @binding(6) var<storage, read> vort_field: array<f32>;
-@group(0) @binding(7) var<storage, read> solid: array<f32>;
-@group(0) @binding(8) var<storage, read> psi_field: array<vec2<f32>>;
-@group(0) @binding(9) var<uniform> palette: PaletteUniform;
+@group(0) @binding(1) var<storage, read> solid: array<f32>;
+@group(0) @binding(2) var<uniform> palette: PaletteUniform;
+@group(0) @binding(3) var<storage, read> ink: array<vec4<f32>>;      // packed 2*M*M: h03, h47
+@group(0) @binding(4) var<storage, read> u_field: array<f32>;
+@group(0) @binding(5) var<storage, read> v_field: array<f32>;
+@group(0) @binding(6) var<storage, read> scalar_field: array<f32>;   // vort, p, or div
+@group(0) @binding(7) var<storage, read> psi_field: array<vec2<f32>>;
 
 struct Ink8 {
   h0: vec4<f32>,
@@ -282,34 +285,54 @@ fn displacement_cmap(d: vec2<f32>, uv: vec2<f32>, gain: f32) -> vec3<f32> {
   return mix(base, vec3<f32>(0.96, 0.97, 1.0), gridLine * 0.22);
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  var uv = in.uv;
-  let isTiled = params.tiled != 0u;
+struct FragCtx {
+  uv: vec2<f32>,
+  tileLine: f32,
+  iNear: u32,
+  jNear: u32,
+  isSolid: bool,
+};
+
+fn prepare_fragment(uvIn: vec2<f32>) -> FragCtx {
+  var uv = uvIn;
   var tileLine = 0.0;
-  if (isTiled) {
+  if (params.tiled != 0u) {
     let f = fract(uv * 2.0);
     let edgeDist = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
     tileLine = select(0.0, 1.0, edgeDist < 0.0025);
     uv = f;
   }
-
   let n = params.n;
-  let m = params.inkRes;
-  let c = cell_coords_res(uv, n);
-  let t = cell_frac_res(uv, n);
-
   let iNear = min(u32(floor(uv.x * f32(n))), n - 1u);
   let jNear = min(u32(floor(uv.y * f32(n))), n - 1u);
   let isSolid = solid[idx_cell(iNear, jNear, n)] > 0.5;
+  return FragCtx(uv, tileLine, iNear, jNear, isSolid);
+}
 
+fn solid_hatch_color(uv: vec2<f32>) -> vec3<f32> {
+  let hatch = 0.5 + 0.5 * sin((uv.x + uv.y) * 140.0);
+  return mix(vec3<f32>(0.16, 0.18, 0.22), vec3<f32>(0.24, 0.27, 0.32), hatch * 0.35);
+}
+
+fn finalize_fragment(colorIn: vec3<f32>, tileLine: f32) -> vec4<f32> {
+  var color = colorIn;
+  if (tileLine > 0.5) {
+    color = mix(color, vec3<f32>(1.0, 1.0, 1.0), 0.28);
+  }
+  return vec4<f32>(color, 1.0);
+}
+
+// View modes 0 (dye / Kubelka-Munk) and 6 (thickness heatmap): 2 storage buffers (solid, ink)
+@fragment
+fn fs_ink(in: VsOut) -> @location(0) vec4<f32> {
+  let ctx = prepare_fragment(in.uv);
   var color = vec3<f32>(0.0);
 
-  if (isSolid) {
-    let hatch = 0.5 + 0.5 * sin((uv.x + uv.y) * 140.0);
-    color = mix(vec3<f32>(0.16, 0.18, 0.22), vec3<f32>(0.24, 0.27, 0.32), hatch * 0.35);
+  if (ctx.isSolid) {
+    color = solid_hatch_color(ctx.uv);
   } else if (params.viewMode == 0u) {
     // High-resolution 8-channel thin-film Kubelka-Munk optical shading
+    let m = params.inkRes;
     let depthScale = palette.opticalParams.x;
     if (palette.paperAndMode.a > 0.5) {
       // Turbulent (Soft Optical K-M): 5-tap subpixel optical-depth integration prevents muddy RGB averaging
@@ -325,43 +348,86 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       var sum0 = vec4<f32>(0.0);
       var sum1 = vec4<f32>(0.0);
       for (var tap = 0u; tap < 5u; tap++) {
-        let s = sample_ink_bilinear(uv + offsets[tap], m);
+        let s = sample_ink_bilinear(ctx.uv + offsets[tap], m);
         sum0 += s.h0 * weights[tap];
         sum1 += s.h1 * weights[tap];
       }
       color = eval_km_srgb(Ink8(sum0, sum1), depthScale);
     } else {
       // Marbling (Sharp K-M): crisp single-tap thin-film Kubelka-Munk
-      let h = sample_ink_bilinear(uv, m);
+      let h = sample_ink_bilinear(ctx.uv, m);
       color = eval_km_srgb(h, depthScale);
     }
-  } else if (params.viewMode == 1u) {
-    let ux = 0.5 * (u_field[jNear * (n + 1u) + iNear] + u_field[jNear * (n + 1u) + iNear + 1u]);
-    let vy = 0.5 * (v_field[jNear * n + iNear] + v_field[(jNear + 1u) * n + iNear]);
+  } else {
+    // Thickness Heatmap (viewMode == 6u): total ink thickness H = sum_{k=0..7} h_k
+    let h = sample_ink_bilinear(ctx.uv, params.inkRes);
+    let hTotal = dot(h.h0, vec4<f32>(1.0)) + dot(h.h1, vec4<f32>(1.0));
+    color = thickness_cmap(hTotal, params.gain);
+  }
+
+  return finalize_fragment(color, ctx.tileLine);
+}
+
+// View mode 1 (velocity magnitude + direction tint): 3 storage buffers (solid, u_field, v_field)
+@fragment
+fn fs_velocity(in: VsOut) -> @location(0) vec4<f32> {
+  let ctx = prepare_fragment(in.uv);
+  var color = vec3<f32>(0.0);
+
+  if (ctx.isSolid) {
+    color = solid_hatch_color(ctx.uv);
+  } else {
+    let n = params.n;
+    let ux = 0.5 * (u_field[ctx.jNear * (n + 1u) + ctx.iNear] + u_field[ctx.jNear * (n + 1u) + ctx.iNear + 1u]);
+    let vy = 0.5 * (v_field[ctx.jNear * n + ctx.iNear] + v_field[(ctx.jNear + 1u) * n + ctx.iNear]);
     let spd = sqrt(ux * ux + vy * vy) * params.gain * 1.4;
     let dirTint = vec3<f32>(0.5 + 0.5 * (ux / max(spd, 0.05)), 0.55, 0.5 + 0.5 * (vy / max(spd, 0.05)));
     color = mix(heat_cmap(spd), dirTint * clamp(spd, 0.0, 1.0), 0.32);
-  } else if (params.viewMode == 2u) {
-    let v00 = vort_field[idx_cell(c.x, c.z, n)];
-    let v10 = vort_field[idx_cell(c.y, c.z, n)];
-    let v01 = vort_field[idx_cell(c.x, c.w, n)];
-    let v11 = vort_field[idx_cell(c.y, c.w, n)];
-    let vVal = mix(mix(v00, v10, t.x), mix(v01, v11, t.x), t.y);
-    color = diverging_cmap(tanh(vVal * 0.12 * params.gain));
-  } else if (params.viewMode == 3u) {
-    let p00 = p_field[idx_cell(c.x, c.z, n)];
-    let p10 = p_field[idx_cell(c.y, c.z, n)];
-    let p01 = p_field[idx_cell(c.x, c.w, n)];
-    let p11 = p_field[idx_cell(c.y, c.w, n)];
-    let pVal = mix(mix(p00, p10, t.x), mix(p01, p11, t.x), t.y);
-    color = diverging_cmap(tanh(pVal * 2.5 * params.gain));
-  } else if (params.viewMode == 4u) {
-    let dv = abs(div_field[idx_cell(iNear, jNear, n)]);
+  }
+
+  return finalize_fragment(color, ctx.tileLine);
+}
+
+// View modes 2 (vorticity), 3 (pressure), 4 (divergence): 2 storage buffers (solid, scalar_field)
+@fragment
+fn fs_scalar(in: VsOut) -> @location(0) vec4<f32> {
+  let ctx = prepare_fragment(in.uv);
+  var color = vec3<f32>(0.0);
+
+  if (ctx.isSolid) {
+    color = solid_hatch_color(ctx.uv);
+  } else if (params.viewMode == 2u || params.viewMode == 3u) {
+    let n = params.n;
+    let c = cell_coords_res(ctx.uv, n);
+    let t = cell_frac_res(ctx.uv, n);
+    let s00 = scalar_field[idx_cell(c.x, c.z, n)];
+    let s10 = scalar_field[idx_cell(c.y, c.z, n)];
+    let s01 = scalar_field[idx_cell(c.x, c.w, n)];
+    let s11 = scalar_field[idx_cell(c.y, c.w, n)];
+    let val = mix(mix(s00, s10, t.x), mix(s01, s11, t.x), t.y);
+    let scale = select(2.5, 0.12, params.viewMode == 2u);
+    color = diverging_cmap(tanh(val * scale * params.gain));
+  } else {
+    let dv = abs(scalar_field[idx_cell(ctx.iNear, ctx.jNear, params.n)]);
     let logv = clamp((log2(max(dv, 1e-7)) + 20.0) / 20.0, 0.0, 1.0);
     color = heat_cmap(logv * params.gain);
-  } else if (params.viewMode == 5u) {
-    let cm = cell_coords_res(uv, m);
-    let tm = cell_frac_res(uv, m);
+  }
+
+  return finalize_fragment(color, ctx.tileLine);
+}
+
+// View mode 5 (flow-map displacement psi): 2 storage buffers (solid, psi_field)
+@fragment
+fn fs_displacement(in: VsOut) -> @location(0) vec4<f32> {
+  let ctx = prepare_fragment(in.uv);
+  var color = vec3<f32>(0.0);
+
+  if (ctx.isSolid) {
+    color = solid_hatch_color(ctx.uv);
+  } else {
+    let m = params.inkRes;
+    let cm = cell_coords_res(ctx.uv, m);
+    let tm = cell_frac_res(ctx.uv, m);
     let id00 = idx_cell(cm.x, cm.z, m);
     let id10 = idx_cell(cm.y, cm.z, m);
     let id01 = idx_cell(cm.x, cm.w, m);
@@ -373,8 +439,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let wSum = w00 + w10 + w01 + w11;
     var dVal: vec2<f32>;
     if (wSum <= 1e-6) {
-      let im = min(u32(floor(uv.x * f32(m))), m - 1u);
-      let jm = min(u32(floor(uv.y * f32(m))), m - 1u);
+      let im = min(u32(floor(ctx.uv.x * f32(m))), m - 1u);
+      let jm = min(u32(floor(ctx.uv.y * f32(m))), m - 1u);
       dVal = psi_field[idx_cell(im, jm, m)];
     } else {
       dVal = (
@@ -384,17 +450,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         psi_field[id11] * w11
       ) / wSum;
     }
-    color = displacement_cmap(dVal, uv, params.gain);
-  } else {
-    // Thickness Heatmap (viewMode == 6u): total ink thickness H = sum_{k=0..7} h_k
-    let h = sample_ink_bilinear(uv, m);
-    let hTotal = dot(h.h0, vec4<f32>(1.0)) + dot(h.h1, vec4<f32>(1.0));
-    color = thickness_cmap(hTotal, params.gain);
+    color = displacement_cmap(dVal, ctx.uv, params.gain);
   }
 
-  if (tileLine > 0.5) {
-    color = mix(color, vec3<f32>(1.0, 1.0, 1.0), 0.28);
-  }
-
-  return vec4<f32>(color, 1.0);
+  return finalize_fragment(color, ctx.tileLine);
 }
