@@ -4,6 +4,7 @@ import {
   type PresetName,
   type RecipeOp,
   type SimConfig,
+  type WorkflowName,
 } from './types';
 
 export interface ExplicitPaletteFlags {
@@ -26,10 +27,14 @@ export const RECIPE_STATE_KEYS = [
   'reinitThreshold',
   'localReinit',
   'buoyancy',
+  'shearJetStrength',
+  'shearJetBands',
   'seed',
   'dt',
   'damping',
   'viscosity',
+  'thicknessViscosity',
+  'inkDiffusion',
   'wallSlip',
   'inflowSpeed',
   'mgpcgIters',
@@ -75,6 +80,27 @@ export function buildInitialRecipe(config: SimConfig, name: PresetName): RecipeO
   ];
 }
 
+export function buildWorkflowInitialRecipe(
+  config: SimConfig,
+  name: WorkflowName,
+  seed: number,
+): RecipeOp[] {
+  const patch: Partial<SimConfig> = {
+    bcX: config.bcX,
+    bcY: config.bcY,
+  };
+  for (const key of RECIPE_STATE_KEYS) {
+    const val = config[key];
+    (patch as Record<string, unknown>)[key] =
+      key === 'pigments' ? clonePigments(val as PigmentSpec[]) : val;
+  }
+  patch.seed = seed >>> 0;
+  return [
+    { type: 'config', patch },
+    { type: 'workflow', name, seed: seed >>> 0 },
+  ];
+}
+
 /**
  * Tracks whether consecutive `config` ops immediately preceding a `preset` op explicitly
  * configured `buoyancy`. Any non-`config` op (or a `config` preset switch without buoyancy)
@@ -117,6 +143,20 @@ export class RecipeLog {
 
   resetFromPreset(config: SimConfig, name: PresetName): void {
     this.ops = buildInitialRecipe(config, name);
+  }
+
+  resetFromWorkflow(config: SimConfig, name: WorkflowName, seed: number): void {
+    this.ops = buildWorkflowInitialRecipe(config, name, seed);
+  }
+
+  /** Replaces the trailing `set-obstacles` op during an interactive obstacle drag (or appends if absent). */
+  replaceOrPushDragObstacles(op: Extract<RecipeOp, { type: 'set-obstacles' }>): void {
+    const last = this.ops[this.ops.length - 1];
+    if (last && last.type === 'set-obstacles') {
+      this.ops[this.ops.length - 1] = structuredClone(op);
+    } else {
+      this.ops.push(structuredClone(op));
+    }
   }
 
   push(op: RecipeOp): void {

@@ -111,8 +111,37 @@ describe('inspect CLI argument validation & solver helper scaling', () => {
     expect(cli.curlNoise).toBe(1.2);
   });
 
-  it('rejects invalid presets, resolutions, boundaries, views, M2/M3/M4 flags, and unknown flags', () => {
+  it('parses Milestone 5 workflow and turbulence flags', () => {
+    const cli = parseCli([
+      '--workflow',
+      'von-karman-vortex-street',
+      '--shearJetStrength',
+      '0.8',
+      '--shearJetBands',
+      '3',
+      '--thicknessViscosity',
+      '0.001',
+      '--inkDiffusion',
+      '0.0001',
+    ]);
+    expect(cli.workflow).toBe('von-karman-vortex-street');
+    expect(cli.presetExplicit).toBe(false);
+    expect(cli.shearJetStrength).toBe(0.8);
+    expect(cli.shearJetBands).toBe(3);
+    expect(cli.thicknessViscosity).toBe(0.001);
+    expect(cli.inkDiffusion).toBe(0.0001);
+
+    const cliWithPreset = parseCli(['--preset', 'swirl']);
+    expect(cliWithPreset.presetExplicit).toBe(true);
+  });
+
+  it('rejects invalid presets, resolutions, boundaries, views, M2/M3/M4/M5 flags, and unknown flags', () => {
     expect(() => parseCli(['--preset', 'bogus'])).toThrow(/Invalid --preset/);
+    expect(() => parseCli(['--workflow', 'bogus'])).toThrow(/Invalid --workflow/);
+    expect(() => parseCli(['--shearJetStrength', '-1'])).toThrow(/Invalid --shearJetStrength/);
+    expect(() => parseCli(['--shearJetBands', '0'])).toThrow(/Invalid --shearJetBands/);
+    expect(() => parseCli(['--thicknessViscosity', '-0.1'])).toThrow(/Invalid --thicknessViscosity/);
+    expect(() => parseCli(['--inkDiffusion', '-0.1'])).toThrow(/Invalid --inkDiffusion/);
     expect(() => parseCli(['--simRes', '300'])).toThrow(/Invalid --simRes/);
     expect(() => parseCli(['--inkRes', '300'])).toThrow(/Invalid --inkRes/);
     expect(() => parseCli(['--advection', 'bogus'])).toThrow(/Invalid --advection/);

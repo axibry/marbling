@@ -2110,6 +2110,9 @@ export class SimulationEngine {
     pushUndo = false,
   ): Promise<void> {
     validateRecipeOp(op);
+    if (op.type === 'workflow') {
+      throw new Error(`Workflow op "${op.name}" is not yet wired to SimulationEngine.`);
+    }
 
     // Push undo checkpoint before mutating ops (obstacle ops validate topology/non-empty first below)
     if (

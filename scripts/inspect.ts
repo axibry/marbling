@@ -12,6 +12,7 @@ import {
   VALID_PRESETS,
   VALID_SIM_RES,
   VALID_VIEW_MODES,
+  VALID_WORKFLOWS,
   defaultMaxDivergenceLimit,
   isValidAdvectionMode,
   isValidBoundaryMode,
@@ -23,6 +24,7 @@ import {
   isValidPreset,
   isValidSimRes,
   isValidViewMode,
+  isValidWorkflow,
   type AdvectionMode,
   type BoundaryMode,
   type CombMode,
@@ -34,11 +36,14 @@ import {
   type RecipeOp,
   type SimRes,
   type ViewMode,
+  type WorkflowName,
 } from '../src/sim/types';
 import { launchHeadlessWebGpu } from './webgpuBrowser';
 
 interface CliArgs {
   preset: PresetName;
+  presetExplicit: boolean;
+  workflow?: WorkflowName;
   simRes: SimRes;
   inkRes?: InkRes;
   advection?: AdvectionMode;
@@ -46,6 +51,10 @@ interface CliArgs {
   reinitThreshold?: number;
   localReinit?: boolean;
   buoyancy?: number;
+  shearJetStrength?: number;
+  shearJetBands?: number;
+  thicknessViscosity?: number;
+  inkDiffusion?: number;
   optical?: OpticalMode;
   dropMode?: DropMode;
   numDrops?: number;
@@ -69,6 +78,7 @@ interface CliArgs {
 export function parseCli(argv: string[]): CliArgs {
   const args: CliArgs = {
     preset: 'swirl',
+    presetExplicit: false,
     simRes: 256,
     steps: 60,
     seed: 42,
@@ -94,6 +104,7 @@ export function parseCli(argv: string[]): CliArgs {
           throw new Error(`Invalid --preset "${val}". Expected one of: ${VALID_PRESETS.join(', ')}`);
         }
         args.preset = val;
+        args.presetExplicit = true;
         break;
       }
       case '--simRes': {
@@ -288,6 +299,46 @@ export function parseCli(argv: string[]): CliArgs {
         args.curlNoise = val;
         break;
       }
+      case '--workflow': {
+        const val = requireValue(flag, ++i);
+        if (!isValidWorkflow(val)) {
+          throw new Error(`Invalid --workflow "${val}". Expected one of: ${VALID_WORKFLOWS.join(', ')}`);
+        }
+        args.workflow = val;
+        break;
+      }
+      case '--shearJetStrength': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isFinite(val) || val < 0 || val > 5) {
+          throw new Error(`Invalid --shearJetStrength "${val}". Expected a number in [0, 5].`);
+        }
+        args.shearJetStrength = val;
+        break;
+      }
+      case '--shearJetBands': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isInteger(val) || val < 1 || val > 8) {
+          throw new Error(`Invalid --shearJetBands "${val}". Expected an integer in [1, 8].`);
+        }
+        args.shearJetBands = val;
+        break;
+      }
+      case '--thicknessViscosity': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isFinite(val) || val < 0 || val > 0.1) {
+          throw new Error(`Invalid --thicknessViscosity "${val}". Expected a number in [0, 0.1].`);
+        }
+        args.thicknessViscosity = val;
+        break;
+      }
+      case '--inkDiffusion': {
+        const val = Number(requireValue(flag, ++i));
+        if (!Number.isFinite(val) || val < 0 || val > 0.05) {
+          throw new Error(`Invalid --inkDiffusion "${val}". Expected a number in [0, 0.05].`);
+        }
+        args.inkDiffusion = val;
+        break;
+      }
       default:
         throw new Error(`Unknown CLI flag: "${flag}"`);
     }
@@ -302,16 +353,21 @@ async function main(): Promise<void> {
 
   try {
     const query = new URLSearchParams({
-      preset: cli.preset,
+      ...(!cli.workflow || cli.presetExplicit ? { preset: cli.preset } : {}),
       simRes: String(cli.simRes),
       seed: String(cli.seed),
       paused: '1',
+      ...(cli.workflow ? { workflow: cli.workflow } : {}),
       ...(cli.inkRes ? { inkRes: String(cli.inkRes) } : {}),
       ...(cli.advection ? { advection: cli.advection } : {}),
       ...(cli.lfmWindow !== undefined ? { lfmWindow: String(cli.lfmWindow) } : {}),
       ...(cli.reinitThreshold !== undefined ? { reinitThreshold: String(cli.reinitThreshold) } : {}),
       ...(cli.localReinit !== undefined ? { localReinit: cli.localReinit ? '1' : '0' } : {}),
       ...(cli.buoyancy !== undefined ? { buoyancy: String(cli.buoyancy) } : {}),
+      ...(cli.shearJetStrength !== undefined ? { shearJetStrength: String(cli.shearJetStrength) } : {}),
+      ...(cli.shearJetBands !== undefined ? { shearJetBands: String(cli.shearJetBands) } : {}),
+      ...(cli.thicknessViscosity !== undefined ? { thicknessViscosity: String(cli.thicknessViscosity) } : {}),
+      ...(cli.inkDiffusion !== undefined ? { inkDiffusion: String(cli.inkDiffusion) } : {}),
       ...(cli.optical ? { optical: cli.optical } : {}),
       ...(cli.dropMode ? { dropMode: cli.dropMode } : {}),
       ...(cli.numDrops !== undefined ? { numDrops: String(cli.numDrops) } : {}),
@@ -357,6 +413,7 @@ async function main(): Promise<void> {
     if (cli.outDir) {
       const outPath = path.resolve(cli.outDir);
       fs.mkdirSync(outPath, { recursive: true });
+      const filePrefix = cli.workflow ?? cli.preset;
 
       for (const viewMode of cli.views) {
         const dataUrl = await page.evaluate(
@@ -365,12 +422,12 @@ async function main(): Promise<void> {
           { mode: viewMode, tiled: cli.tiled, size: cli.size },
         );
         const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
-        const filePath = path.join(outPath, `${cli.preset}_${viewMode}.png`);
+        const filePath = path.join(outPath, `${filePrefix}_${viewMode}.png`);
         fs.writeFileSync(filePath, Buffer.from(base64, 'base64'));
         savedFiles.push(filePath);
       }
 
-      const metricsFile = path.join(outPath, `${cli.preset}_metrics.json`);
+      const metricsFile = path.join(outPath, `${filePrefix}_metrics.json`);
       fs.writeFileSync(
         metricsFile,
         JSON.stringify({ cli, adapterInfo, metrics, gpuErrors, consoleErrors, pageErrors }, null, 2),

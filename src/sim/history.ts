@@ -30,8 +30,9 @@ export type UndoConfigSnapshot = {
  * - `'canvas'`: ink/velocity/obstacle ops — keeps user setting tweaks made after the snapshot.
  * - `'palette'`: palette mutations (`set-palette` / `refreshColors`) — reverts palette fields only.
  * - `'preset'`: preset switches (`loadPreset` / `setConfig({ preset })`) — reverts preset-owned fields only.
+ * - `'workflow'`: one-click workflow switches (`applyWorkflow`) — reverts all workflow-owned physics/optics/palette/BC fields.
  */
-export type UndoRestoreScope = 'canvas' | 'palette' | 'preset';
+export type UndoRestoreScope = 'canvas' | 'palette' | 'preset' | 'workflow';
 
 export const PALETTE_UNDO_KEYS = ['pigments', 'paperColor', 'numColors'] as const;
 export const PRESET_UNDO_KEYS = [
@@ -42,6 +43,35 @@ export const PRESET_UNDO_KEYS = [
   'pigments',
   'paperColor',
   'numColors',
+] as const;
+export const WORKFLOW_UNDO_KEYS = [
+  'preset',
+  'bcX',
+  'bcY',
+  'wallSlip',
+  'inflowSpeed',
+  'advectionMode',
+  'lfmWindow',
+  'buoyancy',
+  'shearJetStrength',
+  'shearJetBands',
+  'damping',
+  'viscosity',
+  'thicknessViscosity',
+  'inkDiffusion',
+  'opticalMode',
+  'pigments',
+  'paperColor',
+  'numColors',
+  'dropMode',
+  'numDrops',
+  'dropRadius',
+  'dropThickness',
+  'dropSurfactant',
+  'surfacePressure',
+  'suminagashiRings',
+  'combMode',
+  'seed',
 ] as const;
 
 export interface UndoMetadata {
@@ -128,7 +158,13 @@ export function applyScopedUndoConfig(
   forceRestoreBcs = false,
 ): void {
   const keys: readonly (keyof UndoConfigSnapshot)[] =
-    scope === 'preset' ? PRESET_UNDO_KEYS : scope === 'palette' ? PALETTE_UNDO_KEYS : [];
+    scope === 'workflow'
+      ? WORKFLOW_UNDO_KEYS
+      : scope === 'preset'
+        ? PRESET_UNDO_KEYS
+        : scope === 'palette'
+          ? PALETTE_UNDO_KEYS
+          : [];
 
   for (const key of keys) {
     const val = snapCfg[key];

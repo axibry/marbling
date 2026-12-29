@@ -247,6 +247,31 @@ describe('UndoHistory GPU snapshot stack (Milestone 4)', () => {
     const viscDiff = diffUndoKeptRecipeConfig(snap, viscEdited);
     expect(viscDiff.pigments).toBeDefined();
     expect(viscDiff.pigments![0].viscosity).toBe(1.75);
+
+    // 6. Workflow scope reverts all workflow-owned turbulence, rheology, optical, and boundary params
+    const liveWorkflow = {
+      ...snapBase,
+      preset: 'shear-jet' as const,
+      bcX: 'periodic' as const,
+      bcY: 'walled' as const,
+      shearJetStrength: 0.85,
+      shearJetBands: 3,
+      thicknessViscosity: 0.002,
+      inkDiffusion: 0.0002,
+      opticalMode: 'turbulent' as const,
+      damping: 0.01,
+      viscosity: 0.00004,
+      combTines: 14, // user comb setting not overwritten by workflow undo
+      pigments: clonePigments(snapBase.pigments),
+    };
+    applyScopedUndoConfig(liveWorkflow, snap, 'workflow', false);
+    expect(liveWorkflow.preset).toBe('stone');
+    expect(liveWorkflow.bcX).toBe('walled');
+    expect(liveWorkflow.shearJetStrength).toBe(0);
+    expect(liveWorkflow.thicknessViscosity).toBe(0);
+    expect(liveWorkflow.inkDiffusion).toBe(0);
+    expect(liveWorkflow.opticalMode).toBe('marbling');
+    expect(liveWorkflow.combTines).toBe(14);
   });
 
   it('pushes, restores bit-identical GPU buffers & deep-cloned metadata, and never schedules GPU destroy before release()', async () => {

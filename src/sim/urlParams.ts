@@ -1,3 +1,4 @@
+import { OBSTACLE_ASPECT_MAX, OBSTACLE_ASPECT_MIN } from './obstacles';
 import {
   MAX_PIGMENTS,
   isValidAdvectionMode,
@@ -11,13 +12,16 @@ import {
   isValidSimRes,
   isValidViewMode,
   isValidWallSlipMode,
+  isValidWorkflow,
   type BoundaryMode,
   type SimConfig,
+  type WorkflowName,
 } from './types';
 
 export interface ParsedUrlState {
   configPatch: Partial<SimConfig>;
   bcOverride: { bcX?: BoundaryMode; bcY?: BoundaryMode };
+  workflow?: WorkflowName;
   steps: number;
   paused: boolean;
 }
@@ -48,6 +52,9 @@ export function parseUrlState(search: string): ParsedUrlState {
   const qs = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
   const configPatch: Partial<SimConfig> = {};
   const bcOverride: { bcX?: BoundaryMode; bcY?: BoundaryMode } = {};
+
+  const workflowRaw = qs.get('workflow');
+  const workflow = isValidWorkflow(workflowRaw) ? workflowRaw : undefined;
 
   const simRes = parseNum(qs.get('simRes'));
   if (isValidSimRes(simRes)) {
@@ -82,6 +89,35 @@ export function parseUrlState(search: string): ParsedUrlState {
   const buoyancy = parseNum(qs.get('buoyancy'));
   if (buoyancy !== undefined) {
     configPatch.buoyancy = buoyancy;
+  }
+
+  const shearJetStrength = parseNum(qs.get('shearJetStrength'));
+  if (shearJetStrength !== undefined && shearJetStrength >= 0 && shearJetStrength <= 5) {
+    configPatch.shearJetStrength = shearJetStrength;
+  }
+
+  const shearJetBands = parseNum(qs.get('shearJetBands'));
+  if (shearJetBands !== undefined && Number.isInteger(shearJetBands) && shearJetBands >= 1 && shearJetBands <= 8) {
+    configPatch.shearJetBands = shearJetBands;
+  }
+
+  const thicknessViscosity = parseNum(qs.get('thicknessViscosity'));
+  if (thicknessViscosity !== undefined && thicknessViscosity >= 0 && thicknessViscosity <= 0.1) {
+    configPatch.thicknessViscosity = thicknessViscosity;
+  }
+
+  const inkDiffusion = parseNum(qs.get('inkDiffusion'));
+  if (inkDiffusion !== undefined && inkDiffusion >= 0 && inkDiffusion <= 0.05) {
+    configPatch.inkDiffusion = inkDiffusion;
+  }
+
+  const obstacleAspect = parseNum(qs.get('obstacleAspect'));
+  if (
+    obstacleAspect !== undefined &&
+    obstacleAspect >= OBSTACLE_ASPECT_MIN &&
+    obstacleAspect <= OBSTACLE_ASPECT_MAX
+  ) {
+    configPatch.obstacleAspect = obstacleAspect;
   }
 
   const preset = qs.get('preset');
@@ -234,5 +270,5 @@ export function parseUrlState(search: string): ParsedUrlState {
   const steps = stepsRaw !== undefined && stepsRaw > 0 ? Math.min(10000, Math.floor(stepsRaw)) : 0;
   const paused = parseBool(qs.get('paused')) ?? false;
 
-  return { configPatch, bcOverride, steps, paused };
+  return { configPatch, bcOverride, workflow, steps, paused };
 }

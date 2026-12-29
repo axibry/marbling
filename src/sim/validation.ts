@@ -21,6 +21,7 @@ import {
   VALID_SIM_RES,
   VALID_VIEW_MODES,
   VALID_WALL_SLIP_MODES,
+  VALID_WORKFLOWS,
   isValidAdvectionMode,
   isValidBoundaryMode,
   isValidCombMode,
@@ -34,6 +35,7 @@ import {
   isValidSimRes,
   isValidViewMode,
   isValidWallSlipMode,
+  isValidWorkflow,
   type CombPass,
   type PigmentSpec,
   type RecipeOp,
@@ -162,6 +164,23 @@ export function validateConfigPatch(patch: Partial<SimConfig>): void {
   if ('buoyancy' in raw && (typeof patch.buoyancy !== 'number' || !Number.isFinite(patch.buoyancy))) {
     throw new Error(`Invalid buoyancy "${String(patch.buoyancy)}". Expected a finite number.`);
   }
+  if (
+    'shearJetStrength' in raw &&
+    (typeof patch.shearJetStrength !== 'number' ||
+      !Number.isFinite(patch.shearJetStrength) ||
+      patch.shearJetStrength < 0 ||
+      patch.shearJetStrength > 5)
+  ) {
+    throw new Error(`Invalid shearJetStrength "${String(patch.shearJetStrength)}". Expected a number in [0, 5].`);
+  }
+  if (
+    'shearJetBands' in raw &&
+    (!Number.isInteger(patch.shearJetBands) ||
+      (patch.shearJetBands as number) < 1 ||
+      (patch.shearJetBands as number) > 8)
+  ) {
+    throw new Error(`Invalid shearJetBands "${String(patch.shearJetBands)}". Expected an integer in [1, 8].`);
+  }
   if ('preset' in raw && !isValidPreset(patch.preset)) {
     throw new Error(
       `Invalid preset "${String(patch.preset)}". Expected one of: ${VALID_PRESETS.join(', ')}`,
@@ -209,6 +228,26 @@ export function validateConfigPatch(patch: Partial<SimConfig>): void {
   ) {
     throw new Error(`Invalid viscosity "${String(patch.viscosity)}". Expected a non-negative finite number.`);
   }
+  if (
+    'thicknessViscosity' in raw &&
+    (typeof patch.thicknessViscosity !== 'number' ||
+      !Number.isFinite(patch.thicknessViscosity) ||
+      patch.thicknessViscosity < 0 ||
+      patch.thicknessViscosity > 0.1)
+  ) {
+    throw new Error(
+      `Invalid thicknessViscosity "${String(patch.thicknessViscosity)}". Expected a number in [0, 0.1].`,
+    );
+  }
+  if (
+    'inkDiffusion' in raw &&
+    (typeof patch.inkDiffusion !== 'number' ||
+      !Number.isFinite(patch.inkDiffusion) ||
+      patch.inkDiffusion < 0 ||
+      patch.inkDiffusion > 0.05)
+  ) {
+    throw new Error(`Invalid inkDiffusion "${String(patch.inkDiffusion)}". Expected a number in [0, 0.05].`);
+  }
   if ('inflowSpeed' in raw && (typeof patch.inflowSpeed !== 'number' || !Number.isFinite(patch.inflowSpeed))) {
     throw new Error(`Invalid inflowSpeed "${String(patch.inflowSpeed)}". Expected a finite number.`);
   }
@@ -249,6 +288,17 @@ export function validateConfigPatch(patch: Partial<SimConfig>): void {
     (typeof patch.obstacleAngle !== 'number' || !Number.isFinite(patch.obstacleAngle))
   ) {
     throw new Error(`Invalid obstacleAngle "${String(patch.obstacleAngle)}". Expected a finite number.`);
+  }
+  if (
+    'obstacleAspect' in raw &&
+    (typeof patch.obstacleAspect !== 'number' ||
+      !Number.isFinite(patch.obstacleAspect) ||
+      patch.obstacleAspect < OBSTACLE_ASPECT_MIN ||
+      patch.obstacleAspect > OBSTACLE_ASPECT_MAX)
+  ) {
+    throw new Error(
+      `Invalid obstacleAspect "${String(patch.obstacleAspect)}". Expected a number in [${OBSTACLE_ASPECT_MIN}, ${OBSTACLE_ASPECT_MAX}].`,
+    );
   }
   if (
     'viewGain' in raw &&
@@ -669,6 +719,14 @@ export function validateRecipeOp(op: RecipeOp): void {
       }
       if (op.keepPalette !== undefined && typeof op.keepPalette !== 'boolean') {
         throw new Error(`Invalid preset.keepPalette "${String(op.keepPalette)}". Expected a boolean.`);
+      }
+      return;
+    case 'workflow':
+      if (!isValidWorkflow(op.name)) {
+        throw new Error(`Invalid workflow.name "${String(op.name)}". Expected one of: ${VALID_WORKFLOWS.join(', ')}`);
+      }
+      if (op.seed !== undefined) {
+        assertFiniteNumber(op.seed, 'workflow.seed');
       }
       return;
     default: {

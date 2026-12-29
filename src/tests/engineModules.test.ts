@@ -7,8 +7,10 @@ import {
 } from '../sim/presets';
 import {
   NO_EXPLICIT_PALETTE,
+  RECIPE_STATE_KEYS,
   RecipeLog,
   buildInitialRecipe,
+  buildWorkflowInitialRecipe,
   nextExplicitBuoyancy,
   nextExplicitPalette,
 } from '../sim/recipeLog';
@@ -213,6 +215,34 @@ describe('validation.ts — config, pigment, obstacle, and recipe op validation'
       }),
     ).toThrow(/curl-noise\.strength/);
   });
+
+  it('validates Milestone 5 turbulence, rheology, obstacleAspect, and workflow fields/ops', () => {
+    expect(() =>
+      validateConfigPatch({
+        shearJetStrength: 0.85,
+        shearJetBands: 3,
+        thicknessViscosity: 0.002,
+        inkDiffusion: 0.0005,
+        obstacleAspect: 0.35,
+      }),
+    ).not.toThrow();
+
+    expect(() => validateConfigPatch({ shearJetStrength: -0.1 })).toThrow(/Invalid shearJetStrength/);
+    expect(() => validateConfigPatch({ shearJetStrength: 99 })).toThrow(/Invalid shearJetStrength/);
+    expect(() => validateConfigPatch({ shearJetBands: 0 })).toThrow(/Invalid shearJetBands/);
+    expect(() => validateConfigPatch({ shearJetBands: 9 })).toThrow(/Invalid shearJetBands/);
+    expect(() => validateConfigPatch({ shearJetBands: 2.5 })).toThrow(/Invalid shearJetBands/);
+    expect(() => validateConfigPatch({ thicknessViscosity: -0.001 })).toThrow(/Invalid thicknessViscosity/);
+    expect(() => validateConfigPatch({ inkDiffusion: -0.0001 })).toThrow(/Invalid inkDiffusion/);
+    expect(() => validateConfigPatch({ obstacleAspect: 0.05 })).toThrow(/Invalid obstacleAspect/);
+    expect(() => validateConfigPatch({ obstacleAspect: 1.5 })).toThrow(/Invalid obstacleAspect/);
+
+    expect(() => validateRecipeOp({ type: 'workflow', name: 'jovian-bands', seed: 99 })).not.toThrow();
+    expect(() => validateRecipeOp({ type: 'workflow', name: 'bogus' as 'jovian-bands' })).toThrow(/workflow\.name/);
+    expect(() => validateRecipeOp({ type: 'workflow', name: 'jovian-bands', seed: Number.NaN })).toThrow(
+      /workflow\.seed/,
+    );
+  });
 });
 
 describe('recipeLog.ts — canonical history, step coalescing, and explicit flag tracking', () => {
@@ -330,6 +360,24 @@ describe('recipeLog.ts — canonical history, step coalescing, and explicit flag
     expect(pal.pigments).toBe(true);
     expect(nextExplicitPalette(pal, { type: 'step', count: 1 })).toEqual(NO_EXPLICIT_PALETTE);
     expect(nextExplicitBuoyancy(true, { type: 'step', count: 1 })).toBe(false);
+  });
+
+  it('captures all RECIPE_STATE_KEYS in buildWorkflowInitialRecipe and excludes UI-only obstacleAspect', () => {
+    expect((RECIPE_STATE_KEYS as readonly string[]).includes('obstacleAspect')).toBe(false);
+    const cfg = resolveInitialConfig({ preset: 'stone', simRes: 128, inkRes: 512 });
+    cfg.surfacePressure = 0.35;
+    cfg.combWakeStrength = 2.4;
+    const wf = buildWorkflowInitialRecipe(cfg, 'jovian-bands', 77);
+    expect(wf).toHaveLength(2);
+    expect(wf[0].type).toBe('config');
+    expect(wf[1]).toEqual({ type: 'workflow', name: 'jovian-bands', seed: 77 });
+    const patch = (wf[0] as Extract<RecipeOp, { type: 'config' }>).patch;
+    for (const key of RECIPE_STATE_KEYS) {
+      expect(key in patch, `missing key ${key}`).toBe(true);
+    }
+    expect(patch.surfacePressure).toBe(0.35);
+    expect(patch.combWakeStrength).toBe(2.4);
+    expect(patch.seed).toBe(77);
   });
 });
 
