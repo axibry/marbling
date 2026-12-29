@@ -29,7 +29,10 @@ export interface MarblingDebugApi {
   loadPreset(name: PresetName): Promise<void>;
   applyOp(op: RecipeOp): Promise<void>;
   runRecipe(ops: RecipeOp[]): Promise<SimMetrics>;
+  importRecipeJson(jsonText: string): Promise<SimMetrics>;
   exportRecipe(): RecipeOp[];
+  undo(): Promise<boolean>;
+  getUndoDepth(): number;
   getMetrics(): Promise<SimMetrics>;
   readField(field: InspectableField, rect?: FieldRect): Promise<number[]>;
   setViewMode(mode: ViewMode): void;
@@ -50,7 +53,7 @@ export interface MarblingDebugApi {
     seed?: number;
     steps?: number;
   }): Promise<void>;
-  capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number }): Promise<string>;
+  capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number; dpi?: number }): Promise<string>;
   getErrors(): GpuDiagnosticError[];
   clearErrors(): void;
   getAdapterInfo(): GpuAdapterSummary;
@@ -129,8 +132,25 @@ export function attachDebugApi(
       onUiSync();
       return m;
     },
+    async importRecipeJson(jsonText: string) {
+      const m = await engine.importRecipeJson(jsonText);
+      engine.render();
+      onUiSync();
+      return m;
+    },
     exportRecipe() {
       return engine.exportRecipe();
+    },
+    async undo() {
+      const restored = await engine.undo();
+      if (restored) {
+        engine.render();
+        onUiSync();
+      }
+      return restored;
+    },
+    getUndoDepth() {
+      return engine.getUndoDepth();
     },
     async getMetrics() {
       return engine.getMetrics();

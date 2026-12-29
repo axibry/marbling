@@ -8,6 +8,8 @@ import { FluidRenderer } from './renderer';
 import { FlowMapSystem } from './flowMap';
 import { DropSystem } from './drops';
 import { CombSystem } from './combs';
+import { UndoHistory, extractUndoConfigSnapshot } from './history';
+import { bytesToDataUrl, dataUrlToBytes, dpiToPixelsPerMeter, injectPngDpi } from './pngMetadata';
 import { generateCombPattern } from './combPatterns';
 import { parseSvgCombingPattern } from './svgCombing';
 import {
@@ -48,6 +50,7 @@ import {
   type ExplicitPaletteFlags,
 } from './recipeLog';
 import {
+  parseRecipeJson,
   validateConfigPatch,
   validateObstacle,
   validateRecipeOp,
@@ -92,6 +95,7 @@ export class SimulationEngine {
   private readonly flowMap: FlowMapSystem;
   private readonly dropSystem: DropSystem;
   private readonly combSystem: CombSystem;
+  private readonly undoHistory: UndoHistory;
   private readonly rng: SeededRng;
 
   private readonly bcKernels: Record<'bc_u' | 'bc_v', ComputeKernel>;
@@ -135,6 +139,7 @@ export class SimulationEngine {
   private busyCount = 0;
   private pendingInteractiveOps: Array<
     | { kind: 'op'; op: RecipeOp }
+    | { kind: 'undo-checkpoint' }
     | { kind: 'try-add-obstacle'; obstacle: ParametricObstacle }
     | { kind: 'remove-obstacle-at'; x: number; y: number }
   > = [];
@@ -182,6 +187,7 @@ export class SimulationEngine {
     this.flowMap = flowMap;
     this.dropSystem = dropSystem;
     this.combSystem = combSystem;
+    this.undoHistory = new UndoHistory(gpu, grid.n, flowMap.inkRes);
     this.rng = new SeededRng(config.seed);
     this.solidCpu = new Float32Array(grid.n * grid.n);
 
@@ -305,17 +311,23 @@ export class SimulationEngine {
         if (opBatch.length === 0) return;
         const toRun = opBatch;
         opBatch = [];
-        await this.applyOpBatchUnlocked(toRun, true, true);
+        // Continuous drags (stir/splat-dye) queue an explicit undo-checkpoint on pointerdown;
+        // discrete interactive ops (drop/suminagashi/comb-pass/etc.) checkpoint per op.
+        await this.applyOpBatchUnlocked(toRun, true, true, 'discrete');
       };
       for (const item of items) {
         if (item.kind === 'op') {
           opBatch.push(item.op);
+        } else if (item.kind === 'undo-checkpoint') {
+          await flushOpBatch();
+          this.pushUndoSnapshotUnlocked();
         } else if (item.kind === 'try-add-obstacle') {
           await flushOpBatch();
           const reason = this.diagnoseAddObstacle(item.obstacle);
           if (reason !== null) {
             this.emitNotice(reason);
           } else {
+            this.pushUndoSnapshotUnlocked();
             await this.applyOpUnlocked({ type: 'add-obstacle', obstacle: item.obstacle }, true);
           }
         } else {
@@ -330,7 +342,13 @@ export class SimulationEngine {
           if (hitIdx >= 0) {
             const remaining = this.obstacles.filter((_, idx) => idx !== hitIdx);
             try {
-              await this.applyOpUnlocked({ type: 'set-obstacles', obstacles: remaining }, true);
+              await this.applyOpUnlocked(
+                { type: 'set-obstacles', obstacles: remaining },
+                true,
+                false,
+                NO_EXPLICIT_PALETTE,
+                true,
+              );
             } catch {
               this.emitNotice('Cannot remove obstacle: would expose a trapped pocket of fluid.');
             }
@@ -349,6 +367,16 @@ export class SimulationEngine {
     queueMicrotask(() => {
       void this.runInteractiveFlushLoop();
     });
+  }
+
+  /**
+   * Queues a single GPU undo checkpoint in strict FIFO order (used on pointerdown for drag tools
+   * so an entire multi-frame stir or dye stroke undoes in one step).
+   */
+  enqueueInteractiveUndoCheckpoint(): void {
+    if (this.destroyed) return;
+    this.pendingInteractiveOps.push({ kind: 'undo-checkpoint' });
+    this.scheduleInteractiveFlush();
   }
 
   /**
@@ -581,7 +609,7 @@ export class SimulationEngine {
    */
   async refreshColors(style: 'marbling' | 'suminagashi' | 'jovian' = 'marbling'): Promise<void> {
     await this.runExclusive(async () => {
-      const seed = (this.config.seed + this.paletteSeedCounter++ * 7919) >>> 0;
+      const seed = (this.config.seed + this.paletteSeedCounter * 7919) >>> 0;
       const { pigments: generated, paperColor } = generateMarblingPalette(seed, this.config.numColors, style);
       const pigments: PigmentSpec[] = generated.map((gen, idx) => {
         const cur = this.config.pigments[idx];
@@ -596,7 +624,11 @@ export class SimulationEngine {
       await this.applyOpUnlocked(
         { type: 'set-palette', pigments, paperColor, numColors: this.config.numColors },
         true,
+        false,
+        NO_EXPLICIT_PALETTE,
+        true,
       );
+      this.paletteSeedCounter++;
     });
   }
 
@@ -605,7 +637,7 @@ export class SimulationEngine {
    */
   async refreshDrops(): Promise<void> {
     await this.runExclusive(async () => {
-      const seed = (this.config.seed + this.stoneSeedCounter++ * 104729) >>> 0;
+      const seed = (this.config.seed + this.stoneSeedCounter * 104729) >>> 0;
       await this.applyOpUnlocked(
         {
           type: 'generate-stone',
@@ -616,7 +648,11 @@ export class SimulationEngine {
           clearFirst: true,
         },
         true,
+        false,
+        NO_EXPLICIT_PALETTE,
+        true,
       );
+      this.stoneSeedCounter++;
     });
   }
 
@@ -639,6 +675,9 @@ export class SimulationEngine {
           tineWidthScale: opts.tineWidthScale,
         },
         true,
+        false,
+        NO_EXPLICIT_PALETTE,
+        true,
       );
       await this.gpu.device.queue.onSubmittedWorkDone();
     });
@@ -646,7 +685,8 @@ export class SimulationEngine {
 
   /**
    * Parses an SVG combing pattern document into ordered simultaneous passes and executes them.
-   * Records self-contained `comb-pass` ops into the recipe log so exported JSON recipes replay cleanly.
+   * Records self-contained `comb-pass` ops into the recipe log so exported JSON recipes replay cleanly,
+   * and pushes a single undo checkpoint so the entire imported SVG undoes atomically.
    */
   async importSvgPattern(
     svgText: string,
@@ -660,7 +700,8 @@ export class SimulationEngine {
         pass,
         mode: opts.mode ?? pass.mode ?? this.config.combMode,
       }));
-      await this.applyOpBatchUnlocked(ops, true, false);
+      this.pushUndoSnapshotUnlocked();
+      await this.applyOpBatchUnlocked(ops, true, false, 'none');
       await this.gpu.device.queue.onSubmittedWorkDone();
       return passes;
     });
@@ -684,23 +725,176 @@ export class SimulationEngine {
 
   /**
    * Resets marbling strokes/velocity cleanly while preserving the active palette, paper color,
-   * and boundary settings (reloads the current preset base).
+   * and boundary settings (reloads the current preset base). Undoable via the snapshot stack.
    */
   async resetMarbling(): Promise<void> {
-    await this.runExclusive(() =>
-      this.loadPresetUnlocked(this.config.preset, true, false, false, false),
+    await this.runExclusive(async () => {
+      this.pushUndoSnapshotUnlocked();
+      await this.loadPresetUnlocked(this.config.preset, true, false, false, false);
+    });
+  }
+
+  /** Returns current GPU snapshot undo stack depth. */
+  getUndoDepth(): number {
+    return this.undoHistory.depth;
+  }
+
+  /** True when at least one GPU undo snapshot is available. */
+  canUndo(): boolean {
+    return this.undoHistory.canUndo;
+  }
+
+  /**
+   * Restores the most recent GPU snapshot (ink thickness, MAC velocity, non-resolution physics/palette
+   * config, boundaries, preset, obstacles, recipe history, and deterministic counters).
+   * Returns true if a snapshot was restored.
+   */
+  async undo(): Promise<boolean> {
+    return this.runExclusive(async () => {
+      if (!this.undoHistory.canUndo) {
+        return false;
+      }
+      const encoder = this.gpu.device.createCommandEncoder({ label: 'history:undo-restore' });
+      const popped = this.undoHistory.popAndRestore(
+        encoder,
+        this.flowMap.dye.read,
+        this.grid.u.read,
+        this.grid.v.read,
+      );
+      if (!popped) {
+        return false;
+      }
+
+      const { meta: restored, release } = popped;
+      let submitted = false;
+      try {
+        // Restore full non-resolution physics/recipe config BEFORE rasterizing obstacles or running BCs
+        Object.assign(this.config, restored.config);
+        if (restored.config.pigments !== undefined) {
+          this.config.pigments = clonePigments(restored.config.pigments);
+        }
+        this.rng.reseed(this.config.seed);
+        this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
+        this.writeSimParams(this.config.dt);
+        this.renderer.updatePalette(this.config.pigments, this.config.paperColor, this.config.opticalMode);
+
+        const n = this.grid.n;
+        this.obstacles = cloneObstacles(restored.obstacles);
+        this.solidCount = rasterizeObstacles(
+          this.obstacles,
+          this.solidCpu,
+          n,
+          this.config.bcX,
+          this.config.bcY,
+        );
+        // Queue-ordered before submit([encoder.finish()]) so subsequent kernels see restored solid mask
+        this.grid.solid.write(this.solidCpu);
+        this.solver.markSolidDirty();
+
+        this.grid.p.clear(encoder);
+        {
+          const pass = encoder.beginComputePass({ label: 'history:undo-bc-div-vort' });
+          this.bcKernels.bc_u.dispatch2D(
+            pass,
+            [this.simParamsBuf, this.grid.u.read, null, this.grid.solid],
+            n + 1,
+            n,
+          );
+          this.bcKernels.bc_v.dispatch2D(
+            pass,
+            [this.simParamsBuf, null, this.grid.v.read, this.grid.solid],
+            n,
+            n + 1,
+          );
+          this.divProjKernels.compute_div_and_vort.dispatch2D(
+            pass,
+            [
+              this.simParamsBuf,
+              this.grid.u.read,
+              this.grid.v.read,
+              null,
+              this.grid.solid,
+              this.grid.div,
+              this.grid.vort,
+            ],
+            n,
+            n,
+          );
+          pass.end();
+        }
+        this.flowMap.resetVelocityWindow(encoder, this.grid);
+        this.flowMap.resetInkMaps(encoder, true, false);
+        this.flowMap.encodeRefreshInkStats(encoder, this.config);
+        this.pendingVelWindowReset = false;
+        this.gpu.device.queue.submit([encoder.finish()]);
+        submitted = true;
+
+        this.stepCount = restored.stepCount;
+        this.simTime = restored.simTime;
+        this.recipeLog.replace(restored.recipeOps);
+        this.autoPigmentCursor = restored.autoPigmentCursor;
+        this.paletteSeedCounter = restored.paletteSeedCounter;
+        this.stoneSeedCounter = restored.stoneSeedCounter;
+        this.curlNoiseSeedCounter = restored.curlNoiseSeedCounter;
+        this.uiPreviewInkVolume = restored.uiPreviewInkVolume;
+
+        await this.gpu.device.queue.onSubmittedWorkDone();
+        release(true);
+        this.markStateDirty();
+        this.emitConfig();
+        return true;
+      } catch (err) {
+        release(!submitted);
+        throw err;
+      }
+    });
+  }
+
+  private pushUndoSnapshotUnlocked(): void {
+    const encoder = this.gpu.device.createCommandEncoder({ label: 'history:push-snapshot' });
+    this.undoHistory.pushSnapshot(
+      encoder,
+      this.flowMap.dye.read,
+      this.grid.u.read,
+      this.grid.v.read,
+      {
+        config: extractUndoConfigSnapshot(this.config),
+        obstacles: this.obstacles,
+        stepCount: this.stepCount,
+        simTime: this.simTime,
+        recipeOps: this.recipeLog.export(),
+        autoPigmentCursor: this.autoPigmentCursor,
+        paletteSeedCounter: this.paletteSeedCounter,
+        stoneSeedCounter: this.stoneSeedCounter,
+        curlNoiseSeedCounter: this.curlNoiseSeedCounter,
+        uiPreviewInkVolume: this.uiPreviewInkVolume,
+      },
     );
+    this.gpu.device.queue.submit([encoder.finish()]);
   }
 
   exportRecipe(): RecipeOp[] {
     return this.recipeLog.export();
   }
 
+  /**
+   * Parses, validates, and replays a JSON recipe string. Validation runs completely before any
+   * state mutation so invalid JSON never corrupts the active session.
+   */
+  async importRecipeJson(jsonText: string): Promise<SimMetrics> {
+    const ops = parseRecipeJson(jsonText);
+    return this.runRecipe(ops);
+  }
+
   async setConfig(patch: Partial<SimConfig>, record = true): Promise<void> {
     return this.runExclusive(() => this.setConfigUnlocked(patch, record));
   }
 
-  private async setConfigUnlocked(patch: Partial<SimConfig>, record: boolean): Promise<void> {
+  private async setConfigUnlocked(
+    patch: Partial<SimConfig>,
+    record: boolean,
+    pushUndo = record,
+  ): Promise<void> {
     validateConfigPatch(patch);
 
     const prevRes = this.config.simRes;
@@ -716,6 +910,19 @@ export class SimulationEngine {
     const prevWallSlip = this.config.wallSlip;
     const prevLfmWindow = this.config.lfmWindow;
     const prevDensities = this.config.pigments.map((p) => p.density);
+
+    const nextSimRes = patch.simRes ?? prevRes;
+    const nextInkRes = patch.inkRes ?? prevInkRes;
+    // Snapshot pre-switch state when switching presets without resizing grids so preset switches undo cleanly
+    if (
+      pushUndo &&
+      patch.preset !== undefined &&
+      patch.preset !== prevPreset &&
+      nextSimRes === prevRes &&
+      nextInkRes === prevInkRes
+    ) {
+      this.pushUndoSnapshotUnlocked();
+    }
 
     if (patch.preset !== undefined && patch.preset !== prevPreset) {
       applyPresetSwitchDefaults(this.config, patch);
@@ -744,6 +951,7 @@ export class SimulationEngine {
     } else if (this.config.inkRes !== prevInkRes) {
       await this.gpu.device.queue.onSubmittedWorkDone();
       this.flowMap.reallocateInk(this.config.inkRes);
+      this.undoHistory.resetDimensions(this.config.simRes, this.config.inkRes);
       this.renderer.clearCache();
       this.clearKernelBindCaches();
       await this.loadPresetUnlocked(this.config.preset, false, false, false, false);
@@ -834,6 +1042,7 @@ export class SimulationEngine {
     if (newInkRes !== this.flowMap.inkRes) {
       this.flowMap.reallocateInk(newInkRes);
     }
+    this.undoHistory.resetDimensions(newRes, newInkRes);
 
     this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
     this.renderer.clearCache();
@@ -946,15 +1155,21 @@ export class SimulationEngine {
     applyBuoyancyDefault = applyBoundaryDefaults,
     applyPaletteDefault: boolean | ExplicitPaletteFlags = applyBoundaryDefaults,
   ): Promise<void> {
-    return this.runExclusive(() =>
-      this.loadPresetUnlocked(
+    if (!isValidPreset(name)) {
+      throw new Error(`Invalid preset "${String(name)}". Expected one of: ${VALID_PRESETS.join(', ')}`);
+    }
+    return this.runExclusive(async () => {
+      if (record) {
+        this.pushUndoSnapshotUnlocked();
+      }
+      await this.loadPresetUnlocked(
         name,
         record,
         applyBoundaryDefaults,
         applyBuoyancyDefault,
         applyPaletteDefault,
-      ),
-    );
+      );
+    });
   }
 
   private async loadPresetUnlocked(
@@ -1095,7 +1310,10 @@ export class SimulationEngine {
   }
 
   async reset(): Promise<void> {
-    return this.runExclusive(() => this.loadPresetUnlocked(this.config.preset, true, false, false, false));
+    return this.runExclusive(async () => {
+      this.pushUndoSnapshotUnlocked();
+      await this.loadPresetUnlocked(this.config.preset, true, false, false, false);
+    });
   }
 
   private encodeBoundaryAndProject(
@@ -1605,7 +1823,10 @@ export class SimulationEngine {
    * Validates domain topology, rasterizes `nextObstacles` into `solidCpu` / `grid.solid`,
    * and re-projects velocity + resets flow maps.
    */
-  private applyObstaclesUnlocked(nextObstacles: readonly ParametricObstacle[]): void {
+  private applyObstaclesUnlocked(
+    nextObstacles: readonly ParametricObstacle[],
+    pushUndo = false,
+  ): void {
     if (nextObstacles.length > MAX_OBSTACLES) {
       throw new Error(`Too many obstacles (${nextObstacles.length}). Maximum allowed is ${MAX_OBSTACLES}.`);
     }
@@ -1615,6 +1836,10 @@ export class SimulationEngine {
     const nextSolidCount = rasterizeObstacles(normalized, candidate, n, this.config.bcX, this.config.bcY);
     if (!isDomainConnectedAndUnsealed(candidate, n, this.config.bcX, this.config.bcY)) {
       throw new Error('Obstacle placement would disconnect the fluid domain or seal an inflow/outflow edge.');
+    }
+
+    if (pushUndo) {
+      this.pushUndoSnapshotUnlocked();
     }
 
     this.obstacles = normalized;
@@ -1633,7 +1858,9 @@ export class SimulationEngine {
   }
 
   async applyOp(op: RecipeOp, record = true): Promise<void> {
-    return this.runExclusive(() => this.applyOpUnlocked(op, record));
+    return this.runExclusive(() =>
+      this.applyOpUnlocked(op, record, false, NO_EXPLICIT_PALETTE, record),
+    );
   }
 
   /**
@@ -1643,7 +1870,7 @@ export class SimulationEngine {
    */
   async applyOpBatch(ops: RecipeOp[], record = true): Promise<void> {
     return this.runExclusive(async () => {
-      await this.applyOpBatchUnlocked(ops, record, false);
+      await this.applyOpBatchUnlocked(ops, record, false, record ? 'batch' : 'none');
       await this.gpu.device.queue.onSubmittedWorkDone();
     });
   }
@@ -1652,12 +1879,59 @@ export class SimulationEngine {
     ops: RecipeOp[],
     record: boolean,
     skipInvalidInteractiveObstacles = false,
+    undoPolicy: 'none' | 'discrete' | 'batch' = 'none',
   ): Promise<void> {
     if (!Array.isArray(ops)) {
       throw new Error('Recipe ops must be an array.');
     }
     for (const op of ops) {
       validateRecipeOp(op);
+    }
+
+    if (undoPolicy === 'batch' && ops.length > 0) {
+      const hasMutating = ops.some(
+        (o) =>
+          o.type !== 'step' &&
+          (o.type !== 'config' ||
+            (o.patch.preset !== undefined &&
+              o.patch.preset !== this.config.preset &&
+              (o.patch.simRes ?? this.config.simRes) === this.config.simRes &&
+              (o.patch.inkRes ?? this.config.inkRes) === this.config.inkRes)),
+      );
+      if (hasMutating) {
+        // Pre-validate obstacle ops before snapshotting so throwing batches never leave spurious no-op entries.
+        // Stop pre-validation if an earlier op changes preset, simRes, or BCs (whose effective domain is established on execution).
+        let simObstacles = cloneObstacles(this.obstacles);
+        for (const o of ops) {
+          if (
+            o.type === 'preset' ||
+            (o.type === 'config' &&
+              (o.patch.preset !== undefined ||
+                o.patch.simRes !== undefined ||
+                o.patch.bcX !== undefined ||
+                o.patch.bcY !== undefined))
+          ) {
+            break;
+          }
+          if (o.type === 'add-obstacle' || o.type === 'set-obstacles' || o.type === 'clear-obstacles') {
+            simObstacles =
+              o.type === 'clear-obstacles'
+                ? []
+                : o.type === 'set-obstacles'
+                  ? cloneObstacles(o.obstacles)
+                  : [...simObstacles, normalizeObstacle(o.obstacle)];
+            if (simObstacles.length > MAX_OBSTACLES) {
+              throw new Error(`Too many obstacles (${simObstacles.length}). Maximum allowed is ${MAX_OBSTACLES}.`);
+            }
+            const cand = new Float32Array(this.grid.n * this.grid.n);
+            rasterizeObstacles(simObstacles, cand, this.grid.n, this.config.bcX, this.config.bcY);
+            if (!isDomainConnectedAndUnsealed(cand, this.grid.n, this.config.bcX, this.config.bcY)) {
+              throw new Error('Obstacle placement would disconnect the fluid domain or seal an inflow/outflow edge.');
+            }
+          }
+        }
+        this.pushUndoSnapshotUnlocked();
+      }
     }
 
     let i = 0;
@@ -1711,17 +1985,18 @@ export class SimulationEngine {
 
       const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
       const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
+      const opPushUndo = undoPolicy === 'discrete';
       if (
         skipInvalidInteractiveObstacles &&
         (op.type === 'add-obstacle' || op.type === 'set-obstacles')
       ) {
         try {
-          await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette);
+          await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette, opPushUndo);
         } catch (err) {
           this.emitNotice(err instanceof Error ? err.message : String(err));
         }
       } else {
-        await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette);
+        await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette, opPushUndo);
       }
       explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
       explicitPalette = nextExplicitPalette(explicitPalette, op);
@@ -1737,8 +2012,21 @@ export class SimulationEngine {
     record: boolean,
     preserveBuoyancyOnPreset = false,
     preservePaletteOnPreset: ExplicitPaletteFlags = NO_EXPLICIT_PALETTE,
+    pushUndo = false,
   ): Promise<void> {
     validateRecipeOp(op);
+
+    // Push undo checkpoint before mutating ops (obstacle ops validate topology/non-empty first below)
+    if (
+      pushUndo &&
+      op.type !== 'step' &&
+      op.type !== 'config' &&
+      op.type !== 'add-obstacle' &&
+      op.type !== 'set-obstacles' &&
+      op.type !== 'clear-obstacles'
+    ) {
+      this.pushUndoSnapshotUnlocked();
+    }
 
     let loggedOverride: RecipeOp | null = null;
 
@@ -2056,20 +2344,20 @@ export class SimulationEngine {
 
       case 'add-obstacle': {
         const norm = normalizeObstacle(op.obstacle);
-        this.applyObstaclesUnlocked([...this.obstacles, norm]);
+        this.applyObstaclesUnlocked([...this.obstacles, norm], pushUndo);
         loggedOverride = { type: 'add-obstacle', obstacle: norm };
         break;
       }
 
       case 'set-obstacles': {
         const normList = cloneObstacles(op.obstacles);
-        this.applyObstaclesUnlocked(normList);
+        this.applyObstaclesUnlocked(normList, pushUndo);
         loggedOverride = { type: 'set-obstacles', obstacles: normList };
         break;
       }
 
       case 'clear-obstacles': {
-        this.applyObstaclesUnlocked([]);
+        this.applyObstaclesUnlocked([], pushUndo && this.obstacles.length > 0);
         break;
       }
 
@@ -2080,7 +2368,7 @@ export class SimulationEngine {
       }
 
       case 'config': {
-        await this.setConfigUnlocked(op.patch, record);
+        await this.setConfigUnlocked(op.patch, record, pushUndo);
         return;
       }
 
@@ -2119,12 +2407,14 @@ export class SimulationEngine {
       for (const op of ops) {
         validateRecipeOp(op);
       }
+      // Always start a replayed/imported recipe with a clean undo stack regardless of resolution
+      this.undoHistory.clear(false);
       let explicitBuoyancy = false;
       let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
       for (const op of ops) {
         const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
         const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
-        await this.applyOpUnlocked(op, true, preserveBuoyancy, preservePalette);
+        await this.applyOpUnlocked(op, true, preserveBuoyancy, preservePalette, false);
         explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
         explicitPalette = nextExplicitPalette(explicitPalette, op);
       }
@@ -2165,13 +2455,19 @@ export class SimulationEngine {
     }
   }
 
-  async capturePNG(opts: { viewMode?: ViewMode; tiled?: boolean; size?: number } = {}): Promise<string> {
+  async capturePNG(
+    opts: { viewMode?: ViewMode; tiled?: boolean; size?: number; dpi?: number } = {},
+  ): Promise<string> {
     if (opts.viewMode !== undefined && !isValidViewMode(opts.viewMode)) {
       throw new Error(
         `Invalid viewMode "${String(opts.viewMode)}". Expected one of: ${VALID_VIEW_MODES.join(', ')}`,
       );
     }
-    return this.runExclusive(() =>
+    if (opts.dpi !== undefined) {
+      // Validate 31-bit PNG pHYs PPM range upfront before paying for an offscreen GPU render
+      dpiToPixelsPerMeter(opts.dpi);
+    }
+    const rawDataUrl = await this.runExclusive(() =>
       this.renderer.capturePNG(
         this.grid,
         this.flowMap,
@@ -2183,6 +2479,11 @@ export class SimulationEngine {
         opts.size ?? Math.max(512, this.grid.n),
       ),
     );
+    if (opts.dpi !== undefined) {
+      const injected = injectPngDpi(dataUrlToBytes(rawDataUrl), opts.dpi);
+      return bytesToDataUrl(injected, 'image/png');
+    }
+    return rawDataUrl;
   }
 
   async getMetrics(): Promise<SimMetrics> {
@@ -2361,6 +2662,7 @@ export class SimulationEngine {
   destroy(): void {
     this.destroyed = true;
     this.pendingInteractiveOps.length = 0;
+    this.undoHistory.destroy();
     this.metricsCollector.destroy();
     this.solver.destroy();
     this.dropSystem.destroy();

@@ -677,3 +677,31 @@ export function validateRecipeOp(op: RecipeOp): void {
     }
   }
 }
+
+/**
+ * Parses and strictly validates a JSON recipe string (array of canonical `RecipeOp` entries)
+ * before any simulation state is mutated.
+ */
+export function parseRecipeJson(jsonText: string): RecipeOp[] {
+  if (typeof jsonText !== 'string' || !jsonText.trim()) {
+    throw new Error('Invalid recipe JSON: input is empty.');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch (err) {
+    throw new Error(
+      `Invalid recipe JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error('Invalid recipe JSON: expected a JSON array of recipe ops.');
+  }
+  if (parsed.length === 0) {
+    throw new Error('Invalid recipe JSON: recipe array is empty.');
+  }
+  for (const op of parsed) {
+    validateRecipeOp(op as RecipeOp);
+  }
+  return parsed as RecipeOp[];
+}

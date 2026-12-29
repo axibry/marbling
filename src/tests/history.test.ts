@@ -1,0 +1,357 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  UndoHistory,
+  computeUndoCapacity,
+  extractUndoConfigSnapshot,
+  type UndoMetadata,
+} from '../sim/history';
+import { DEFAULT_SIM_CONFIG, clonePigments } from '../sim/types';
+import { parseRecipeJson } from '../sim/validation';
+
+interface FakeBuffer {
+  id: number;
+  byteLength: number;
+  destroyed: boolean;
+  data: Uint8Array;
+  copyFrom: (encoder: unknown, src: FakeBuffer) => void;
+  destroy: () => void;
+}
+
+function createFakeGpuAndState(simRes: number, inkRes: number) {
+  let nextId = 1;
+  const createdBuffers: FakeBuffer[] = [];
+
+  const makeBuffer = (byteLength: number): FakeBuffer => {
+    const buf: FakeBuffer = {
+      id: nextId++,
+      byteLength,
+      destroyed: false,
+      data: new Uint8Array(byteLength),
+      copyFrom(_enc, src) {
+        if (this.destroyed || src.destroyed) {
+          throw new Error('Cannot copy from/to a destroyed GPU buffer');
+        }
+        this.data.set(src.data);
+      },
+      destroy() {
+        this.destroyed = true;
+      },
+    };
+    createdBuffers.push(buf);
+    return buf;
+  };
+
+  let pendingWorkResolvers: Array<() => void> = [];
+  const onSubmittedWorkDone = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        pendingWorkResolvers.push(resolve);
+      }),
+  );
+  const gpu = {
+    device: {
+      queue: {
+        onSubmittedWorkDone,
+      },
+    },
+  };
+
+  const flushGpuQueue = async () => {
+    const resolvers = pendingWorkResolvers;
+    pendingWorkResolvers = [];
+    for (const r of resolvers) r();
+    await Promise.resolve();
+  };
+
+  const dyeBytes = inkRes * inkRes * 8 * 4;
+  const uBytes = (simRes + 1) * simRes * 4;
+  const vBytes = simRes * (simRes + 1) * 4;
+
+  const liveDye = makeBuffer(dyeBytes);
+  const liveU = makeBuffer(uBytes);
+  const liveV = makeBuffer(vBytes);
+
+  return {
+    gpu,
+    onSubmittedWorkDone,
+    createdBuffers,
+    liveDye,
+    liveU,
+    liveV,
+    flushGpuQueue,
+    bufferFactory: (label: string, count: number, elementBytes: number) => {
+      void label;
+      return makeBuffer(count * elementBytes);
+    },
+  };
+}
+
+function makeMeta(stepCount: number, color0: string, bcX: 'periodic' | 'walled' = 'periodic'): UndoMetadata {
+  const cfg = {
+    ...DEFAULT_SIM_CONFIG,
+    bcX,
+    pigments: clonePigments(DEFAULT_SIM_CONFIG.pigments),
+  };
+  cfg.pigments[0].color = color0;
+  return {
+    config: extractUndoConfigSnapshot(cfg),
+    obstacles: [{ shape: 'circle', x: 0.3, y: 0.5, radius: 0.08 }],
+    stepCount,
+    simTime: stepCount / 60,
+    recipeOps: [
+      { type: 'step', count: stepCount },
+      { type: 'config', patch: { buoyancy: stepCount * 0.5 } },
+    ],
+    autoPigmentCursor: stepCount % 5,
+    paletteSeedCounter: 1,
+    stoneSeedCounter: 1,
+    curlNoiseSeedCounter: 0,
+    uiPreviewInkVolume: 0.25,
+  };
+}
+
+describe('UndoHistory GPU snapshot stack (Milestone 4)', () => {
+  it('computes adaptive undo capacities in the 10–15 range for <=1024² and caps 2048² cleanly', () => {
+    expect(computeUndoCapacity(64, 256)).toBe(15);
+    expect(computeUndoCapacity(256, 512)).toBe(15);
+    expect(computeUndoCapacity(256, 1024)).toBe(12);
+    expect(computeUndoCapacity(1024, 1024)).toBe(10);
+    expect(computeUndoCapacity(256, 2048)).toBe(3);
+    expect(computeUndoCapacity(1024, 2048)).toBe(3);
+  });
+
+  it('extracts all non-resolution config fields and isolates cloned pigments', () => {
+    const cfg = {
+      ...DEFAULT_SIM_CONFIG,
+      preset: 'channel-obstacle' as const,
+      bcX: 'inflow' as const,
+      bcY: 'walled' as const,
+      buoyancy: 2.25,
+      pigments: clonePigments(DEFAULT_SIM_CONFIG.pigments),
+    };
+    const snap = extractUndoConfigSnapshot(cfg);
+    expect(snap.preset).toBe('channel-obstacle');
+    expect(snap.bcX).toBe('inflow');
+    expect(snap.bcY).toBe('walled');
+    expect(snap.buoyancy).toBe(2.25);
+    expect('simRes' in snap).toBe(false);
+    expect('inkRes' in snap).toBe(false);
+
+    cfg.pigments[0].color = '#000000';
+    expect(snap.pigments![0].color).not.toBe('#000000');
+  });
+
+  it('pushes, restores bit-identical GPU buffers & deep-cloned metadata, and never schedules GPU destroy before release()', async () => {
+    const env = createFakeGpuAndState(8, 16);
+    const history = new UndoHistory(
+      env.gpu as unknown as ConstructorParameters<typeof UndoHistory>[0],
+      8,
+      16,
+      env.bufferFactory as unknown as ConstructorParameters<typeof UndoHistory>[3],
+    );
+
+    expect(history.depth).toBe(0);
+    expect(history.canUndo).toBe(false);
+
+    // State A
+    env.liveDye.data.fill(11);
+    env.liveU.data.fill(22);
+    env.liveV.data.fill(33);
+    const metaA = makeMeta(1, '#112233', 'walled');
+    history.pushSnapshot(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+      metaA,
+    );
+    // Mutating caller metadata after push must NOT mutate stored snapshot
+    metaA.config.pigments![0].color = '#ffffff';
+    metaA.obstacles[0].x = 0.99;
+    (metaA.recipeOps[1] as { type: 'config'; patch: { buoyancy: number } }).patch.buoyancy = 999;
+
+    // State B
+    env.liveDye.data.fill(44);
+    env.liveU.data.fill(55);
+    env.liveV.data.fill(66);
+    history.pushSnapshot(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+      makeMeta(2, '#445566', 'periodic'),
+    );
+
+    // Mutate to State C
+    env.liveDye.data.fill(99);
+    env.liveU.data.fill(99);
+    env.liveV.data.fill(99);
+    expect(history.depth).toBe(2);
+
+    // Undo -> State B (popAndRestore MUST NOT call onSubmittedWorkDone before caller submits & calls release)
+    const poppedB = history.popAndRestore(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+    );
+    expect(poppedB).not.toBeNull();
+    expect(env.onSubmittedWorkDone).not.toHaveBeenCalled();
+    expect(poppedB!.meta.stepCount).toBe(2);
+    expect(poppedB!.meta.config.bcX).toBe('periodic');
+    expect(poppedB!.meta.config.pigments![0].color).toBe('#445566');
+    expect(env.liveDye.data[0]).toBe(44);
+    expect(env.liveU.data[0]).toBe(55);
+    expect(env.liveV.data[0]).toBe(66);
+    expect(history.depth).toBe(1);
+
+    // Deferred release(false) waits for queue completion
+    const snapBBufs = env.createdBuffers.slice(6, 9);
+    expect(snapBBufs.every((b) => !b.destroyed)).toBe(true);
+    poppedB!.release(false);
+    expect(env.onSubmittedWorkDone).toHaveBeenCalledTimes(1);
+    expect(snapBBufs.every((b) => !b.destroyed)).toBe(true);
+    await env.flushGpuQueue();
+    expect(snapBBufs.every((b) => b.destroyed)).toBe(true);
+
+    // Undo -> State A
+    const poppedA = history.popAndRestore(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+    );
+    expect(poppedA).not.toBeNull();
+    expect(poppedA!.meta.stepCount).toBe(1);
+    expect(poppedA!.meta.config.bcX).toBe('walled');
+    expect(poppedA!.meta.config.pigments![0].color).toBe('#112233');
+    expect(poppedA!.meta.obstacles[0].x).toBe(0.3);
+    expect(
+      (poppedA!.meta.recipeOps[1] as { type: 'config'; patch: { buoyancy: number } }).patch.buoyancy,
+    ).toBe(0.5);
+    expect(env.liveDye.data[0]).toBe(11);
+    expect(env.liveU.data[0]).toBe(22);
+    expect(env.liveV.data[0]).toBe(33);
+    expect(history.depth).toBe(0);
+
+    // Synchronous release(true) after awaiting queue destroys immediately & is idempotent
+    const snapABufs = env.createdBuffers.slice(3, 6);
+    expect(snapABufs.every((b) => !b.destroyed)).toBe(true);
+    poppedA!.release(true);
+    poppedA!.release(true);
+    expect(env.onSubmittedWorkDone).toHaveBeenCalledTimes(1);
+    expect(snapABufs.every((b) => b.destroyed)).toBe(true);
+
+    // Popping empty stack returns null
+    expect(
+      history.popAndRestore({} as GPUCommandEncoder, env.liveDye as never, env.liveU as never, env.liveV as never),
+    ).toBeNull();
+  });
+
+  it('supports synchronous clear(true) and deferred clear(false)', async () => {
+    const env = createFakeGpuAndState(8, 16);
+    const history = new UndoHistory(
+      env.gpu as unknown as ConstructorParameters<typeof UndoHistory>[0],
+      8,
+      16,
+      env.bufferFactory as unknown as ConstructorParameters<typeof UndoHistory>[3],
+    );
+
+    history.pushSnapshot(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+      makeMeta(1, '#111111'),
+    );
+    const syncBufs = env.createdBuffers.slice(3, 6);
+    history.clear(true);
+    expect(history.depth).toBe(0);
+    expect(env.onSubmittedWorkDone).not.toHaveBeenCalled();
+    expect(syncBufs.every((b) => b.destroyed)).toBe(true);
+
+    history.pushSnapshot(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+      makeMeta(2, '#222222'),
+    );
+    const asyncBufs = env.createdBuffers.slice(6, 9);
+    history.clear(false);
+    expect(history.depth).toBe(0);
+    expect(env.onSubmittedWorkDone).toHaveBeenCalledTimes(1);
+    expect(asyncBufs.every((b) => !b.destroyed)).toBe(true);
+    await env.flushGpuQueue();
+    expect(asyncBufs.every((b) => b.destroyed)).toBe(true);
+  });
+
+  it('caps depth at capacity by recycling evicted GPU buffers with zero extra allocations and clears on resize', async () => {
+    const env = createFakeGpuAndState(8, 16);
+    const history = new UndoHistory(
+      env.gpu as unknown as ConstructorParameters<typeof UndoHistory>[0],
+      8,
+      16,
+      env.bufferFactory as unknown as ConstructorParameters<typeof UndoHistory>[3],
+    );
+
+    const cap = history.capacity;
+    expect(cap).toBe(15);
+
+    for (let i = 0; i < cap + 5; i++) {
+      env.liveDye.data.fill(i);
+      history.pushSnapshot(
+        {} as GPUCommandEncoder,
+        env.liveDye as never,
+        env.liveU as never,
+        env.liveV as never,
+        makeMeta(i, '#123456'),
+      );
+    }
+
+    expect(history.depth).toBe(cap);
+    // Only 3 live buffers + cap * 3 snapshot buffers allocated (evicted slots recycled!)
+    expect(env.createdBuffers.length).toBe(3 + cap * 3);
+
+    // Most recent snapshot is cap + 4, oldest kept is 5
+    const top = history.popAndRestore(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+    );
+    expect(top!.meta.stepCount).toBe(cap + 4);
+    expect(env.liveDye.data[0]).toBe(cap + 4);
+    top!.release(false);
+
+    // Resizing clears stack and defers destroying all remaining snapshot buffers
+    history.resetDimensions(16, 32);
+    expect(history.depth).toBe(0);
+    await env.flushGpuQueue();
+    const allSnapBufs = env.createdBuffers.slice(3);
+    expect(allSnapBufs.every((b) => b.destroyed)).toBe(true);
+  });
+});
+
+describe('parseRecipeJson — JSON recipe import validation', () => {
+  it('parses valid recipe JSON arrays and rejects malformed, empty, non-object, out-of-bounds, and unknown config ops', () => {
+    const valid = JSON.stringify([
+      { type: 'config', patch: { simRes: 64, combMode: 'analytic' } },
+      { type: 'preset', name: 'stone' },
+      { type: 'comb-pattern', name: 'bouquet' },
+      { type: 'curl-noise', strength: 0.8, scale: 4, seed: 42 },
+    ]);
+    const ops = parseRecipeJson(valid);
+    expect(ops).toHaveLength(4);
+    expect(ops[2].type).toBe('comb-pattern');
+
+    expect(() => parseRecipeJson('   ')).toThrow(/Invalid recipe JSON/);
+    expect(() => parseRecipeJson('{not json')).toThrow(/Invalid recipe JSON/);
+    expect(() => parseRecipeJson('{"type":"clear-ink"}')).toThrow(/array/);
+    expect(() => parseRecipeJson('[]')).toThrow(/empty/i);
+    expect(() => parseRecipeJson('[null]')).toThrow(/object/i);
+    expect(() => parseRecipeJson('[{"type":"bogus"}]')).toThrow(/Unknown recipe op type/);
+    expect(() => parseRecipeJson('[{"type":"drop","x":0.5,"y":0.5,"radius":-0.1}]')).toThrow();
+    expect(() => parseRecipeJson('[{"type":"config","patch":{"unknownKey":123}}]')).toThrow();
+  });
+});

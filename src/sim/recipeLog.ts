@@ -146,6 +146,10 @@ export class RecipeLog {
     this.ops.push(logged);
   }
 
+  replace(ops: readonly RecipeOp[]): void {
+    this.ops = ops.map((op) => structuredClone(op));
+  }
+
   export(): RecipeOp[] {
     return this.ops.map((op) => structuredClone(op));
   }
