@@ -106,38 +106,34 @@ async function bootstrap(): Promise<void> {
     hudStatus.textContent = `${cfg.simRes}²/${cfg.inkRes}² · ${advTag} · ${optTag} · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
   };
 
+  const statusToast = document.getElementById('status-toast');
+  let toastTimer: number | null = null;
+  const showNotice = (message: string) => {
+    if (!statusToast) return;
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    if (!message) {
+      statusToast.hidden = true;
+      statusToast.textContent = '';
+      return;
+    }
+    statusToast.textContent = message;
+    statusToast.hidden = false;
+    toastTimer = window.setTimeout(() => {
+      statusToast.hidden = true;
+      toastTimer = null;
+    }, 3500);
+  };
+
+  engine.onNotice(showNotice);
+
   engine.onConfigChange(() => {
     pane.syncFromEngine();
     toolbar.sync();
     viewport.syncCursorRing();
     updateHud();
-  });
-
-  const statusNotice = document.getElementById('status-notice');
-  let noticeTimer: number | null = null;
-  const showNotice = (msg: string) => {
-    if (!statusNotice) return;
-    if (noticeTimer !== null) {
-      window.clearTimeout(noticeTimer);
-      noticeTimer = null;
-    }
-    if (!msg) {
-      statusNotice.hidden = true;
-      statusNotice.textContent = '';
-      return;
-    }
-    statusNotice.textContent = msg;
-    statusNotice.hidden = false;
-    noticeTimer = window.setTimeout(() => {
-      statusNotice.hidden = true;
-      statusNotice.textContent = '';
-      noticeTimer = null;
-    }, 4500);
-  };
-
-  engine.onNotice((msg) => {
-    showNotice(msg);
-    viewport.syncCursorRing();
   });
 
   attachDebugApi(engine, syncAllUi);

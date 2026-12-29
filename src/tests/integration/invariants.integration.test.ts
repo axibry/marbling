@@ -186,11 +186,13 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
 
       const baseOps: RecipeOp[] = [
         {
-          type: 'set-obstacle',
-          x: tc.bcX === 'periodic' ? 0.15 + rand() * 0.7 : 0.35 + rand() * 0.35,
-          y: tc.bcY === 'periodic' ? 0.15 + rand() * 0.7 : 0.3 + rand() * 0.4,
-          radius: 0.065,
-          solid: true,
+          type: 'add-obstacle',
+          obstacle: {
+            shape: 'circle',
+            x: tc.bcX === 'periodic' ? 0.15 + rand() * 0.7 : 0.35 + rand() * 0.35,
+            y: tc.bcY === 'periodic' ? 0.15 + rand() * 0.7 : 0.3 + rand() * 0.4,
+            radius: 0.065,
+          },
         },
         {
           type: 'stir',
@@ -206,7 +208,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
           x: tc.bcX === 'periodic' ? 0.1 + rand() * 0.8 : 0.25 + rand() * 0.5,
           y: tc.bcY === 'periodic' ? 0.1 + rand() * 0.8 : 0.25 + rand() * 0.5,
           radius: 0.08,
-          color: [0.85, 0.25, 0.45],
+          pigment: 3,
         },
       ];
       const sOp = baseOps[1] as Extract<RecipeOp, { type: 'stir' }>;
@@ -215,11 +217,14 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
 
       const wrap01 = (v: number) => ((v % 1) + 1) % 1;
       const shiftedOps: RecipeOp[] = baseOps.map((op) => {
-        if (op.type === 'set-obstacle') {
+        if (op.type === 'add-obstacle') {
           return {
-            ...op,
-            x: tc.bcX === 'periodic' ? wrap01(op.x + dx) : op.x,
-            y: tc.bcY === 'periodic' ? wrap01(op.y + dy) : op.y,
+            type: 'add-obstacle',
+            obstacle: {
+              ...op.obstacle,
+              x: tc.bcX === 'periodic' ? wrap01(op.obstacle.x + dx) : op.obstacle.x,
+              y: tc.bcY === 'periodic' ? wrap01(op.obstacle.y + dy) : op.obstacle.y,
+            },
           };
         }
         if (op.type === 'stir') {
@@ -269,7 +274,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
                 x: 0.5,
                 y: 0.5,
                 radius: 2.0,
-                color: [0.15, 0.25, 0.35],
+                pigment: 0,
               },
               {
                 type: 'config',
@@ -359,7 +364,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
             x: 0.5,
             y: 0.5,
             radius: 2.0,
-            color: [0.2, 0.25, 0.3],
+            pigment: 0,
           },
           {
             type: 'config',
@@ -395,14 +400,14 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
     ];
 
     const baseOps: RecipeOp[] = [
-      { type: 'set-obstacle', x: 0.34, y: 0.42, radius: 0.075, solid: true },
+      { type: 'add-obstacle', obstacle: { shape: 'circle', x: 0.34, y: 0.42, radius: 0.075 } },
       { type: 'stir', x0: 0.22, y0: 0.68, x1: 0.44, y1: 0.58, radius: 0.08, strength: 1.6 },
-      { type: 'splat-dye', x: 0.62, y: 0.31, x1: 0.74, y1: 0.48, radius: 0.06, color: [0.9, 0.4, 0.2] },
+      { type: 'splat-dye', x: 0.62, y: 0.31, x1: 0.74, y1: 0.48, radius: 0.06, pigment: 3 },
     ];
     const transposedOps: RecipeOp[] = [
-      { type: 'set-obstacle', x: 0.42, y: 0.34, radius: 0.075, solid: true },
+      { type: 'add-obstacle', obstacle: { shape: 'circle', x: 0.42, y: 0.34, radius: 0.075 } },
       { type: 'stir', x0: 0.68, y0: 0.22, x1: 0.58, y1: 0.44, radius: 0.08, strength: 1.6 },
-      { type: 'splat-dye', x: 0.31, y: 0.62, x1: 0.48, y1: 0.74, radius: 0.06, color: [0.9, 0.4, 0.2] },
+      { type: 'splat-dye', x: 0.31, y: 0.62, x1: 0.48, y1: 0.74, radius: 0.06, pigment: 3 },
     ];
 
     for (const tc of transposeCases) {
@@ -454,7 +459,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
       viscosity: 0.0012,
       inflowSpeed: 0.4,
       ops: [
-        { type: 'set-obstacle', x: 0.35, y: 0.32, radius: 0.07, solid: true },
+        { type: 'add-obstacle', obstacle: { shape: 'airfoil', x: 0.35, y: 0.32, radius: 0.11, aspect: 0.24, angle: 0.2 } },
         { type: 'stir', x0: 0.25, y0: 0.14, x1: 0.5, y1: 0.24, radius: 0.08, strength: 1.4 },
       ],
     });
@@ -465,7 +470,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
       viscosity: 0.0012,
       inflowSpeed: 0.4,
       ops: [
-        { type: 'set-obstacle', x: 0.35, y: 0.68, radius: 0.07, solid: true },
+        { type: 'add-obstacle', obstacle: { shape: 'airfoil', x: 0.35, y: 0.68, radius: 0.11, aspect: 0.24, angle: -0.2 } },
         { type: 'stir', x0: 0.25, y0: 0.86, x1: 0.5, y1: 0.76, radius: 0.08, strength: 1.4 },
       ],
     });
@@ -534,7 +539,10 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
               { type: 'preset', name: 'swirl', keepBoundaries: true },
             ];
             if (c.withObstacle) {
-              initOps.push({ type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.12, solid: true });
+              initOps.push({
+                type: 'add-obstacle',
+                obstacle: { shape: 'circle', x: 0.5, y: 0.5, radius: 0.12 },
+              });
             }
             const m0 = await window.__marbling!.runRecipe(initOps);
             const es: number[] = [m0.kineticEnergy];
@@ -640,15 +648,19 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
 
     // 4. Discrete maximum principle for dye advection (no overshoots/undershoots outside initial color range)
     const dyeBounds = await page.evaluate(async () => {
+      const pigments = window.__marbling!.getConfig().pigments.map((p) => ({ ...p }));
+      pigments[6] = { ...pigments[6], color: '#334d66', opacity: 1.0, density: 0, surfactant: 1 };
+      pigments[7] = { ...pigments[7], color: '#ccb399', opacity: 1.0, density: 0, surfactant: 1 };
       await window.__marbling!.runRecipe([
         {
           type: 'config',
           patch: { simRes: 64, dt: 1 / 60, bcX: 'walled', bcY: 'walled', viscosity: 0.0005, damping: 0.02 },
         },
         { type: 'preset', name: 'swirl', keepBoundaries: true },
-        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, color: [0.2, 0.3, 0.4] },
-        { type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.1, solid: true },
-        { type: 'splat-dye', x: 0.25, y: 0.5, radius: 0.12, color: [0.8, 0.7, 0.6] },
+        { type: 'set-palette', pigments },
+        { type: 'splat-dye', x: 0.5, y: 0.5, radius: 2.0, pigment: 6, thickness: 4.0 },
+        { type: 'add-obstacle', obstacle: { shape: 'circle', x: 0.5, y: 0.5, radius: 0.1 } },
+        { type: 'splat-dye', x: 0.25, y: 0.5, radius: 0.12, pigment: 7, thickness: 4.0 },
         { type: 'stir', x0: 0.15, y0: 0.4, x1: 0.85, y1: 0.6, radius: 0.1, strength: 2.2 },
         { type: 'step', count: 12 },
       ]);
@@ -671,12 +683,12 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
       }
       return { minR, maxR, minG, maxG, minB, maxB };
     });
-    expect(dyeBounds.minR).toBeGreaterThanOrEqual(0.2 - 1e-4);
-    expect(dyeBounds.maxR).toBeLessThanOrEqual(0.8 + 1e-4);
-    expect(dyeBounds.minG).toBeGreaterThanOrEqual(0.3 - 1e-4);
-    expect(dyeBounds.maxG).toBeLessThanOrEqual(0.7 + 1e-4);
-    expect(dyeBounds.minB).toBeGreaterThanOrEqual(0.4 - 1e-4);
-    expect(dyeBounds.maxB).toBeLessThanOrEqual(0.6 + 1e-4);
+    expect(dyeBounds.minR).toBeGreaterThanOrEqual(51 / 255 - 1e-4);
+    expect(dyeBounds.maxR).toBeLessThanOrEqual(204 / 255 + 1e-4);
+    expect(dyeBounds.minG).toBeGreaterThanOrEqual(77 / 255 - 1e-4);
+    expect(dyeBounds.maxG).toBeLessThanOrEqual(179 / 255 + 1e-4);
+    expect(dyeBounds.minB).toBeGreaterThanOrEqual(102 / 255 - 1e-4);
+    expect(dyeBounds.maxB).toBeLessThanOrEqual(153 / 255 + 1e-4);
 
     expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
     expect(consoleErrors).toEqual([]);
@@ -693,6 +705,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
     const inflows = [-0.4, 0, 0.35, 0.7];
     const dts = [1 / 120, 1 / 60, 1 / 30];
     const presets: PresetName[] = ['swirl', 'vortex-pair', 'shear-jet', 'channel-obstacle'];
+    const shapes = ['circle', 'ellipse', 'airfoil'] as const;
     const pick = <T>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)];
 
     for (let trial = 0; trial < 12; trial++) {
@@ -706,19 +719,25 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
       const preset = pick(presets);
 
       const ops: RecipeOp[] = [];
-      const obsCount = 1 + Math.floor(rand() * 3);
+      const obsCount = 1 + Math.floor(rand() * 2);
       for (let o = 0; o < obsCount; o++) {
-        const edgePick = rand();
-        const x = edgePick < 0.2 ? 0.01 : edgePick < 0.4 ? 0.99 : rand();
-        const y = edgePick < 0.1 ? 0.01 : edgePick < 0.3 ? 0.99 : rand();
+        const shape = pick(shapes);
+        const x = 0.22 + rand() * 0.56;
+        const y = 0.22 + rand() * 0.56;
+        const radius = 0.04 + rand() * 0.07;
         ops.push({
-          type: 'set-obstacle',
-          x,
-          y,
-          x1: rand() < 0.4 ? Math.min(1, Math.max(0, x + (rand() - 0.5) * 0.4)) : undefined,
-          y1: rand() < 0.4 ? Math.min(1, Math.max(0, y + (rand() - 0.5) * 0.4)) : undefined,
-          radius: 0.03 + rand() * 0.09,
-          solid: o === obsCount - 1 && rand() < 0.25 ? false : true,
+          type: 'add-obstacle',
+          obstacle:
+            shape === 'circle'
+              ? { shape, x, y, radius }
+              : {
+                  shape,
+                  x,
+                  y,
+                  radius,
+                  aspect: 0.22 + rand() * 0.5,
+                  angle: (rand() - 0.5) * Math.PI * 2,
+                },
         });
       }
       const stirCount = 1 + Math.floor(rand() * 3);
@@ -741,7 +760,7 @@ describe('WebGPU fluid physics invariants and seeded property fuzzing', () => {
         x: rand(),
         y: rand(),
         radius: 0.04 + rand() * 0.08,
-        color: [rand(), rand(), rand()],
+        pigment: Math.floor(rand() * 8),
       });
 
       const res = await page.evaluate(

@@ -36,6 +36,26 @@ export type OpticalMode = (typeof VALID_OPTICAL_MODES)[number];
 export const VALID_DROP_MODES = ['physics', 'analytic'] as const;
 export type DropMode = (typeof VALID_DROP_MODES)[number];
 
+export const VALID_OBSTACLE_SHAPES = ['circle', 'ellipse', 'airfoil'] as const;
+export type ObstacleShape = (typeof VALID_OBSTACLE_SHAPES)[number];
+
+export const MAX_OBSTACLES = 8;
+export const MAX_LFM_WINDOW = 16;
+
+export interface ParametricObstacle {
+  shape: ObstacleShape;
+  /** Center X in [0, 1] tray coordinates. */
+  x: number;
+  /** Center Y in [0, 1] tray coordinates. */
+  y: number;
+  /** Characteristic radius (circle radius, ellipse semi-major axis, or airfoil half-chord) in [0.02, 0.25]. */
+  radius: number;
+  /** Thickness-to-length ratio in [0.1, 1.0] (ellipse b/a or NACA airfoil t/c). Ignored for circle. */
+  aspect?: number;
+  /** Orientation angle in radians (CCW from +X, default 0). Ignored for circle. */
+  angle?: number;
+}
+
 export const VALID_SIM_RES = [64, 128, 256, 512, 1024] as const;
 export type SimRes = (typeof VALID_SIM_RES)[number];
 
@@ -47,8 +67,6 @@ export const MAX_PIGMENTS = 8;
 export interface PigmentSpec {
   /** Hex RGB masstone color, e.g. '#174061'. */
   color: string;
-  /** Optional exact float sRGB [0..1]^3 override (avoids 8-bit hex quantization for API splats). */
-  rgb?: [number, number, number];
   /** Scattering / hiding power in [0, 1] (0 = transparent Beer-Lambert suminagashi, 1 = opaque paint). */
   opacity: number;
   /** Buoyancy density anomaly in [-1, 1] (0 = neutral, +1 = heavy sinking, -1 = light rising). */
@@ -93,6 +111,10 @@ export function isValidOpticalMode(value: unknown): value is OpticalMode {
 
 export function isValidDropMode(value: unknown): value is DropMode {
   return typeof value === 'string' && (VALID_DROP_MODES as readonly string[]).includes(value);
+}
+
+export function isValidObstacleShape(value: unknown): value is ObstacleShape {
+  return typeof value === 'string' && (VALID_OBSTACLE_SHAPES as readonly string[]).includes(value);
 }
 
 export function getDefaultBoundaryModes(preset: PresetName): {
@@ -155,9 +177,7 @@ export const DEFAULT_PIGMENTS: readonly PigmentSpec[] = [
 ];
 
 export function clonePigments(pigments: readonly PigmentSpec[]): PigmentSpec[] {
-  return pigments.map((p) =>
-    p.rgb ? { ...p, rgb: [p.rgb[0], p.rgb[1], p.rgb[2]] as [number, number, number] } : { ...p },
-  );
+  return pigments.map((p) => ({ ...p }));
 }
 
 export interface SimConfig {
@@ -185,7 +205,9 @@ export interface SimConfig {
   tiledPreview: boolean;
   brushRadius: number;
   stirStrength: number;
-  dyeColor: string;
+  obstacleShape: ObstacleShape;
+  /** Orientation angle in degrees for UI obstacle placement (converted to radians for ParametricObstacle.angle). */
+  obstacleAngle: number;
   paperColor: string;
   numColors: number;
   activePigment: number;
@@ -226,7 +248,8 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   tiledPreview: false,
   brushRadius: 0.06,
   stirStrength: 1.6,
-  dyeColor: '#e85d75',
+  obstacleShape: 'circle',
+  obstacleAngle: 0,
   paperColor: '#f4efe6',
   numColors: 5,
   activePigment: -1,
@@ -261,7 +284,10 @@ export type RecipeOp =
       x1?: number;
       y1?: number;
       radius: number;
-      color: [number, number, number];
+      /** Pigment channel in [0..7] to paint (uses activePigment / auto-cycle when omitted). */
+      pigment?: number;
+      /** Optional ink thickness to paint (defaults to 1.0). */
+      thickness?: number;
     }
   | {
       type: 'drop';
@@ -304,15 +330,12 @@ export type RecipeOp =
       type: 'clear-ink';
     }
   | {
-      type: 'set-obstacle';
-      x: number;
-      y: number;
-      x1?: number;
-      y1?: number;
-      radius: number;
-      solid: boolean;
-      /** When false, stamps obstacle cells without refreshing inflow mask / projecting (part of a coalesced batch). Defaults to true. */
-      project?: boolean;
+      type: 'add-obstacle';
+      obstacle: ParametricObstacle;
+    }
+  | {
+      type: 'set-obstacles';
+      obstacles: ParametricObstacle[];
     }
   | {
       type: 'clear-obstacles';

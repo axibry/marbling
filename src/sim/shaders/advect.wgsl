@@ -14,7 +14,6 @@ struct SimParams {
 @group(0) @binding(2) var<storage, read> v_in: array<f32>;
 @group(0) @binding(3) var<storage, read> solid: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out_field: array<f32>;
-@group(0) @binding(5) var<storage, read> inflowMask: array<f32>;
 
 fn wrap_f(x: f32, n: f32) -> f32 {
   return x - floor(x / n) * n;
@@ -56,7 +55,7 @@ fn sample_u(px_in: f32, py_in: f32) -> f32 {
 
   if (params.bcX == 2u && px <= 0.0) {
     let jRow = inflow_edge_index(py, params.bcY, n);
-    let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5 && inflowMask[jRow] > 0.5;
+    let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
   // Note: when bcY == 2u and py <= 0.0, tangential u extrapolates with zero normal
@@ -129,7 +128,7 @@ fn sample_v(px_in: f32, py_in: f32) -> f32 {
 
   if (params.bcY == 2u && py <= 0.0) {
     let iCol = inflow_edge_index(px, params.bcX, n);
-    let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5 && inflowMask[n + iCol] > 0.5;
+    let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
   // Note: when bcX == 2u and px <= 0.0, tangential v extrapolates with zero normal
@@ -215,7 +214,7 @@ fn advect_u(@builtin(global_invocation_id) gid: vec3<u32>) {
       return;
     }
     if (params.bcX == 2u) {
-      let inflowOpen = solid[idx_cell(0u, j, n)] < 0.5 && inflowMask[j] > 0.5;
+      let inflowOpen = solid[idx_cell(0u, j, n)] < 0.5;
       out_field[uid] = select(0.0, params.inflowSpeed, inflowOpen);
       return;
     }
@@ -267,7 +266,7 @@ fn advect_v(@builtin(global_invocation_id) gid: vec3<u32>) {
       return;
     }
     if (params.bcY == 2u) {
-      let inflowOpen = solid[idx_cell(i, 0u, n)] < 0.5 && inflowMask[n + i] > 0.5;
+      let inflowOpen = solid[idx_cell(i, 0u, n)] < 0.5;
       out_field[vid] = select(0.0, params.inflowSpeed, inflowOpen);
       return;
     }

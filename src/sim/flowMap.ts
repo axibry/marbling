@@ -2,13 +2,19 @@ import type { GpuContext } from '../gpu/context';
 import { PingPongBuffer, StorageBuffer, UniformBuffer } from '../gpu/bufferPool';
 import { ComputeKernel } from '../gpu/compute';
 import type { MacGrid } from './grid';
-import { boundaryModeToInt, type InkRes, type SimConfig, type SimRes } from './types';
+import {
+  MAX_LFM_WINDOW,
+  boundaryModeToInt,
+  type InkRes,
+  type SimConfig,
+  type SimRes,
+} from './types';
 
 import lfmVelocityWgsl from './shaders/lfm_velocity.wgsl?raw';
 import inkFlowMapWgsl from './shaders/ink_flow_map.wgsl?raw';
 import inkReinitWgsl from './shaders/ink_reinit.wgsl?raw';
 
-export const MAX_LFM_WINDOW = 16;
+export { MAX_LFM_WINDOW };
 export const VEL_STRETCH_THRESHOLD = 3.8;
 
 export interface InkMapStats {
@@ -17,7 +23,6 @@ export interface InkMapStats {
   lastReinitTiles: number;
   inkNanCount: number;
   totalInkVolume: number;
-  occupiedMask: number;
 }
 
 /**
@@ -657,7 +662,6 @@ export class FlowMapSystem {
           grid.u.read,
           grid.v.read,
           grid.solid,
-          grid.inflowMask,
           null,
           null,
           null,
@@ -707,7 +711,6 @@ export class FlowMapSystem {
         grid.u.read,
         grid.v.read,
         grid.solid,
-        grid.inflowMask,
         this._psi.read,
         this._psi.write,
         this.cellEpoch.read,
@@ -723,7 +726,6 @@ export class FlowMapSystem {
         grid.u.read,
         grid.v.read,
         grid.solid,
-        grid.inflowMask,
         null,
         this._phi,
         null,
@@ -747,7 +749,6 @@ export class FlowMapSystem {
         null,
         null,
         grid.solid,
-        null,
         this._psi.read,
         null,
         this.cellEpoch.read,
@@ -931,7 +932,6 @@ export class FlowMapSystem {
       lastReinitTiles: raw[2],
       inkNanCount: raw[4],
       totalInkVolume: volView[0],
-      occupiedMask: raw[7] & 0xff,
     };
   }
 

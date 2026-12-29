@@ -26,7 +26,8 @@ marbling/
 ├── tsconfig.json
 ├── vite.config.ts
 ├── scripts/
-│   └── inspect.ts            # Headless Playwright CLI runner (metrics JSON + PNG dumps)
+│   ├── inspect.ts            # Headless Playwright CLI runner (metrics JSON + PNG dumps)
+│   └── webgpuBrowser.ts      # Shared Chromium WebGPU/SwiftShader launcher & Vite server helper
 └── src/
     ├── main.ts               # WebGPU bootstrap, URL deep-linking, render loop
     ├── gpu/
@@ -34,25 +35,29 @@ marbling/
     │   ├── bufferPool.ts     # Typed storage buffer & ping-pong helpers
     │   └── compute.ts        # Compute pipeline cache, bind groups, dispatch helpers
     ├── sim/
-    │   ├── types.ts          # Config, PigmentSpec, BoundaryMode, AdvectionMode, OpticalMode, DropMode, ViewMode, RecipeOp, SimMetrics
+    │   ├── types.ts          # Config, PigmentSpec, ParametricObstacle, BoundaryMode, AdvectionMode, OpticalMode, DropMode, ViewMode, RecipeOp, SimMetrics
+    │   ├── urlParams.ts      # URL deep-link query parser
     │   ├── prng.ts           # Deterministic Mulberry32 PRNG
-    │   ├── inflowMask.ts     # BFS outlet reachability mask for blocked-inflow compatibility
+    │   ├── obstacles.ts      # Parametric analytical obstacle SDFs (circle, ellipse, NACA 4-digit airfoil), rasterization, 1-connected & unsealed domain checks
+    │   ├── validation.ts     # Pure runtime validation for config patches, pigments, parametric obstacles, and recipe ops
+    │   ├── recipeLog.ts      # Canonical RecipeLog history, step coalescing, and explicit-flag tracking
+    │   ├── presets.ts        # Preset shader IDs and initial/switch default config resolution
     │   ├── flowMapMath.ts    # Pure CPU reference math for Catmull-Rom, SL(2) Jacobian, round-trip distortion, tile closure
     │   ├── kubelkaMunk.ts    # Overflow-free thin-film Kubelka-Munk optics, preset/marbling palette generators & 288-byte uniform packer
     │   ├── dropMath.ts       # Surface-pressure Pi(H), finite-tray Strang-split Jaffer pullback, Stone & Suminagashi generators, discrete Poisson RHS
-    │   ├── grid.ts           # MAC staggered grid + Multigrid level buffers + inflowMask (at simRes)
+    │   ├── grid.ts           # MAC staggered grid + Multigrid level buffers (at simRes)
     │   ├── flowMap.ts        # LFM velocity ring buffer + decoupled inkRes 8-channel bidirectional flow maps & local tile reinit
     │   ├── drops.ts          # Analytic batched Jaffer drops & GPU-resident divergent-Poisson physics drop pipeline
     │   ├── multigrid.ts      # Geometric Multigrid V-cycle & 256-thread MGPCG Poisson solver
     │   ├── metrics.ts        # GPU parallel reductions (divergence, energy, enstrophy, velocity/pressure NaNs)
-    │   ├── engine.ts         # Top-level SimulationEngine stepping, locking & recipe controller
-    │   ├── renderer.ts       # Canvas & offscreen COPY_SRC PNG renderer + Kubelka-Munk optical shading & debug colormaps
+    │   ├── engine.ts         # Top-level SimulationEngine stepping, locking, interactive FIFO queue & GPU orchestration
+    │   ├── renderer.ts       # Canvas & offscreen COPY_SRC PNG renderer with 4 specialized per-view pipelines (fs_ink, fs_velocity, fs_scalar, fs_displacement)
     │   ├── debugApi.ts       # window.__marbling automation & inspection interface
     │   └── shaders/          # Modular .wgsl compute & render shaders (imported via ?raw)
     ├── ui/
     │   ├── pane.ts           # Tweakpane control panel synced with engine state
     │   ├── toolbar.ts        # Floating canvas tool pill & keyboard shortcuts (Stir, Dye, Obstacle, Drop, Sumi)
-    │   └── viewport.ts       # Responsive safe-area 1:1 tray camera (zoom/pan) & pointer input with live drop radius preview
+    │   └── viewport.ts       # Responsive safe-area 1:1 tray camera (zoom/pan) & pointer input with live drop/obstacle cursor preview
     └── tests/                # Vitest unit tests + Playwright WebGPU integration suite
 ```
 
@@ -61,9 +66,9 @@ marbling/
 ## Core Engineering Invariants
 
 1. **Strict `src/sim/` vs. `src/ui/` decoupling:** All simulation state, stepping, recipes, presets, and metrics live in `src/sim/`. The UI (`src/ui/`) only reads state and calls engine methods so headless scripts and `window.__marbling` drive the exact same codepath.
-2. **Storage buffers everywhere for simulation grids:** Do **not** rely on `float32-filterable` textures or `rgba32float` read-write storage textures. Use `storage` buffers (`array<f32>`, `array<vec2f>`, `array<vec4f>`) with explicit indexing and manual bilinear/bicubic interpolation in WGSL (staying within the default 8-storage-buffer-per-stage WebGPU limit). Only use `GPUTexture` for final canvas/PNG presentation.
-3. **MAC staggered grid dimensions** (for a cell-centered grid of size `N × N`, power-of-two `N`):
-   - Cell centers (`p`, `div`, `rhs`, `solid`, `vort`, `cellRegion`): `N × N`, cell `(i, j)` center is at `(i + 0.5, j + 0.5)` in grid units (`cellRegion` labels 4-connected fluid components for per-region divergent-Poisson physics drops and blocked-inflow compatibility).
+2. **Storage buffers everywhere for simulation grids:** Do **not** rely on `float32-filterable` textures or `rgba32float` read-write storage textures. Use `storage` buffers (`array<f32>`, `array<vec2f>`, `array<vec4f>`) with explicit indexing and manual bilinear/bicubic interpolation in WGSL (staying strictly within the default 8-storage-buffer-per-stage WebGPU limit). `render.wgsl` splits rendering across 4 fragment entry points (`fs_ink`, `fs_velocity`, `fs_scalar`, `fs_displacement`) sharing `vs_main` so every render pipeline binds only `2–3 / 8` storage buffers. Only use `GPUTexture` for final canvas/PNG presentation.
+3. **MAC staggered grid dimensions & 1-connected parametric obstacles** (for a cell-centered grid of size `N × N`, power-of-two `N`):
+   - Cell centers (`p`, `div`, `rhs`, `solid`, `vort`): `N × N`, cell `(i, j)` center is at `(i + 0.5, j + 0.5)` in grid units. Obstacles are CPU-authoritative parametric analytical SDFs (`circle`, `ellipse`, closed-trailing-edge NACA 4-digit `airfoil`, up to `MAX_OBSTACLES = 8`) validated via `isDomainConnectedAndUnsealed` so the fluid domain is guaranteed 1-connected with open inflow/outflow edges (eliminating any need for runtime `inflowMask` or `cellRegion` buffers).
    - Decoupled 8-channel ink thicknesses & bidirectional flow maps (`dye`, `dyeInit`, `dyeBase`, `psi`, `phi`, `phiBase`, `cellEpoch`): `M × M` at `inkRes` (default `1024`, selectable `64..2048`), owned by `FlowMapSystem` (`src/sim/flowMap.ts`). Each ink buffer packs 8 pigment thickness channels $(h_0,\dots,h_7)$ as `2 × vec4f` (`cells * 2` elements) inside one `StorageBuffer` to stay strictly `<= 8` storage buffers per shader stage. `psi` and `phi` store continuous normalized displacements `psi(x) - x` and `phi(x) - x` in `[0, 1]` tray units.
    - Horizontal velocity `u` (vertical faces): `(N + 1) × N`, face `(i, j)` sits at `(i, j + 0.5)`.
      - Under `Periodic` X: `u[N, j] == u[0, j]` (wrap index `i % N` for interior logic, keep `(N+1)` layout uniform across boundary modes so shaders stay unified).
@@ -85,7 +90,7 @@ npm install                # Install dependencies (includes @tweakpane/core for 
 npm run dev                # Start Vite dev server (default http://localhost:5173)
 npm run build              # TypeScript check + production Vite bundle
 npm run typecheck          # tsc --noEmit
-npm test                   # Fast Vitest unit tests (math, PRNG, Multigrid CPU ref, flow-map math, Kubelka-Munk, drop math, inflow mask, URL/CLI parsers)
+npm test                   # Fast Vitest unit tests (math, PRNG, Multigrid CPU ref, flow-map math, Kubelka-Munk, drop math, parametric obstacles, renderer split, validation/recipeLog/presets, URL/CLI parsers)
 npm run test:integration   # End-to-end headless WebGPU tests in Chrome via Playwright
 npm run inspect -- ...     # Headless Playwright inspection CLI (metrics JSON + PNG captures)
 ```
@@ -120,13 +125,14 @@ When the app is running in any browser (interactive or Playwright), `window.__ma
   - `pause()`, `resume()`, `isPaused()`, `reset()`, `setSeed(seed: number)`
   - `await step(count?: number, dt?: number): Promise<SimMetrics>` — deterministic fixed-step advance, serialized against interactive rAF stepping, awaits GPU queue completion.
 - **Configuration & actions:**
-  - `getConfig()`, `setConfig(patch)` — validated before mutation, syncs with Tweakpane. Supports M2 fields (`inkRes`, `advectionMode`, `lfmWindow`, `reinitThreshold`, `localReinit`, `buoyancy`) and M3 fields (`opticalMode`: `'marbling' | 'turbulent'`, `paperColor`, `numColors`, `activePigment`, `pigments` [8× `PigmentSpec`], `dropMode`: `'physics' | 'analytic'`, `numDrops`, `dropRadius`, `dropThickness`, `dropSurfactant`, `surfacePressure`, `suminagashiRings`). Updating pigment colors/opacities/paperColor/opticalMode live-recolors via Kubelka–Munk with zero re-simulation; changing physics parameters (`damping`, `viscosity`, `buoyancy`, pigment densities when `buoyancy != 0`, `wallSlip`, `advectionMode`, BCs, or shrinking `lfmWindow`) resets the LFM velocity window cleanly.
+  - `getConfig()`, `setConfig(patch)` — validated before mutation, syncs with Tweakpane. Supports M2 fields (`inkRes`, `advectionMode`, `lfmWindow`, `reinitThreshold`, `localReinit`, `buoyancy`), M3 fields (`opticalMode`: `'marbling' | 'turbulent'`, `paperColor`, `numColors`, `activePigment`, `pigments` [8× `PigmentSpec`], `dropMode`: `'physics' | 'analytic'`, `numDrops`, `dropRadius`, `dropThickness`, `dropSurfactant`, `surfacePressure`, `suminagashiRings`), and parametric obstacle tool fields (`obstacleShape`: `'circle' | 'ellipse' | 'airfoil'`, `obstacleAngle` in degrees). Updating pigment colors/opacities/paperColor/opticalMode live-recolors via Kubelka–Munk with zero re-simulation; changing physics parameters (`damping`, `viscosity`, `buoyancy`, pigment densities when `buoyancy != 0`, `wallSlip`, `advectionMode`, BCs, or shrinking `lfmWindow`) resets the LFM velocity window cleanly.
+  - `getObstacles(): ParametricObstacle[]` — returns a cloned list of active parametric obstacles.
   - `loadPreset(name)` — `'swirl' | 'vortex-pair' | 'shear-jet' | 'channel-obstacle' | 'rayleigh-taylor' | 'stone'`.
   - `refreshColors(style?)` / `refreshDrops()` — deterministic live palette refresh (`'marbling' | 'suminagashi' | 'jovian'`) and analytic Stone drop regeneration.
   - `applyOp(op)` / `runRecipe(ops)` / `exportRecipe()`:
-    - Supports M1/M2 ops (`stir`, `splat-dye`, `set-obstacle`, `clear-obstacles`, `step`, `config`, `preset`) and M3 ops (`drop`, `suminagashi`, `generate-stone`, `set-palette`, `clear-ink`, plus `preset.keepPalette`).
-    - `stir` and `set-obstacle` accept an optional `project?: boolean` (defaults to `true`). When `false`, the op stamps velocity/solid cells without running `refreshInflowMask` or MGPCG pressure projection.
-    - Coalesced interactive pointer bursts record non-final ops in a batch with `project: false` and the final op with default projection (`project` omitted), while `runRecipe(ops)` replays ops sequentially honoring each op's `project` flag so replayed state matches bit-for-bit (and automatically finalizes any dangling unprojected obstacle before stepping/exiting).
+    - Supports fluid/interaction ops (`stir`, `splat-dye` using 8-pigment slot `pigment: 0..7` + `thickness`, `add-obstacle`, `set-obstacles`, `clear-obstacles`, `step`, `config`, `preset`) and M3 ink/drop ops (`drop`, `suminagashi`, `generate-stone`, `set-palette`, `clear-ink`, plus `preset.keepPalette`).
+    - `stir` accepts an optional `project?: boolean` (defaults to `true`). When `false`, the op stamps velocity without running MGPCG pressure projection.
+    - Coalesced interactive `stir` bursts record non-final ops in a batch with `project: false` and the final op with default projection (`project` omitted), while `runRecipe(ops)` replays ops sequentially honoring each op's `project` flag so replayed state matches bit-for-bit.
 - **Inspection & capture:**
   - `await getMetrics(): Promise<SimMetrics>` — returns `{ step, simTime, simRes, inkRes, maxDivergence, maxCellDivergence, meanDivergence, maxSpeed, kineticEnergy, enstrophy, maxMapDistortion, inkReinitCount, lastReinitTiles, totalInkVolume, nanCount, fluidCells, lastStepMs, fps }`.
   - `await readField(field, rect?): Promise<number[]>` — raw values from `'u' | 'v' | 'p' | 'div' | 'vort' | 'solid'` (at `simRes`), `'thickness'` (`M × M × 8` raw pigment thicknesses), `'dye'` (`M × M × 4` CPU-evaluated Kubelka–Munk sRGB + buoyancy density alpha), or `'psi' | 'phi'` (at `inkRes`, plain `number[]` for clean Playwright serialization).
@@ -159,7 +165,7 @@ Open the app with query params to jump straight to a reproducible state:
 - `errors.length === 0` (zero WGSL or WebGPU validation errors)
 - `metrics.nanCount === 0` (detected via IEEE-754 exponent bitcast `>= 190u` across velocity, pressure, divergence, vorticity, and full `inkRes` 8-channel thickness/psi/phi so WGSL fast-math cannot elide `val != val`)
 - `metrics.maxDivergence <= max(1e-4, simRes^2 * 1.5e-8 * max(1, maxSpeed))` — verified across all 6 presets (including `rayleigh-taylor` under Covector/LFM and `stone`) at `64²` (`~7e-6` with LFM 2-iter polish) and `256²`.
-- Smooth kinetic energy decay under viscosity (adaptive Red-Black SOR) / damping with no checkerboard pressure blowup, including thin gapped walls (preserved via finite-volume coarse face apertures) and completely sealed inflow channels (handled by `inflowMask` BFS reachability).
+- Smooth kinetic energy decay under viscosity (adaptive Red-Black SOR) / damping with no checkerboard pressure blowup, including thin parametric gapped baffles (preserved via finite-volume coarse face apertures) and 1-connected unsealed analytical obstacles (cylinder, ellipse, NACA 4-digit airfoil).
 - Covector/LFM retains `> 2.5×` enstrophy and `> 3×` peak vorticity over Semi-Lagrangian on `vortex-pair`, and delivers `> 3×` sharper effective interface width (`2.19 px` vs `6.74 px`) and `> 2.4×` longer rolled-up interface perimeter on 120-step `rayleigh-taylor` while remaining stable through 300+ frames with `nanCount === 0`.
 - Per-tile `localReinit` uses a two-layer reference (`dyeBase`/`phiBase` immutable for epoch `0`, `dyeInit`/`phi` mutable for local epochs `>= 1`), Eulerian `psi -> phi` distortion measurement (excluding `SOLID_EPOCH_BIT` obstacle corners so solid `(0, 0)` never bleeds into free-slip fluid), dual-threshold hysteresis seeding (`0.5×` threshold when triggered), and 9+1 race-free propagation passes (early-outing on quiet frames via `mapStats.hasDirty`). Calm epoch-0 tiles never join local reinits, reinitializing only active shear/eddy tiles (`1%–35%` of `256..4096` tiles on `rayleigh-taylor`, `vortex-pair`, `channel-obstacle`, and localized stirs at up to `256²/1024²`) while preserving calm displacement (`|psi| > 0`) and matching global-reinit sharpness with zero seam artifacts; the Diagnostics panel also reports live `Reinit Tiles` (`<count>/<total>`) and `Ink Volume`.
 - **Milestone 3 Ink Thickness, Drops & Kubelka–Munk Optics (Verified):**

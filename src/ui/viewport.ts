@@ -1,6 +1,18 @@
 import type { SimulationEngine } from '../sim/engine';
 import { computeEffectiveDropParams } from '../sim/dropMath';
-import { hexToRgbNormalized, type BoundaryMode, type RecipeOp, type ToolMode } from '../sim/types';
+import {
+  DEFAULT_AIRFOIL_ASPECT,
+  DEFAULT_ELLIPSE_ASPECT,
+  OBSTACLE_RADIUS_MAX,
+  OBSTACLE_RADIUS_MIN,
+  buildAirfoilSvgPath,
+} from '../sim/obstacles';
+import {
+  type BoundaryMode,
+  type ParametricObstacle,
+  type RecipeOp,
+  type ToolMode,
+} from '../sim/types';
 
 export interface TraySegment {
   x0: number;
@@ -129,11 +141,13 @@ export class CanvasViewport {
   private readonly viewportEl: HTMLElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly cursorRing: HTMLElement;
+  private readonly cursorAirfoilSvg: SVGSVGElement;
   private readonly engine: SimulationEngine;
   private readonly resizeObserver: ResizeObserver | null;
 
   private tool: ToolMode = 'stir';
   private strokeTool: ToolMode = 'stir';
+  private strokePigment = 0;
   private zoom = 1.0;
   private panX = 0;
   private panY = 0;
@@ -159,6 +173,8 @@ export class CanvasViewport {
     this.canvas = canvas;
     this.cursorRing = cursorRing;
     this.engine = engine;
+    this.cursorAirfoilSvg = this.createAirfoilPreviewSvg();
+    this.cursorRing.replaceChildren(this.cursorAirfoilSvg);
 
     this.resize();
     window.addEventListener('resize', () => this.resize());
@@ -173,6 +189,33 @@ export class CanvasViewport {
       this.resizeObserver = null;
     }
     this.bindEvents();
+  }
+
+  private createAirfoilPreviewSvg(): SVGSVGElement {
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNs, 'svg');
+    svg.setAttribute('class', 'cursor-shape-svg');
+    svg.setAttribute('viewBox', '-1 -1 2 2');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.style.display = 'none';
+
+    const d = buildAirfoilSvgPath(DEFAULT_AIRFOIL_ASPECT);
+    const shadow = document.createElementNS(svgNs, 'path');
+    shadow.setAttribute('d', d);
+    shadow.setAttribute('fill', 'none');
+    shadow.setAttribute('stroke', 'rgba(0, 0, 0, 0.65)');
+    shadow.setAttribute('stroke-width', '3');
+    shadow.setAttribute('vector-effect', 'non-scaling-stroke');
+
+    const outline = document.createElementNS(svgNs, 'path');
+    outline.setAttribute('d', d);
+    outline.setAttribute('fill', 'none');
+    outline.setAttribute('stroke', 'rgba(255, 255, 255, 0.8)');
+    outline.setAttribute('stroke-width', '1.5');
+    outline.setAttribute('vector-effect', 'non-scaling-stroke');
+
+    svg.append(shadow, outline);
+    return svg;
   }
 
   setTool(tool: ToolMode): void {
@@ -248,6 +291,12 @@ export class CanvasViewport {
     const tileScale = cfg.tiledPreview ? 2.0 : 1.0;
 
     let trayRadius: number;
+    let aspectY = 1.0;
+    let rotationDeg = 0;
+    let useAirfoilSvg = false;
+    let borderColor = 'rgba(255, 255, 255, 0.72)';
+    let borderStyle = 'solid';
+
     if (this.tool === 'drop' || this.tool === 'suminagashi') {
       const slot = this.engine.peekNextDropPigment();
       const pig = cfg.pigments[slot];
@@ -260,29 +309,50 @@ export class CanvasViewport {
         surf,
       );
       trayRadius = this.tool === 'suminagashi' ? eff.radius * 1.45 : eff.radius;
-      this.cursorRing.style.borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.85)';
-      this.cursorRing.style.borderStyle = this.tool === 'suminagashi' ? 'dashed' : 'solid';
-      delete this.cursorRing.dataset.snapped;
+      borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.85)';
+      borderStyle = this.tool === 'suminagashi' ? 'dashed' : 'solid';
     } else if (this.tool === 'dye') {
-      const preview = this.engine.previewDyeColor(cfg.dyeColor);
+      const slot =
+        this.isDrawing && this.strokeTool === 'dye'
+          ? this.strokePigment
+          : this.engine.peekNextDropPigment();
+      const pig = cfg.pigments[slot];
       trayRadius = cfg.brushRadius;
-      this.cursorRing.style.borderColor = preview.color;
-      this.cursorRing.style.borderStyle = preview.snapped ? 'dashed' : 'solid';
-      this.cursorRing.dataset.snapped = preview.snapped ? 'true' : 'false';
+      borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.72)';
+    } else if (this.tool === 'obstacle') {
+      trayRadius = Math.max(
+        OBSTACLE_RADIUS_MIN,
+        Math.min(OBSTACLE_RADIUS_MAX, cfg.brushRadius * 0.75),
+      );
+      if (cfg.obstacleShape === 'ellipse') {
+        aspectY = DEFAULT_ELLIPSE_ASPECT;
+        // Negate angle because fluid +Y is upward while CSS rotate() is clockwise (+Y downward)
+        rotationDeg = -cfg.obstacleAngle;
+      } else if (cfg.obstacleShape === 'airfoil') {
+        useAirfoilSvg = true;
+        rotationDeg = -cfg.obstacleAngle;
+      }
     } else {
-      const radiusScale = this.tool === 'obstacle' ? 0.75 : 1.0;
-      trayRadius = cfg.brushRadius * radiusScale;
-      this.cursorRing.style.borderColor = 'rgba(255, 255, 255, 0.72)';
-      this.cursorRing.style.borderStyle = 'solid';
-      delete this.cursorRing.dataset.snapped;
+      trayRadius = cfg.brushRadius;
     }
 
     const radiusPx = (trayRadius / tileScale) * rect.width;
+    const widthPx = Math.max(8, radiusPx * 2);
+    const heightPx = useAirfoilSvg ? widthPx : Math.max(6, radiusPx * 2 * aspectY);
+
+    this.cursorRing.classList.toggle('cursor-ring--svg', useAirfoilSvg);
+    this.cursorRing.style.borderColor = useAirfoilSvg ? '' : borderColor;
+    this.cursorRing.style.borderStyle = useAirfoilSvg ? '' : borderStyle;
+    this.cursorAirfoilSvg.style.display = useAirfoilSvg ? 'block' : 'none';
     this.cursorRing.style.display = 'block';
     this.cursorRing.style.left = `${clientX}px`;
     this.cursorRing.style.top = `${clientY}px`;
-    this.cursorRing.style.width = `${Math.max(8, radiusPx * 2)}px`;
-    this.cursorRing.style.height = `${Math.max(8, radiusPx * 2)}px`;
+    this.cursorRing.style.width = `${widthPx}px`;
+    this.cursorRing.style.height = `${heightPx}px`;
+    this.cursorRing.style.transform =
+      rotationDeg !== 0
+        ? `translate(-50%, -50%) rotate(${rotationDeg}deg)`
+        : 'translate(-50%, -50%)';
   }
 
   private resetInputState(): void {
@@ -357,12 +427,37 @@ export class CanvasViewport {
       this.isDrawing = true;
       this.strokeTool = this.tool;
       this.eraseMode = e.button === 2 || e.altKey;
+      if (this.strokeTool === 'dye') {
+        this.strokePigment = this.engine.consumeNextDropPigment();
+      }
       const [u, v] = this.clientToCanvasUV(e.clientX, e.clientY);
       this.lastCanvasU = u;
       this.lastCanvasV = v;
       const cfg = this.engine.getConfig();
       const [tx, ty] = mapCanvasPointToTray(u, v, cfg.tiledPreview);
-      this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+      if (this.strokeTool === 'obstacle') {
+        if (this.eraseMode) {
+          this.engine.enqueueInteractiveRemoveObstacleAt(tx, ty);
+        } else {
+          const radius = Math.max(
+            OBSTACLE_RADIUS_MIN,
+            Math.min(OBSTACLE_RADIUS_MAX, cfg.brushRadius * 0.75),
+          );
+          const obstacle: ParametricObstacle =
+            cfg.obstacleShape === 'circle'
+              ? { shape: 'circle', x: tx, y: ty, radius }
+              : {
+                  shape: cfg.obstacleShape,
+                  x: tx,
+                  y: ty,
+                  radius,
+                  angle: (cfg.obstacleAngle * Math.PI) / 180,
+                };
+          this.engine.enqueueInteractiveAddObstacle(obstacle);
+        }
+      } else {
+        this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+      }
       if (e.pointerType !== 'touch') {
         this.updateCursorRing(e.clientX, e.clientY, true);
       }
@@ -420,6 +515,7 @@ export class CanvasViewport {
       if (!this.spaceHeld) {
         this.viewportEl.classList.remove('panning');
       }
+      this.syncCursorRing();
     };
 
     this.canvas.addEventListener('pointerup', endPointer);
@@ -445,20 +541,13 @@ export class CanvasViewport {
           x,
           y,
           radius: cfg.brushRadius,
-          color: hexToRgbNormalized(cfg.dyeColor),
+          pigment: this.strokePigment,
         },
       ];
     }
     if (tool === 'obstacle') {
-      return [
-        {
-          type: 'set-obstacle',
-          x,
-          y,
-          radius: cfg.brushRadius * 0.75,
-          solid: !eraseMode,
-        },
-      ];
+      // Handled atomically in pointerdown via engine.enqueueInteractiveAddObstacle/RemoveObstacleAt
+      return [];
     }
     if (tool === 'drop') {
       const pigment = eraseMode ? -1 : this.engine.consumeNextDropPigment();
@@ -495,7 +584,7 @@ export class CanvasViewport {
   private buildDragOps(
     segments: TraySegment[],
     tool: ToolMode,
-    eraseMode: boolean,
+    _eraseMode: boolean,
     cfg: ReturnType<SimulationEngine['getConfig']>,
   ): RecipeOp[] {
     const ops: RecipeOp[] = [];
@@ -519,17 +608,7 @@ export class CanvasViewport {
           x1: seg.x1,
           y1: seg.y1,
           radius: cfg.brushRadius,
-          color: hexToRgbNormalized(cfg.dyeColor),
-        });
-      } else if (tool === 'obstacle') {
-        ops.push({
-          type: 'set-obstacle',
-          x: seg.x0,
-          y: seg.y0,
-          x1: seg.x1,
-          y1: seg.y1,
-          radius: cfg.brushRadius * 0.75,
-          solid: !eraseMode,
+          pigment: this.strokePigment,
         });
       }
     }

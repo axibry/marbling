@@ -3,6 +3,7 @@ import type { SimulationEngine } from './engine';
 import type {
   FieldRect,
   InspectableField,
+  ParametricObstacle,
   PresetName,
   RecipeOp,
   SimConfig,
@@ -20,6 +21,7 @@ export interface MarblingDebugApi {
   step(count?: number, dt?: number): Promise<SimMetrics>;
   getConfig(): SimConfig;
   setConfig(patch: Partial<SimConfig>): Promise<void>;
+  getObstacles(): ParametricObstacle[];
   loadPreset(name: PresetName): Promise<void>;
   applyOp(op: RecipeOp): Promise<void>;
   runRecipe(ops: RecipeOp[]): Promise<SimMetrics>;
@@ -82,6 +84,9 @@ export function attachDebugApi(
       await engine.setConfig(patch, true);
       engine.render();
       onUiSync();
+    },
+    getObstacles() {
+      return engine.getObstacles();
     },
     async loadPreset(name: PresetName) {
       await engine.loadPreset(name, true);

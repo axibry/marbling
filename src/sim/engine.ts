@@ -5,15 +5,13 @@ import { MacGrid } from './grid';
 import { MultigridSolver } from './multigrid';
 import { MetricsCollector } from './metrics';
 import { FluidRenderer } from './renderer';
-import { FlowMapSystem, MAX_LFM_WINDOW } from './flowMap';
+import { FlowMapSystem } from './flowMap';
 import { DropSystem } from './drops';
 import {
-  buildDefaultPresetPalette,
   evalKubelkaMunkRgb,
   generateMarblingPalette,
   hexToLinearRgb,
   pigmentToKubelkaMunk,
-  rgbToHex,
 } from './kubelkaMunk';
 import {
   computeEffectiveDropParams,
@@ -23,43 +21,47 @@ import {
 } from './dropMath';
 import { SeededRng } from './prng';
 import {
-  computeFluidRegions,
-  findDropFluidRegion,
-  initPresetSolidCpu,
-  makeOpenFluidRegions,
-  paintObstacleCpu,
-  type FluidRegionsResult,
-} from './inflowMask';
+  cloneObstacles,
+  diagnoseDomainTopology,
+  findObstacleAtPoint,
+  getPresetObstacles,
+  hasFluidNearPoint,
+  isDomainConnectedAndUnsealed,
+  normalizeObstacle,
+  pruneObstaclesForDomain,
+  rasterizeObstacles,
+} from './obstacles';
 import {
-  DEFAULT_SIM_CONFIG,
+  PRESET_TO_INT,
+  applyPresetConfigDefaults,
+  applyPresetSwitchDefaults,
+  resolveInitialConfig,
+} from './presets';
+import {
+  NO_EXPLICIT_PALETTE,
+  RecipeLog,
+  nextExplicitBuoyancy,
+  nextExplicitPalette,
+  type ExplicitPaletteFlags,
+} from './recipeLog';
+import {
+  validateConfigPatch,
+  validateObstacle,
+  validateRecipeOp,
+} from './validation';
+import {
+  MAX_OBSTACLES,
   MAX_PIGMENTS,
-  VALID_ADVECTION_MODES,
-  VALID_BOUNDARY_MODES,
-  VALID_DROP_MODES,
-  VALID_INK_RES,
-  VALID_OPTICAL_MODES,
   VALID_PRESETS,
-  VALID_SIM_RES,
   VALID_VIEW_MODES,
-  VALID_WALL_SLIP_MODES,
   boundaryModeToInt,
   clonePigments,
   computeViscositySorParams,
-  getDefaultBoundaryModes,
-  getDefaultPresetBuoyancy,
-  hexToRgbNormalized,
-  isValidAdvectionMode,
-  isValidBoundaryMode,
-  isValidDropMode,
-  isValidHexColor,
-  isValidInkRes,
-  isValidOpticalMode,
   isValidPreset,
-  isValidSimRes,
   isValidViewMode,
-  isValidWallSlipMode,
   type FieldRect,
   type InspectableField,
+  type ParametricObstacle,
   type PigmentSpec,
   type PresetName,
   type RecipeOp,
@@ -73,474 +75,6 @@ import advectWgsl from './shaders/advect.wgsl?raw';
 import viscosityWgsl from './shaders/viscosity.wgsl?raw';
 import divProjectWgsl from './shaders/divergence_project.wgsl?raw';
 import interactWgsl from './shaders/interact.wgsl?raw';
-
-interface ExplicitPaletteFlags {
-  pigments: boolean;
-  paperColor: boolean;
-  numColors: boolean;
-}
-
-const NO_EXPLICIT_PALETTE: ExplicitPaletteFlags = {
-  pigments: false,
-  paperColor: false,
-  numColors: false,
-};
-
-const PRESET_TO_INT: Record<PresetName, number> = {
-  swirl: 0,
-  'vortex-pair': 1,
-  'shear-jet': 2,
-  'channel-obstacle': 3,
-  'rayleigh-taylor': 4,
-  stone: 5,
-};
-
-const RECIPE_STATE_KEYS = [
-  'simRes',
-  'inkRes',
-  'advectionMode',
-  'lfmWindow',
-  'reinitThreshold',
-  'localReinit',
-  'buoyancy',
-  'seed',
-  'dt',
-  'damping',
-  'viscosity',
-  'wallSlip',
-  'inflowSpeed',
-  'mgpcgIters',
-  'mgPreSmooth',
-  'mgPostSmooth',
-  'mgCoarseIters',
-  'opticalMode',
-  'paperColor',
-  'numColors',
-  'activePigment',
-  'pigments',
-  'dropMode',
-  'numDrops',
-  'dropRadius',
-  'dropThickness',
-  'dropSurfactant',
-  'surfacePressure',
-  'suminagashiRings',
-] as const;
-
-const KNOWN_CONFIG_KEYS = new Set<string>(Object.keys(DEFAULT_SIM_CONFIG));
-
-function assertFiniteNumber(val: unknown, name: string): number {
-  if (typeof val !== 'number' || !Number.isFinite(val)) {
-    throw new Error(`Invalid ${name} "${String(val)}". Expected a finite number.`);
-  }
-  return val;
-}
-
-function validatePigmentsArray(pigments: unknown, label = 'pigments'): void {
-  if (!Array.isArray(pigments) || pigments.length !== MAX_PIGMENTS) {
-    throw new Error(`Invalid ${label}. Expected an array of ${MAX_PIGMENTS} PigmentSpec entries.`);
-  }
-  for (let i = 0; i < pigments.length; i++) {
-    const p = pigments[i] as Partial<PigmentSpec> | null;
-    if (!p || typeof p !== 'object') {
-      throw new Error(`Invalid ${label}[${i}]. Expected a PigmentSpec object.`);
-    }
-    if (!isValidHexColor(p.color)) {
-      throw new Error(`Invalid ${label}[${i}].color "${String(p.color)}". Expected a 3- or 6-digit hex color string.`);
-    }
-    if (p.rgb !== undefined) {
-      if (
-        !Array.isArray(p.rgb) ||
-        p.rgb.length !== 3 ||
-        !p.rgb.every((c) => typeof c === 'number' && Number.isFinite(c))
-      ) {
-        throw new Error(`Invalid ${label}[${i}].rgb. Expected [r, g, b] finite numbers.`);
-      }
-    }
-    const op = assertFiniteNumber(p.opacity, `${label}[${i}].opacity`);
-    if (op < 0 || op > 1) {
-      throw new Error(`Invalid ${label}[${i}].opacity "${op}". Expected a number in [0, 1].`);
-    }
-    assertFiniteNumber(p.density, `${label}[${i}].density`);
-    const visc = assertFiniteNumber(p.viscosity, `${label}[${i}].viscosity`);
-    if (visc < 0) {
-      throw new Error(`Invalid ${label}[${i}].viscosity "${visc}". Expected a non-negative number.`);
-    }
-    const surf = assertFiniteNumber(p.surfactant, `${label}[${i}].surfactant`);
-    if (surf < 0) {
-      throw new Error(`Invalid ${label}[${i}].surfactant "${surf}". Expected a non-negative number.`);
-    }
-  }
-}
-
-function validateConfigPatch(patch: Partial<SimConfig>): void {
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-    throw new Error('Config patch must be a plain object.');
-  }
-  const raw = patch as Record<string, unknown>;
-  for (const key of Object.keys(raw)) {
-    if (!KNOWN_CONFIG_KEYS.has(key)) {
-      throw new Error(`Unknown config key "${key}".`);
-    }
-    if (raw[key] === undefined) {
-      throw new Error(`Invalid ${key} "undefined". Omit keys instead of passing undefined.`);
-    }
-  }
-  if ('simRes' in raw && !isValidSimRes(patch.simRes)) {
-    throw new Error(
-      `Invalid simRes "${String(patch.simRes)}". Expected one of: ${VALID_SIM_RES.join(', ')}`,
-    );
-  }
-  if ('inkRes' in raw && !isValidInkRes(patch.inkRes)) {
-    throw new Error(
-      `Invalid inkRes "${String(patch.inkRes)}". Expected one of: ${VALID_INK_RES.join(', ')}`,
-    );
-  }
-  if ('advectionMode' in raw && !isValidAdvectionMode(patch.advectionMode)) {
-    throw new Error(
-      `Invalid advectionMode "${String(patch.advectionMode)}". Expected one of: ${VALID_ADVECTION_MODES.join(', ')}`,
-    );
-  }
-  if (
-    'lfmWindow' in raw &&
-    (!Number.isInteger(patch.lfmWindow) ||
-      (patch.lfmWindow as number) < 1 ||
-      (patch.lfmWindow as number) > MAX_LFM_WINDOW)
-  ) {
-    throw new Error(
-      `Invalid lfmWindow "${String(patch.lfmWindow)}". Expected an integer in [1, ${MAX_LFM_WINDOW}].`,
-    );
-  }
-  if (
-    'reinitThreshold' in raw &&
-    (typeof patch.reinitThreshold !== 'number' ||
-      !Number.isFinite(patch.reinitThreshold) ||
-      patch.reinitThreshold <= 0)
-  ) {
-    throw new Error(
-      `Invalid reinitThreshold "${String(patch.reinitThreshold)}". Expected a positive finite number.`,
-    );
-  }
-  if ('localReinit' in raw && typeof patch.localReinit !== 'boolean') {
-    throw new Error(`Invalid localReinit "${String(patch.localReinit)}". Expected a boolean.`);
-  }
-  if ('buoyancy' in raw && (typeof patch.buoyancy !== 'number' || !Number.isFinite(patch.buoyancy))) {
-    throw new Error(`Invalid buoyancy "${String(patch.buoyancy)}". Expected a finite number.`);
-  }
-  if ('preset' in raw && !isValidPreset(patch.preset)) {
-    throw new Error(
-      `Invalid preset "${String(patch.preset)}". Expected one of: ${VALID_PRESETS.join(', ')}`,
-    );
-  }
-  if ('bcX' in raw && !isValidBoundaryMode(patch.bcX)) {
-    throw new Error(
-      `Invalid bcX "${String(patch.bcX)}". Expected one of: ${VALID_BOUNDARY_MODES.join(', ')}`,
-    );
-  }
-  if ('bcY' in raw && !isValidBoundaryMode(patch.bcY)) {
-    throw new Error(
-      `Invalid bcY "${String(patch.bcY)}". Expected one of: ${VALID_BOUNDARY_MODES.join(', ')}`,
-    );
-  }
-  if ('wallSlip' in raw && !isValidWallSlipMode(patch.wallSlip)) {
-    throw new Error(
-      `Invalid wallSlip "${String(patch.wallSlip)}". Expected one of: ${VALID_WALL_SLIP_MODES.join(', ')}`,
-    );
-  }
-  if ('viewMode' in raw && !isValidViewMode(patch.viewMode)) {
-    throw new Error(
-      `Invalid viewMode "${String(patch.viewMode)}". Expected one of: ${VALID_VIEW_MODES.join(', ')}`,
-    );
-  }
-  if ('opticalMode' in raw && !isValidOpticalMode(patch.opticalMode)) {
-    throw new Error(
-      `Invalid opticalMode "${String(patch.opticalMode)}". Expected one of: ${VALID_OPTICAL_MODES.join(', ')}`,
-    );
-  }
-  if ('dropMode' in raw && !isValidDropMode(patch.dropMode)) {
-    throw new Error(
-      `Invalid dropMode "${String(patch.dropMode)}". Expected one of: ${VALID_DROP_MODES.join(', ')}`,
-    );
-  }
-  if ('dt' in raw && (typeof patch.dt !== 'number' || !Number.isFinite(patch.dt) || patch.dt <= 0)) {
-    throw new Error(`Invalid dt "${String(patch.dt)}". Expected a positive finite number.`);
-  }
-  if ('damping' in raw && (typeof patch.damping !== 'number' || !Number.isFinite(patch.damping) || patch.damping < 0)) {
-    throw new Error(`Invalid damping "${String(patch.damping)}". Expected a non-negative finite number.`);
-  }
-  if (
-    'viscosity' in raw &&
-    (typeof patch.viscosity !== 'number' || !Number.isFinite(patch.viscosity) || patch.viscosity < 0)
-  ) {
-    throw new Error(`Invalid viscosity "${String(patch.viscosity)}". Expected a non-negative finite number.`);
-  }
-  if ('inflowSpeed' in raw && (typeof patch.inflowSpeed !== 'number' || !Number.isFinite(patch.inflowSpeed))) {
-    throw new Error(`Invalid inflowSpeed "${String(patch.inflowSpeed)}". Expected a finite number.`);
-  }
-  if ('mgpcgIters' in raw && (!Number.isInteger(patch.mgpcgIters) || (patch.mgpcgIters as number) < 0)) {
-    throw new Error(`Invalid mgpcgIters "${String(patch.mgpcgIters)}". Expected a non-negative integer.`);
-  }
-  if ('mgPreSmooth' in raw && (!Number.isInteger(patch.mgPreSmooth) || (patch.mgPreSmooth as number) < 1)) {
-    throw new Error(`Invalid mgPreSmooth "${String(patch.mgPreSmooth)}". Expected an integer >= 1.`);
-  }
-  if ('mgPostSmooth' in raw && (!Number.isInteger(patch.mgPostSmooth) || (patch.mgPostSmooth as number) < 1)) {
-    throw new Error(`Invalid mgPostSmooth "${String(patch.mgPostSmooth)}". Expected an integer >= 1.`);
-  }
-  if ('mgCoarseIters' in raw && (!Number.isInteger(patch.mgCoarseIters) || (patch.mgCoarseIters as number) < 2)) {
-    throw new Error(`Invalid mgCoarseIters "${String(patch.mgCoarseIters)}". Expected an integer >= 2.`);
-  }
-  if ('seed' in raw && (typeof patch.seed !== 'number' || !Number.isFinite(patch.seed))) {
-    throw new Error(`Invalid seed "${String(patch.seed)}". Expected a finite number.`);
-  }
-  if (
-    'brushRadius' in raw &&
-    (typeof patch.brushRadius !== 'number' || !Number.isFinite(patch.brushRadius) || patch.brushRadius <= 0)
-  ) {
-    throw new Error(`Invalid brushRadius "${String(patch.brushRadius)}". Expected a positive finite number.`);
-  }
-  if (
-    'stirStrength' in raw &&
-    (typeof patch.stirStrength !== 'number' || !Number.isFinite(patch.stirStrength) || patch.stirStrength < 0)
-  ) {
-    throw new Error(`Invalid stirStrength "${String(patch.stirStrength)}". Expected a non-negative finite number.`);
-  }
-  if (
-    'viewGain' in raw &&
-    (typeof patch.viewGain !== 'number' || !Number.isFinite(patch.viewGain) || patch.viewGain <= 0)
-  ) {
-    throw new Error(`Invalid viewGain "${String(patch.viewGain)}". Expected a positive finite number.`);
-  }
-  if ('tiledPreview' in raw && typeof patch.tiledPreview !== 'boolean') {
-    throw new Error(`Invalid tiledPreview "${String(patch.tiledPreview)}". Expected a boolean.`);
-  }
-  if ('dyeColor' in raw && !isValidHexColor(patch.dyeColor)) {
-    throw new Error(`Invalid dyeColor "${String(patch.dyeColor)}". Expected a 3- or 6-digit hex color string.`);
-  }
-  if ('paperColor' in raw && !isValidHexColor(patch.paperColor)) {
-    throw new Error(`Invalid paperColor "${String(patch.paperColor)}". Expected a 3- or 6-digit hex color string.`);
-  }
-  if (
-    'numColors' in raw &&
-    (!Number.isInteger(patch.numColors) || (patch.numColors as number) < 1 || (patch.numColors as number) > MAX_PIGMENTS)
-  ) {
-    throw new Error(`Invalid numColors "${String(patch.numColors)}". Expected an integer in [1, ${MAX_PIGMENTS}].`);
-  }
-  if (
-    'activePigment' in raw &&
-    (!Number.isInteger(patch.activePigment) ||
-      (patch.activePigment as number) < -1 ||
-      (patch.activePigment as number) >= MAX_PIGMENTS)
-  ) {
-    throw new Error(`Invalid activePigment "${String(patch.activePigment)}". Expected an integer in [-1, ${MAX_PIGMENTS - 1}].`);
-  }
-  if ('pigments' in raw) {
-    validatePigmentsArray(patch.pigments);
-  }
-  if (
-    'numDrops' in raw &&
-    (!Number.isInteger(patch.numDrops) || (patch.numDrops as number) < 1 || (patch.numDrops as number) > 512)
-  ) {
-    throw new Error(`Invalid numDrops "${String(patch.numDrops)}". Expected an integer in [1, 512].`);
-  }
-  if (
-    'dropRadius' in raw &&
-    (typeof patch.dropRadius !== 'number' ||
-      !Number.isFinite(patch.dropRadius) ||
-      patch.dropRadius <= 0 ||
-      patch.dropRadius > 0.45)
-  ) {
-    throw new Error(`Invalid dropRadius "${String(patch.dropRadius)}". Expected a number in (0, 0.45].`);
-  }
-  if (
-    'dropThickness' in raw &&
-    (typeof patch.dropThickness !== 'number' || !Number.isFinite(patch.dropThickness) || patch.dropThickness <= 0)
-  ) {
-    throw new Error(`Invalid dropThickness "${String(patch.dropThickness)}". Expected a positive finite number.`);
-  }
-  if (
-    'dropSurfactant' in raw &&
-    (typeof patch.dropSurfactant !== 'number' || !Number.isFinite(patch.dropSurfactant) || patch.dropSurfactant < 0)
-  ) {
-    throw new Error(`Invalid dropSurfactant "${String(patch.dropSurfactant)}". Expected a non-negative finite number.`);
-  }
-  if (
-    'surfacePressure' in raw &&
-    (typeof patch.surfacePressure !== 'number' || !Number.isFinite(patch.surfacePressure) || patch.surfacePressure < 0)
-  ) {
-    throw new Error(`Invalid surfacePressure "${String(patch.surfacePressure)}". Expected a non-negative finite number.`);
-  }
-  if (
-    'suminagashiRings' in raw &&
-    (!Number.isInteger(patch.suminagashiRings) ||
-      (patch.suminagashiRings as number) < 1 ||
-      (patch.suminagashiRings as number) > 32)
-  ) {
-    throw new Error(`Invalid suminagashiRings "${String(patch.suminagashiRings)}". Expected an integer in [1, 32].`);
-  }
-}
-
-function validateRecipeOp(op: RecipeOp): void {
-  if (!op || typeof op !== 'object') {
-    throw new Error('Recipe op must be an object.');
-  }
-  switch (op.type) {
-    case 'stir': {
-      assertFiniteNumber(op.x0, 'stir.x0');
-      assertFiniteNumber(op.y0, 'stir.y0');
-      assertFiniteNumber(op.x1, 'stir.x1');
-      assertFiniteNumber(op.y1, 'stir.y1');
-      const r = assertFiniteNumber(op.radius, 'stir.radius');
-      if (r <= 0) throw new Error(`Invalid stir.radius "${r}". Expected a positive number.`);
-      assertFiniteNumber(op.strength, 'stir.strength');
-      if (op.project !== undefined && typeof op.project !== 'boolean') {
-        throw new Error(`Invalid stir.project "${String(op.project)}". Expected a boolean.`);
-      }
-      return;
-    }
-    case 'splat-dye': {
-      assertFiniteNumber(op.x, 'splat-dye.x');
-      assertFiniteNumber(op.y, 'splat-dye.y');
-      if (op.x1 !== undefined) assertFiniteNumber(op.x1, 'splat-dye.x1');
-      if (op.y1 !== undefined) assertFiniteNumber(op.y1, 'splat-dye.y1');
-      const r = assertFiniteNumber(op.radius, 'splat-dye.radius');
-      if (r <= 0) throw new Error(`Invalid splat-dye.radius "${r}". Expected a positive number.`);
-      if (
-        !Array.isArray(op.color) ||
-        op.color.length !== 3 ||
-        !op.color.every((c) => typeof c === 'number' && Number.isFinite(c))
-      ) {
-        throw new Error(`Invalid splat-dye.color "${String(op.color)}". Expected [r, g, b] finite numbers.`);
-      }
-      return;
-    }
-    case 'drop': {
-      assertFiniteNumber(op.x, 'drop.x');
-      assertFiniteNumber(op.y, 'drop.y');
-      const r = assertFiniteNumber(op.radius, 'drop.radius');
-      if (r <= 0 || r > 0.45) throw new Error(`Invalid drop.radius "${r}". Expected a number in (0, 0.45].`);
-      if (!Number.isInteger(op.pigment) || op.pigment < -1 || op.pigment >= MAX_PIGMENTS) {
-        throw new Error(`Invalid drop.pigment "${String(op.pigment)}". Expected an integer in [-1, ${MAX_PIGMENTS - 1}].`);
-      }
-      if (op.thickness !== undefined) {
-        const th = assertFiniteNumber(op.thickness, 'drop.thickness');
-        if (th < 0) throw new Error(`Invalid drop.thickness "${th}". Expected a non-negative number.`);
-      }
-      if (op.surfactant !== undefined) {
-        const sf = assertFiniteNumber(op.surfactant, 'drop.surfactant');
-        if (sf < 0) throw new Error(`Invalid drop.surfactant "${sf}". Expected a non-negative number.`);
-      }
-      if (op.mode !== undefined && !isValidDropMode(op.mode)) {
-        throw new Error(`Invalid drop.mode "${String(op.mode)}". Expected one of: ${VALID_DROP_MODES.join(', ')}`);
-      }
-      return;
-    }
-    case 'suminagashi': {
-      assertFiniteNumber(op.x, 'suminagashi.x');
-      assertFiniteNumber(op.y, 'suminagashi.y');
-      const r = assertFiniteNumber(op.radius, 'suminagashi.radius');
-      if (r <= 0 || r > 0.45) throw new Error(`Invalid suminagashi.radius "${r}". Expected a number in (0, 0.45].`);
-      if (!Number.isInteger(op.rings) || op.rings < 1 || op.rings > 32) {
-        throw new Error(`Invalid suminagashi.rings "${String(op.rings)}". Expected an integer in [1, 32].`);
-      }
-      if (op.pigment !== undefined && (!Number.isInteger(op.pigment) || op.pigment < 0 || op.pigment >= MAX_PIGMENTS)) {
-        throw new Error(`Invalid suminagashi.pigment "${String(op.pigment)}". Expected an integer in [0, ${MAX_PIGMENTS - 1}].`);
-      }
-      if (op.thickness !== undefined) {
-        const th = assertFiniteNumber(op.thickness, 'suminagashi.thickness');
-        if (th <= 0) throw new Error(`Invalid suminagashi.thickness "${th}". Expected a positive number.`);
-      }
-      if (op.surfactant !== undefined) {
-        const sf = assertFiniteNumber(op.surfactant, 'suminagashi.surfactant');
-        if (sf < 0) throw new Error(`Invalid suminagashi.surfactant "${sf}". Expected a non-negative number.`);
-      }
-      if (op.clearSurfactant !== undefined) {
-        const csf = assertFiniteNumber(op.clearSurfactant, 'suminagashi.clearSurfactant');
-        if (csf < 0) throw new Error(`Invalid suminagashi.clearSurfactant "${csf}". Expected a non-negative number.`);
-      }
-      if (op.mode !== undefined && !isValidDropMode(op.mode)) {
-        throw new Error(`Invalid suminagashi.mode "${String(op.mode)}". Expected one of: ${VALID_DROP_MODES.join(', ')}`);
-      }
-      return;
-    }
-    case 'generate-stone': {
-      if (op.numDrops !== undefined && (!Number.isInteger(op.numDrops) || op.numDrops < 1 || op.numDrops > 512)) {
-        throw new Error(`Invalid generate-stone.numDrops "${String(op.numDrops)}". Expected an integer in [1, 512].`);
-      }
-      if (op.dropRadius !== undefined) {
-        const r = assertFiniteNumber(op.dropRadius, 'generate-stone.dropRadius');
-        if (r <= 0 || r > 0.45) throw new Error(`Invalid generate-stone.dropRadius "${r}".`);
-      }
-      if (op.dropThickness !== undefined) {
-        const th = assertFiniteNumber(op.dropThickness, 'generate-stone.dropThickness');
-        if (th <= 0) throw new Error(`Invalid generate-stone.dropThickness "${th}".`);
-      }
-      if (op.seed !== undefined) assertFiniteNumber(op.seed, 'generate-stone.seed');
-      if (op.clearFirst !== undefined && typeof op.clearFirst !== 'boolean') {
-        throw new Error(`Invalid generate-stone.clearFirst "${String(op.clearFirst)}". Expected a boolean.`);
-      }
-      return;
-    }
-    case 'set-palette': {
-      validatePigmentsArray(op.pigments, 'set-palette.pigments');
-      if (op.paperColor !== undefined && !isValidHexColor(op.paperColor)) {
-        throw new Error(`Invalid set-palette.paperColor "${String(op.paperColor)}". Expected a 3- or 6-digit hex string.`);
-      }
-      if (op.numColors !== undefined && (!Number.isInteger(op.numColors) || op.numColors < 1 || op.numColors > MAX_PIGMENTS)) {
-        throw new Error(`Invalid set-palette.numColors "${String(op.numColors)}". Expected an integer in [1, ${MAX_PIGMENTS}].`);
-      }
-      return;
-    }
-    case 'clear-ink':
-      return;
-    case 'set-obstacle': {
-      assertFiniteNumber(op.x, 'set-obstacle.x');
-      assertFiniteNumber(op.y, 'set-obstacle.y');
-      if (op.x1 !== undefined) assertFiniteNumber(op.x1, 'set-obstacle.x1');
-      if (op.y1 !== undefined) assertFiniteNumber(op.y1, 'set-obstacle.y1');
-      const r = assertFiniteNumber(op.radius, 'set-obstacle.radius');
-      if (r <= 0) throw new Error(`Invalid set-obstacle.radius "${r}". Expected a positive number.`);
-      if (typeof op.solid !== 'boolean') {
-        throw new Error(`Invalid set-obstacle.solid "${String(op.solid)}". Expected a boolean.`);
-      }
-      if (op.project !== undefined && typeof op.project !== 'boolean') {
-        throw new Error(`Invalid set-obstacle.project "${String(op.project)}". Expected a boolean.`);
-      }
-      return;
-    }
-    case 'clear-obstacles':
-      return;
-    case 'step': {
-      const c = assertFiniteNumber(op.count, 'step.count');
-      if (c < 0) throw new Error(`Invalid step count "${c}". Expected a non-negative finite number.`);
-      if (op.dt !== undefined) {
-        const dt = assertFiniteNumber(op.dt, 'step.dt');
-        if (dt <= 0) throw new Error(`Invalid step dt "${dt}". Expected a positive finite number.`);
-      }
-      return;
-    }
-    case 'config':
-      validateConfigPatch(op.patch);
-      return;
-    case 'preset':
-      if (!isValidPreset(op.name)) {
-        throw new Error(`Invalid preset "${String(op.name)}". Expected one of: ${VALID_PRESETS.join(', ')}`);
-      }
-      if (op.keepBoundaries !== undefined && typeof op.keepBoundaries !== 'boolean') {
-        throw new Error(`Invalid preset.keepBoundaries "${String(op.keepBoundaries)}". Expected a boolean.`);
-      }
-      if (op.keepBuoyancy !== undefined && typeof op.keepBuoyancy !== 'boolean') {
-        throw new Error(`Invalid preset.keepBuoyancy "${String(op.keepBuoyancy)}". Expected a boolean.`);
-      }
-      if (op.keepPalette !== undefined && typeof op.keepPalette !== 'boolean') {
-        throw new Error(`Invalid preset.keepPalette "${String(op.keepPalette)}". Expected a boolean.`);
-      }
-      return;
-    default: {
-      const badType = (op as { type?: unknown }).type;
-      throw new Error(`Unknown recipe op type: "${String(badType)}"`);
-    }
-  }
-}
 
 export class SimulationEngine {
   readonly gpu: GpuContext;
@@ -561,14 +95,7 @@ export class SimulationEngine {
     ComputeKernel
   >;
   private readonly interactKernels: Record<
-    | 'stir_u'
-    | 'stir_v'
-    | 'splat_dye'
-    | 'paint_obstacle'
-    | 'init_preset_solid'
-    | 'init_preset_dye'
-    | 'init_preset_u'
-    | 'init_preset_v',
+    'stir_u' | 'stir_v' | 'splat_dye' | 'init_preset_dye' | 'init_preset_u' | 'init_preset_v',
     ComputeKernel
   >;
 
@@ -593,36 +120,34 @@ export class SimulationEngine {
   private lastStepMs = 0;
   private fps = 60;
   private paused = false;
-  private recipeLog: RecipeOp[] = [];
+  private readonly recipeLog = new RecipeLog();
   private configListeners = new Set<(cfg: SimConfig) => void>();
   private noticeListeners = new Set<(message: string) => void>();
 
   private exclusiveChain: Promise<void> = Promise.resolve();
   private busyCount = 0;
-  private pendingInteractiveOps: RecipeOp[] = [];
+  private pendingInteractiveOps: Array<
+    | { kind: 'op'; op: RecipeOp }
+    | { kind: 'try-add-obstacle'; obstacle: ParametricObstacle }
+    | { kind: 'remove-obstacle-at'; x: number; y: number }
+  > = [];
   private interactiveFlushActive = false;
   private interactiveRenderDirty = false;
-  private pendingObstacleFinalize = false;
   private pendingVelWindowReset = false;
   private destroyed = false;
   private renderDirty = true;
   private diagnosticsVersion = 1;
 
-  // CPU-authoritative solid mask & lazy connected fluid components (zero GPU readbacks on wall drags)
+  // CPU-authoritative parametric obstacles & rasterized solid mask (guaranteed 1-connected & unsealed)
+  private obstacles: ParametricObstacle[] = [];
   private solidCpu: Float32Array;
   private solidCount = 0;
-  private fluidRegions: FluidRegionsResult;
-  private fluidRegionsDirty = false;
-  private cellRegionDirty = false;
 
-  // Milestone 3 pigment/drop cursors, splat slot tracking, and UI-only previews
-  private occupiedInkSlots = new Uint8Array(MAX_PIGMENTS);
-  private splatPaletteBackup = new Map<number, PigmentSpec>();
+  // Milestone 3 pigment/drop cursors and UI-only ink volume preview
   private autoPigmentCursor = 0;
   private paletteSeedCounter = 1;
   private stoneSeedCounter = 1;
   private uiPreviewInkVolume = 0;
-  private uiPreviewOccupiedMask: number | null = null;
 
   private constructor(
     gpu: GpuContext,
@@ -649,7 +174,6 @@ export class SimulationEngine {
     this.dropSystem = dropSystem;
     this.rng = new SeededRng(config.seed);
     this.solidCpu = new Float32Array(grid.n * grid.n);
-    this.fluidRegions = makeOpenFluidRegions(grid.n, this.config.bcX, this.config.bcY);
 
     this.bcKernels = bcKernels;
     this.advectKernels = advectKernels;
@@ -674,20 +198,7 @@ export class SimulationEngine {
     initialConfig: Partial<SimConfig> = {},
   ): Promise<SimulationEngine> {
     validateConfigPatch(initialConfig);
-    const preset = initialConfig.preset ?? DEFAULT_SIM_CONFIG.preset;
-    const presetBcs = getDefaultBoundaryModes(preset);
-    const presetBuoyancy = getDefaultPresetBuoyancy(preset);
-    const presetPalette = buildDefaultPresetPalette(preset);
-    const config: SimConfig = {
-      ...DEFAULT_SIM_CONFIG,
-      ...presetBcs,
-      buoyancy: presetBuoyancy,
-      paperColor: presetPalette.paperColor,
-      numColors: presetPalette.numColors,
-      pigments: clonePigments(presetPalette.pigments),
-      ...initialConfig,
-      ...(initialConfig.pigments ? { pigments: clonePigments(initialConfig.pigments) } : {}),
-    };
+    const config = resolveInitialConfig(initialConfig);
     const grid = new MacGrid(gpu, config.simRes);
 
     const [
@@ -720,8 +231,6 @@ export class SimulationEngine {
         'stir_u',
         'stir_v',
         'splat_dye',
-        'paint_obstacle',
-        'init_preset_solid',
         'init_preset_dye',
         'init_preset_u',
         'init_preset_v',
@@ -777,11 +286,56 @@ export class SimulationEngine {
   private async drainInteractiveOpsUnlocked(): Promise<boolean> {
     if (this.pendingInteractiveOps.length === 0) return false;
     while (this.pendingInteractiveOps.length > 0) {
-      const batch = this.pendingInteractiveOps.splice(0, this.pendingInteractiveOps.length);
-      await this.applyOpBatchUnlocked(batch, true);
+      const items = this.pendingInteractiveOps.splice(0, this.pendingInteractiveOps.length);
+      let opBatch: RecipeOp[] = [];
+      const flushOpBatch = async (): Promise<void> => {
+        if (opBatch.length === 0) return;
+        const toRun = opBatch;
+        opBatch = [];
+        await this.applyOpBatchUnlocked(toRun, true, true);
+      };
+      for (const item of items) {
+        if (item.kind === 'op') {
+          opBatch.push(item.op);
+        } else if (item.kind === 'try-add-obstacle') {
+          await flushOpBatch();
+          const reason = this.diagnoseAddObstacle(item.obstacle);
+          if (reason !== null) {
+            this.emitNotice(reason);
+          } else {
+            await this.applyOpUnlocked({ type: 'add-obstacle', obstacle: item.obstacle }, true);
+          }
+        } else {
+          await flushOpBatch();
+          const hitIdx = findObstacleAtPoint(
+            this.obstacles,
+            item.x,
+            item.y,
+            this.config.bcX,
+            this.config.bcY,
+          );
+          if (hitIdx >= 0) {
+            const remaining = this.obstacles.filter((_, idx) => idx !== hitIdx);
+            try {
+              await this.applyOpUnlocked({ type: 'set-obstacles', obstacles: remaining }, true);
+            } catch {
+              this.emitNotice('Cannot remove obstacle: would expose a trapped pocket of fluid.');
+            }
+          }
+        }
+      }
+      await flushOpBatch();
     }
     this.interactiveRenderDirty = true;
     return true;
+  }
+
+  private scheduleInteractiveFlush(): void {
+    if (this.interactiveFlushActive || this.destroyed) return;
+    this.interactiveFlushActive = true;
+    queueMicrotask(() => {
+      void this.runInteractiveFlushLoop();
+    });
   }
 
   /**
@@ -792,12 +346,30 @@ export class SimulationEngine {
    */
   enqueueInteractiveOps(ops: RecipeOp[]): void {
     if (ops.length === 0 || this.destroyed) return;
-    this.pendingInteractiveOps.push(...ops);
-    if (this.interactiveFlushActive) return;
-    this.interactiveFlushActive = true;
-    queueMicrotask(() => {
-      void this.runInteractiveFlushLoop();
-    });
+    for (const op of ops) {
+      this.pendingInteractiveOps.push({ kind: 'op', op });
+    }
+    this.scheduleInteractiveFlush();
+  }
+
+  /**
+   * Queues an interactive obstacle placement whose domain-connectivity & MAX_OBSTACLES check
+   * runs atomically inside the exclusive lock against live `this.obstacles` in strict FIFO order.
+   */
+  enqueueInteractiveAddObstacle(obstacle: ParametricObstacle): void {
+    if (this.destroyed) return;
+    this.pendingInteractiveOps.push({ kind: 'try-add-obstacle', obstacle: { ...obstacle } });
+    this.scheduleInteractiveFlush();
+  }
+
+  /**
+   * Queues an interactive Alt/right-click obstacle removal whose hit-test runs atomically
+   * inside the exclusive lock against live `this.obstacles` in strict FIFO order.
+   */
+  enqueueInteractiveRemoveObstacleAt(x: number, y: number): void {
+    if (this.destroyed) return;
+    this.pendingInteractiveOps.push({ kind: 'remove-obstacle-at', x, y });
+    this.scheduleInteractiveFlush();
   }
 
   private async runInteractiveFlushLoop(): Promise<void> {
@@ -833,6 +405,10 @@ export class SimulationEngine {
     return () => this.configListeners.delete(listener);
   }
 
+  /**
+   * Subscribes to non-fatal user-facing notices (such as refused interactive obstacle edits).
+   * Passing an empty string clears any active notice in the UI.
+   */
   onNotice(listener: (message: string) => void): () => void {
     this.noticeListeners.add(listener);
     return () => this.noticeListeners.delete(listener);
@@ -844,65 +420,46 @@ export class SimulationEngine {
     }
   }
 
-  private hasInflowAxis(): boolean {
-    return this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
-  }
-
-  private isSlotOccupiedForSplat(k: number, maskOverride?: number | null): boolean {
-    if (this.hasInflowAxis() && (k === 0 || k === 1)) return true;
-    if (maskOverride !== undefined && maskOverride !== null) {
-      return (maskOverride & (1 << k)) !== 0;
-    }
-    return this.occupiedInkSlots[k] !== 0;
-  }
-
-  private findNearestPigmentSlot(rgb: [number, number, number]): number {
-    let bestSlot = 0;
-    let bestDistSq = Infinity;
-    for (let k = 0; k < MAX_PIGMENTS; k++) {
-      const p = this.config.pigments[k];
-      if (!p) continue;
-      const prgb = p.rgb ?? hexToRgbNormalized(p.color);
-      const dr = prgb[0] - rgb[0];
-      const dg = prgb[1] - rgb[1];
-      const db = prgb[2] - rgb[2];
-      const d2 = dr * dr + dg * dg + db * db;
-      if (d2 < bestDistSq) {
-        bestDistSq = d2;
-        bestSlot = k;
-      }
-    }
-    return bestSlot;
+  getObstacles(): ParametricObstacle[] {
+    return cloneObstacles(this.obstacles);
   }
 
   /**
-   * Read-only prediction of the actual color the Dye tool will paint for a requested hex color
-   * so the cursor ring shows the exact resolved color (and whether it snaps to a palette pigment).
+   * Returns a human-readable refusal reason if adding `obstacle` would exceed `MAX_OBSTACLES`,
+   * fail validation, seal an inflow/outflow edge, or trap a disconnected pocket of fluid;
+   * returns `null` when placement is allowed.
    */
-  previewDyeColor(hex: string): { color: string; snapped: boolean } {
-    const rgb = hexToRgbNormalized(hex);
-    for (let k = 0; k < MAX_PIGMENTS; k++) {
-      const p = this.config.pigments[k];
-      if (p && p.opacity >= 0.99 && p.rgb) {
-        if (
-          Math.abs(p.rgb[0] - rgb[0]) < 1e-4 &&
-          Math.abs(p.rgb[1] - rgb[1]) < 1e-4 &&
-          Math.abs(p.rgb[2] - rgb[2]) < 1e-4
-        ) {
-          return { color: hex, snapped: false };
-        }
-      }
+  diagnoseAddObstacle(obstacle: ParametricObstacle): string | null {
+    if (this.obstacles.length >= MAX_OBSTACLES) {
+      return `Obstacle limit reached (max ${MAX_OBSTACLES}). Right-click or Alt-click an obstacle to remove it.`;
     }
-    for (let k = 0; k < MAX_PIGMENTS; k++) {
-      if (!this.isSlotOccupiedForSplat(k, this.uiPreviewOccupiedMask)) {
-        return { color: hex, snapped: false };
-      }
+    try {
+      validateObstacle(obstacle, 'obstacle');
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
     }
-    const bestSlot = this.findNearestPigmentSlot(rgb);
-    return {
-      color: this.config.pigments[bestSlot]?.color ?? hex,
-      snapped: true,
-    };
+    const n = this.grid.n;
+    const candidate = new Float32Array(n * n);
+    rasterizeObstacles(
+      [...this.obstacles, normalizeObstacle(obstacle)],
+      candidate,
+      n,
+      this.config.bcX,
+      this.config.bcY,
+    );
+    const status = diagnoseDomainTopology(candidate, n, this.config.bcX, this.config.bcY);
+    if (status === 'ok') return null;
+    if (status === 'empty') return 'Obstacle blocked: no open fluid would remain.';
+    if (status === 'sealed-edge') return 'Obstacle blocked: would seal an inflow or outflow edge.';
+    return 'Obstacle blocked: would trap a pocket of fluid.';
+  }
+
+  /**
+   * Synchronously checks whether adding `obstacle` respects `MAX_OBSTACLES` and keeps the
+   * fluid domain 1-connected and unsealed (used by interactive Obstacle clicks).
+   */
+  canAddObstacle(obstacle: ParametricObstacle): boolean {
+    return this.diagnoseAddObstacle(obstacle) === null;
   }
 
   private markStateDirty(): void {
@@ -1050,33 +607,7 @@ export class SimulationEngine {
   }
 
   exportRecipe(): RecipeOp[] {
-    return this.recipeLog.map((op) => structuredClone(op));
-  }
-
-  private recordStep(count: number, dt: number): void {
-    const steps = Math.floor(count);
-    if (steps <= 0) return;
-    const last = this.recipeLog[this.recipeLog.length - 1];
-    if (last && last.type === 'step' && Math.abs((last.dt ?? this.config.dt) - dt) < 1e-9) {
-      last.count += steps;
-    } else {
-      this.recipeLog.push({ type: 'step', count: steps, dt });
-    }
-  }
-
-  private buildInitialRecipe(name: PresetName): RecipeOp[] {
-    const patch: Partial<SimConfig> = {
-      bcX: this.config.bcX,
-      bcY: this.config.bcY,
-    };
-    for (const key of RECIPE_STATE_KEYS) {
-      const val = this.config[key];
-      (patch as Record<string, unknown>)[key] = key === 'pigments' ? clonePigments(val as PigmentSpec[]) : val;
-    }
-    return [
-      { type: 'config', patch },
-      { type: 'preset', name, keepBoundaries: true, keepBuoyancy: true, keepPalette: true },
-    ];
+    return this.recipeLog.export();
   }
 
   async setConfig(patch: Partial<SimConfig>, record = true): Promise<void> {
@@ -1098,31 +629,15 @@ export class SimulationEngine {
     const prevBuoyancy = this.config.buoyancy;
     const prevWallSlip = this.config.wallSlip;
     const prevLfmWindow = this.config.lfmWindow;
-    const prevPigments = clonePigments(this.config.pigments);
-    const prevDensities = prevPigments.map((p) => p.density);
+    const prevDensities = this.config.pigments.map((p) => p.density);
 
     if (patch.preset !== undefined && patch.preset !== prevPreset) {
-      const defaults = getDefaultBoundaryModes(patch.preset);
-      if (patch.bcX === undefined) this.config.bcX = defaults.bcX;
-      if (patch.bcY === undefined) this.config.bcY = defaults.bcY;
-      if (patch.buoyancy === undefined) this.config.buoyancy = getDefaultPresetBuoyancy(patch.preset);
-      const pal = buildDefaultPresetPalette(patch.preset);
-      if (patch.pigments === undefined) {
-        this.config.pigments = clonePigments(pal.pigments);
-        this.splatPaletteBackup.clear();
-      }
-      if (patch.paperColor === undefined) this.config.paperColor = pal.paperColor;
-      if (patch.numColors === undefined) this.config.numColors = pal.numColors;
+      applyPresetSwitchDefaults(this.config, patch);
     }
 
     Object.assign(this.config, patch);
     if (patch.pigments !== undefined) {
       this.config.pigments = clonePigments(patch.pigments);
-      if (patch.preset !== undefined && patch.preset !== prevPreset) {
-        this.splatPaletteBackup.clear();
-      } else {
-        this.pruneSplatPaletteBackup(prevPigments, this.config.pigments);
-      }
     }
 
     if (patch.seed !== undefined) {
@@ -1167,19 +682,24 @@ export class SimulationEngine {
       const windowShrunk = this.config.lfmWindow < prevLfmWindow;
 
       if (bcChanged || inflowChanged) {
-        const finalizedObstacle = this.pendingObstacleFinalize;
-        if (finalizedObstacle) {
-          this.pendingObstacleFinalize = false;
+        if (bcChanged && this.obstacles.length > 0) {
+          const pruned = pruneObstaclesForDomain(
+            this.obstacles,
+            this.solidCpu,
+            this.grid.n,
+            this.config.bcX,
+            this.config.bcY,
+          );
+          this.obstacles = pruned.obstacles;
+          this.solidCount = pruned.solidCount;
+          this.grid.solid.write(this.solidCpu);
           this.solver.markSolidDirty();
-          this.syncRegionsSync(false);
-        } else if (bcChanged) {
-          this.syncRegionsSync(false);
         }
         const encoder = this.gpu.device.createCommandEncoder({ label: 'config:bc-reproject' });
         this.encodeBoundaryAndProject(encoder);
         this.flowMap.resetVelocityWindow(encoder, this.grid);
         this.pendingVelWindowReset = false;
-        if (bcChanged || advectionChanged || finalizedObstacle) {
+        if (bcChanged || advectionChanged) {
           this.flowMap.resetInkMaps(encoder, true, false);
         }
         this.gpu.device.queue.submit([encoder.finish()]);
@@ -1198,9 +718,9 @@ export class SimulationEngine {
 
     if (record) {
       if (didResetGrid) {
-        this.recipeLog = this.buildInitialRecipe(this.config.preset);
+        this.recipeLog.resetFromPreset(this.config, this.config.preset);
       } else {
-        this.recipeLog.push({ type: 'config', patch: structuredClone(patch) });
+        this.recipeLog.push({ type: 'config', patch });
       }
     }
     this.emitConfig();
@@ -1214,11 +734,9 @@ export class SimulationEngine {
     const oldMetrics = this.metricsCollector;
 
     this.grid = new MacGrid(this.gpu, newRes);
+    this.obstacles = [];
     this.solidCpu = new Float32Array(newRes * newRes);
     this.solidCount = 0;
-    this.fluidRegions = makeOpenFluidRegions(newRes, this.config.bcX, this.config.bcY);
-    this.fluidRegionsDirty = false;
-    this.cellRegionDirty = false;
 
     this.solver = await MultigridSolver.create(this.gpu, this.grid);
     this.metricsCollector = await MetricsCollector.create(this.gpu, this.grid);
@@ -1257,127 +775,6 @@ export class SimulationEngine {
     }
     this.flowMap.clearBindCaches();
     this.dropSystem.clearBindCaches();
-  }
-
-  /**
-   * Synchronously updates `inflowMask` (and optionally `cellRegion`) from the CPU-authoritative
-   * `solidCpu` mirror with ZERO GPU readbacks. On non-inflow scenes with obstacles, defers BFS
-   * and `cellRegion` upload lazily until a drop actually needs them so wall drags stay fast.
-   */
-  private syncRegionsSync(uploadCellRegionNow: boolean): void {
-    const n = this.grid.n;
-    if (this.solidCount === 0) {
-      this.fluidRegions = makeOpenFluidRegions(n, this.config.bcX, this.config.bcY);
-      this.grid.inflowMask.write(this.fluidRegions.mask);
-      this.fluidRegionsDirty = false;
-      if (uploadCellRegionNow) {
-        this.grid.cellRegion.write(this.fluidRegions.regionId);
-        this.cellRegionDirty = false;
-      } else {
-        this.cellRegionDirty = true;
-      }
-      return;
-    }
-
-    if (this.hasInflowAxis() || uploadCellRegionNow) {
-      this.fluidRegions = computeFluidRegions(this.solidCpu, n, this.config.bcX, this.config.bcY);
-      this.grid.inflowMask.write(this.fluidRegions.mask);
-      this.fluidRegionsDirty = false;
-      if (uploadCellRegionNow) {
-        this.grid.cellRegion.write(this.fluidRegions.regionId);
-        this.cellRegionDirty = false;
-      } else {
-        this.cellRegionDirty = true;
-      }
-    } else {
-      // Non-inflow scene with obstacles: inflowMask is unused, so defer BFS & cellRegion upload until a drop runs
-      this.fluidRegionsDirty = true;
-      this.cellRegionDirty = true;
-    }
-  }
-
-  /**
-   * Lazily computes connected fluid regions from `solidCpu` and uploads `grid.cellRegion`
-   * right before executing a physics drop (zero GPU readback).
-   */
-  private ensureFluidRegionsForDrop(): void {
-    if (this.fluidRegionsDirty) {
-      const n = this.grid.n;
-      this.fluidRegions =
-        this.solidCount === 0
-          ? makeOpenFluidRegions(n, this.config.bcX, this.config.bcY)
-          : computeFluidRegions(this.solidCpu, n, this.config.bcX, this.config.bcY);
-      this.fluidRegionsDirty = false;
-      this.cellRegionDirty = true;
-    }
-    if (this.cellRegionDirty) {
-      this.grid.cellRegion.write(this.fluidRegions.regionId);
-      this.cellRegionDirty = false;
-    }
-  }
-
-  private markPresetOccupiedSlots(name: PresetName): void {
-    this.occupiedInkSlots.fill(0);
-    this.uiPreviewOccupiedMask = null;
-    if (name === 'swirl' || name === 'vortex-pair') {
-      for (let k = 0; k < 5; k++) this.occupiedInkSlots[k] = 1;
-    } else if (name === 'shear-jet') {
-      for (let k = 0; k < 4; k++) this.occupiedInkSlots[k] = 1;
-    } else if (name === 'channel-obstacle' || name === 'rayleigh-taylor') {
-      this.occupiedInkSlots[0] = 1;
-      this.occupiedInkSlots[1] = 1;
-    }
-  }
-
-  private restoreSplatPaletteBackup(syncRendererAndUi = false): boolean {
-    if (this.splatPaletteBackup.size === 0) return false;
-    let densityChanged = false;
-    for (const [slot, orig] of this.splatPaletteBackup.entries()) {
-      const prevDensity = this.config.pigments[slot]?.density ?? 0;
-      if (prevDensity !== orig.density) densityChanged = true;
-      this.config.pigments[slot] = {
-        ...orig,
-        ...(orig.rgb ? { rgb: [...orig.rgb] as [number, number, number] } : {}),
-      };
-    }
-    this.splatPaletteBackup.clear();
-    if (syncRendererAndUi) {
-      this.renderer.updatePalette(this.config.pigments, this.config.paperColor, this.config.opticalMode);
-      if (Math.abs(this.config.buoyancy) > 1e-9 && densityChanged) {
-        this.pendingVelWindowReset = true;
-      }
-      this.emitConfig();
-    }
-    return true;
-  }
-
-  private pruneSplatPaletteBackup(prevPigments: PigmentSpec[], nextPigments: PigmentSpec[]): void {
-    if (this.splatPaletteBackup.size === 0) return;
-    for (const slot of Array.from(this.splatPaletteBackup.keys())) {
-      const prev = prevPigments[slot];
-      const next = nextPigments[slot];
-      if (!prev || !next) {
-        this.splatPaletteBackup.delete(slot);
-        continue;
-      }
-      const sameRgb =
-        (prev.rgb === undefined && next.rgb === undefined) ||
-        (prev.rgb !== undefined &&
-          next.rgb !== undefined &&
-          Math.abs(prev.rgb[0] - next.rgb[0]) < 1e-6 &&
-          Math.abs(prev.rgb[1] - next.rgb[1]) < 1e-6 &&
-          Math.abs(prev.rgb[2] - next.rgb[2]) < 1e-6);
-      const unchanged =
-        prev.color.toLowerCase() === next.color.toLowerCase() &&
-        sameRgb &&
-        Math.abs(prev.opacity - next.opacity) < 1e-6 &&
-        Math.abs(prev.density - next.density) < 1e-6 &&
-        Math.abs(prev.viscosity - next.viscosity) < 1e-6 &&
-        Math.abs(prev.surfactant - next.surfactant) < 1e-6;
-      if (!unchanged) {
-        this.splatPaletteBackup.delete(slot);
-      }
-    }
   }
 
   private writeSimParams(dt: number): void {
@@ -1430,7 +827,6 @@ export class SimulationEngine {
       fx?: number;
       fy?: number;
       color?: [number, number, number];
-      solidVal?: number;
     },
     target: UniformBuffer = this.interactBuf,
   ): void {
@@ -1449,7 +845,7 @@ export class SimulationEngine {
     this.interactF32[12] = opts.color?.[0] ?? 1;
     this.interactF32[13] = opts.color?.[1] ?? 1;
     this.interactF32[14] = opts.color?.[2] ?? 1;
-    this.interactF32[15] = opts.solidVal ?? 1;
+    this.interactF32[15] = 0;
     target.write(new Uint8Array(this.interactData));
   }
 
@@ -1483,45 +879,18 @@ export class SimulationEngine {
     }
 
     this.config.preset = name;
-    this.pendingObstacleFinalize = false;
     this.pendingVelWindowReset = false;
     this.autoPigmentCursor = 0;
     this.paletteSeedCounter = 1;
     this.stoneSeedCounter = 1;
 
-    if (applyBoundaryDefaults) {
-      const defaults = getDefaultBoundaryModes(name);
-      this.config.bcX = defaults.bcX;
-      this.config.bcY = defaults.bcY;
-    }
-    if (applyBuoyancyDefault) {
-      this.config.buoyancy = getDefaultPresetBuoyancy(name);
-    }
-
-    const applyPalFlags: ExplicitPaletteFlags =
-      typeof applyPaletteDefault === 'boolean'
-        ? {
-            pigments: applyPaletteDefault,
-            paperColor: applyPaletteDefault,
-            numColors: applyPaletteDefault,
-          }
-        : applyPaletteDefault;
-
-    if (applyPalFlags.pigments) {
-      this.splatPaletteBackup.clear();
-    } else {
-      // Restore any spare slots temporarily mutated by the Dye tool on reset / resolution reload
-      this.restoreSplatPaletteBackup();
-    }
-
-    if (applyPalFlags.pigments || applyPalFlags.paperColor || applyPalFlags.numColors) {
-      const pal = buildDefaultPresetPalette(name);
-      if (applyPalFlags.pigments) this.config.pigments = clonePigments(pal.pigments);
-      if (applyPalFlags.paperColor) this.config.paperColor = pal.paperColor;
-      if (applyPalFlags.numColors) this.config.numColors = pal.numColors;
-    }
-
-    this.markPresetOccupiedSlots(name);
+    applyPresetConfigDefaults(
+      this.config,
+      name,
+      applyBoundaryDefaults,
+      applyBuoyancyDefault,
+      applyPaletteDefault,
+    );
 
     this.renderer.updatePalette(this.config.pigments, this.config.paperColor, this.config.opticalMode);
     this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
@@ -1550,8 +919,9 @@ export class SimulationEngine {
       this.interactInkBuf,
     );
 
-    // Populate CPU-authoritative solid mask (zero GPU readback needed)
-    this.solidCount = initPresetSolidCpu(this.solidCpu, n, name);
+    // Populate CPU-authoritative parametric obstacles & solid mask
+    this.obstacles = getPresetObstacles(name);
+    this.solidCount = rasterizeObstacles(this.obstacles, this.solidCpu, n, this.config.bcX, this.config.bcY);
 
     {
       const encoder = this.gpu.device.createCommandEncoder({ label: `preset:init:${name}` });
@@ -1584,7 +954,6 @@ export class SimulationEngine {
     if (this.solidCount > 0) {
       this.grid.solid.write(this.solidCpu);
     }
-    this.syncRegionsSync(true);
 
     {
       const encoder = this.gpu.device.createCommandEncoder({ label: `preset:project:${name}` });
@@ -1614,11 +983,6 @@ export class SimulationEngine {
       );
       if (stoneDrops.length > 0) {
         this.dropSystem.submitAnalyticDrops(stoneDrops, this.grid, this.flowMap, this.config);
-        for (const d of stoneDrops) {
-          if (d.pigment >= 0 && d.pigment < MAX_PIGMENTS) {
-            this.occupiedInkSlots[d.pigment] = 1;
-          }
-        }
       } else {
         const encoder = this.gpu.device.createCommandEncoder({ label: 'preset:stone-empty-stats' });
         this.flowMap.encodeRefreshInkStats(encoder, this.config);
@@ -1629,12 +993,11 @@ export class SimulationEngine {
     await this.gpu.device.queue.onSubmittedWorkDone();
     const initStats = await this.flowMap.readMapStats(this.config);
     this.uiPreviewInkVolume = initStats.totalInkVolume;
-    this.uiPreviewOccupiedMask = initStats.occupiedMask;
 
     this.stepCount = 0;
     this.simTime = 0;
     if (record) {
-      this.recipeLog = this.buildInitialRecipe(name);
+      this.recipeLog.resetFromPreset(this.config, name);
     }
     this.emitNotice('');
     this.emitConfig();
@@ -1656,13 +1019,13 @@ export class SimulationEngine {
       const pass = encoder.beginComputePass({ label: 'sim:bc-pre' });
       this.bcKernels.bc_u.dispatch2D(
         pass,
-        [this.simParamsBuf, this.grid.u.read, null, this.grid.solid, this.grid.inflowMask],
+        [this.simParamsBuf, this.grid.u.read, null, this.grid.solid],
         n + 1,
         n,
       );
       this.bcKernels.bc_v.dispatch2D(
         pass,
-        [this.simParamsBuf, null, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
+        [this.simParamsBuf, null, this.grid.v.read, this.grid.solid],
         n,
         n + 1,
       );
@@ -1709,9 +1072,6 @@ export class SimulationEngine {
           null,
           this.grid.p,
           this.grid.solid,
-          null,
-          null,
-          this.grid.inflowMask,
         ],
         n + 1,
         n,
@@ -1724,9 +1084,6 @@ export class SimulationEngine {
           this.grid.v.read,
           this.grid.p,
           this.grid.solid,
-          null,
-          null,
-          this.grid.inflowMask,
         ],
         n,
         n + 1,
@@ -1790,9 +1147,6 @@ export class SimulationEngine {
             null,
             this.grid.p,
             this.grid.solid,
-            null,
-            null,
-            this.grid.inflowMask,
           ],
           n + 1,
           n,
@@ -1805,9 +1159,6 @@ export class SimulationEngine {
             this.grid.v.read,
             this.grid.p,
             this.grid.solid,
-            null,
-            null,
-            this.grid.inflowMask,
           ],
           n,
           n + 1,
@@ -1848,7 +1199,6 @@ export class SimulationEngine {
         this.grid.v.read,
         this.grid.solid,
         this.grid.u.write,
-        this.grid.inflowMask,
       ],
       n + 1,
       n,
@@ -1861,7 +1211,6 @@ export class SimulationEngine {
         this.grid.v.read,
         this.grid.solid,
         this.grid.v.write,
-        this.grid.inflowMask,
       ],
       n,
       n + 1,
@@ -1881,25 +1230,25 @@ export class SimulationEngine {
     for (let it = 0; it < this.viscIters; it++) {
       this.viscKernels.diffuse_u.dispatch2D(
         pass,
-        [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
+        [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid],
         n + 1,
         n,
       );
       this.viscKernels.diffuse_u.dispatch2D(
         pass,
-        [this.viscParamsBlack, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
+        [this.viscParamsBlack, this.grid.u.write, this.grid.u.read, this.grid.solid],
         n + 1,
         n,
       );
       this.viscKernels.diffuse_v.dispatch2D(
         pass,
-        [this.viscParamsRed, this.grid.v.write, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
+        [this.viscParamsRed, this.grid.v.write, this.grid.v.read, this.grid.solid],
         n,
         n + 1,
       );
       this.viscKernels.diffuse_v.dispatch2D(
         pass,
-        [this.viscParamsBlack, this.grid.v.write, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
+        [this.viscParamsBlack, this.grid.v.write, this.grid.v.read, this.grid.solid],
         n,
         n + 1,
       );
@@ -1978,14 +1327,6 @@ export class SimulationEngine {
       this.flowMap.encodeInkStep(encoder, this.grid, this.config, dt);
     }
 
-    if (this.hasInflowAxis()) {
-      this.occupiedInkSlots[0] = 1;
-      this.occupiedInkSlots[1] = 1;
-      if (this.uiPreviewOccupiedMask !== null) {
-        this.uiPreviewOccupiedMask |= 0b11;
-      }
-    }
-
     this.stepCount++;
     this.simTime += dt;
     this.markStateDirty();
@@ -2005,9 +1346,6 @@ export class SimulationEngine {
     if (typeof dt !== 'number' || !Number.isFinite(dt) || dt <= 0) {
       throw new Error(`Invalid step dt "${String(dt)}". Expected a positive finite number.`);
     }
-    if (this.pendingObstacleFinalize) {
-      this.finalizeObstacleUnlocked();
-    }
     const t0 = performance.now();
     const steps = Math.floor(count);
     await this.gpu.runChecked('engine:step', async () => {
@@ -2022,7 +1360,7 @@ export class SimulationEngine {
     this.lastStepMs = steps > 0 ? elapsed / steps : 0;
 
     if (record && steps > 0) {
-      this.recordStep(steps, dt);
+      this.recipeLog.recordStep(steps, dt, this.config.dt);
     }
     return this.getMetricsUnlocked();
   }
@@ -2031,14 +1369,11 @@ export class SimulationEngine {
    * Synchronous non-blocking single frame submit for the interactive rAF loop.
    */
   submitInteractiveStep(): void {
-    if (this.pendingObstacleFinalize) {
-      this.finalizeObstacleUnlocked();
-    }
     const dt = this.config.dt;
     const encoder = this.gpu.device.createCommandEncoder({ label: `frame:${this.stepCount}` });
     this.encodeStep(encoder, dt);
     this.gpu.device.queue.submit([encoder.finish()]);
-    this.recordStep(1, dt);
+    this.recipeLog.recordStep(1, dt, dt);
   }
 
   private submitStirDispatch(op: Extract<RecipeOp, { type: 'stir' }>): void {
@@ -2081,93 +1416,6 @@ export class SimulationEngine {
     this.gpu.device.queue.submit([encoder.finish()]);
   }
 
-  private async allocateSplatPigmentSlot(
-    rgb: [number, number, number],
-    coversWholeTray: boolean,
-  ): Promise<number> {
-    if (coversWholeTray) {
-      this.occupiedInkSlots.fill(0);
-    }
-
-    // 1. Reuse an existing exact opaque splat color match
-    for (let k = 0; k < MAX_PIGMENTS; k++) {
-      const p = this.config.pigments[k];
-      if (p && p.opacity >= 0.99 && p.rgb) {
-        if (
-          Math.abs(p.rgb[0] - rgb[0]) < 1e-4 &&
-          Math.abs(p.rgb[1] - rgb[1]) < 1e-4 &&
-          Math.abs(p.rgb[2] - rgb[2]) < 1e-4
-        ) {
-          this.occupiedInkSlots[k] = 1;
-          this.uiPreviewOccupiedMask = null;
-          return k;
-        }
-      }
-    }
-
-    // Helper: strictly prefer unoccupied spare slots outside active marbling colors (k >= numColors)
-    // before borrowing unoccupied slots (< numColors, e.g. after clear-ink or full-tray cover).
-    // Slots 0 and 1 are always treated as occupied while an inflow axis is active.
-    const activeCount = Math.max(1, Math.min(MAX_PIGMENTS, this.config.numColors));
-    const findFreeSlot = (): number => {
-      for (let k = MAX_PIGMENTS - 1; k >= activeCount; k--) {
-        if (!this.isSlotOccupiedForSplat(k)) return k;
-      }
-      for (let k = activeCount - 1; k >= 0; k--) {
-        if (!this.isSlotOccupiedForSplat(k)) return k;
-      }
-      return -1;
-    };
-
-    // 2. Allocate a free slot; if all 8 appear occupied, deterministically query GPU occupiedMask
-    //    to reclaim any channels whose ink was painted over or washed out through an outlet.
-    let freeSlot = findFreeSlot();
-    if (freeSlot < 0) {
-      const stats = await this.flowMap.readMapStats(this.config);
-      for (let k = 0; k < MAX_PIGMENTS; k++) {
-        this.occupiedInkSlots[k] = (stats.occupiedMask & (1 << k)) !== 0 ? 1 : 0;
-      }
-      freeSlot = findFreeSlot();
-    }
-
-    if (freeSlot >= 0) {
-      if (!this.splatPaletteBackup.has(freeSlot)) {
-        const orig = this.config.pigments[freeSlot];
-        this.splatPaletteBackup.set(freeSlot, {
-          ...orig,
-          ...(orig.rgb ? { rgb: [...orig.rgb] as [number, number, number] } : {}),
-        });
-      }
-      const prevDensity = this.config.pigments[freeSlot]?.density ?? 0;
-      this.config.pigments[freeSlot] = {
-        color: rgbToHex(rgb[0], rgb[1], rgb[2]),
-        rgb: [rgb[0], rgb[1], rgb[2]],
-        opacity: 1.0,
-        density: 0.0,
-        viscosity: 1.0,
-        surfactant: 1.0,
-      };
-      this.occupiedInkSlots[freeSlot] = 1;
-      this.uiPreviewOccupiedMask = null;
-      this.renderer.updatePalette(this.config.pigments, this.config.paperColor, this.config.opticalMode);
-      if (Math.abs(this.config.buoyancy) > 1e-9 && prevDensity !== 0) {
-        this.pendingVelWindowReset = true;
-      }
-      this.emitConfig();
-      return freeSlot;
-    }
-
-    // 3. All 8 channels genuinely hold live ink: map to nearest existing pigment and notify the user
-    const bestSlot = this.findNearestPigmentSlot(rgb);
-    this.occupiedInkSlots[bestSlot] = 1;
-    this.uiPreviewOccupiedMask = null;
-    const resolvedHex = this.config.pigments[bestSlot]?.color ?? rgbToHex(rgb[0], rgb[1], rgb[2]);
-    this.emitNotice(
-      `All 8 pigment channels are in use — painting with nearest palette color (${resolvedHex}). Clear Ink or Reset to free channels.`,
-    );
-    return bestSlot;
-  }
-
   /**
    * Reads exact GPU-integrated tray ink volume without relying on any UI/metrics cache,
    * keeping analytic drop sizing bit-identical whether or not getMetrics() was polled.
@@ -2179,44 +1427,45 @@ export class SimulationEngine {
   }
 
   /**
-   * Resolves the drop's connected fluid component (lazily from CPU solidCpu) and dispatches a
-   * region-balanced physics drop. Returns false if the drop lands completely inside solid.
+   * Dispatches a divergent-Poisson physics drop over the 1-connected fluid domain.
+   * Returns false if the drop lands deep inside a solid obstacle with no fluid support.
    */
-  private submitRegionPhysicsDrop(drop: PlannedDrop): boolean {
-    this.ensureFluidRegionsForDrop();
-    const { regionId, isClosed } = findDropFluidRegion(
-      this.fluidRegions,
-      this.grid.n,
-      drop.x,
-      drop.y,
-      drop.radius,
-      this.config.bcX,
-      this.config.bcY,
-    );
-    if (regionId === 0) return false;
+  private submitPhysicsDrop(drop: PlannedDrop): boolean {
+    if (
+      this.solidCount > 0 &&
+      !hasFluidNearPoint(
+        this.solidCpu,
+        this.grid.n,
+        drop.x,
+        drop.y,
+        drop.radius,
+        this.config.bcX,
+        this.config.bcY,
+      )
+    ) {
+      return false;
+    }
+    const isClosed = this.config.bcX !== 'inflow' && this.config.bcY !== 'inflow';
     this.dropSystem.submitPhysicsDrop(
-      { ...drop, targetRegion: regionId, isClosed },
+      { ...drop, isClosed },
       this.grid,
       this.solver,
       this.flowMap,
       this.config,
     );
     if (drop.pigment >= 0 && drop.pigment < MAX_PIGMENTS) {
-      this.occupiedInkSlots[drop.pigment] = 1;
       this.uiPreviewInkVolume += Math.PI * drop.radius * drop.radius * drop.thickness;
     }
-    this.uiPreviewOccupiedMask = null;
     return true;
   }
 
-  private async submitSplatDyeDispatch(
+  private submitSplatDyeDispatch(
     op: Extract<RecipeOp, { type: 'splat-dye' }>,
     syncInit: boolean,
-  ): Promise<void> {
+  ): Extract<RecipeOp, { type: 'splat-dye' }> {
     const m = this.flowMap.inkRes;
-    const maxCornerDist = Math.hypot(Math.max(op.x, 1 - op.x), Math.max(op.y, 1 - op.y));
-    const coversWholeTray = this.solidCount === 0 && op.radius * 0.88 >= maxCornerDist;
-    const slot = await this.allocateSplatPigmentSlot(op.color, coversWholeTray);
+    const slot = op.pigment !== undefined ? Math.round(op.pigment) : this.consumeNextDropPigment();
+    const thickness = op.thickness ?? 1.0;
     this.writeInteractParams(
       {
         n: m,
@@ -2226,7 +1475,7 @@ export class SimulationEngine {
         x1: op.x1 ?? op.x,
         y1: op.y1 ?? op.y,
         radius: op.radius,
-        strength: 4.0,
+        strength: thickness,
         color: [slot, 0, 0],
       },
       this.interactInkBuf,
@@ -2248,52 +1497,48 @@ export class SimulationEngine {
       this.flowMap.markInkNanDirty();
     }
     this.gpu.device.queue.submit([encoder.finish()]);
+    const logged: Extract<RecipeOp, { type: 'splat-dye' }> = {
+      type: 'splat-dye',
+      x: op.x,
+      y: op.y,
+      radius: op.radius,
+      pigment: slot,
+      thickness,
+    };
+    if (op.x1 !== undefined) logged.x1 = op.x1;
+    if (op.y1 !== undefined) logged.y1 = op.y1;
+    return logged;
   }
 
-  private paintObstacleIntoCpu(op: Extract<RecipeOp, { type: 'set-obstacle' }>): {
-    minRow: number;
-    maxRow: number;
-  } {
+  /**
+   * Validates domain topology, rasterizes `nextObstacles` into `solidCpu` / `grid.solid`,
+   * and re-projects velocity + resets flow maps.
+   */
+  private applyObstaclesUnlocked(nextObstacles: readonly ParametricObstacle[]): void {
+    if (nextObstacles.length > MAX_OBSTACLES) {
+      throw new Error(`Too many obstacles (${nextObstacles.length}). Maximum allowed is ${MAX_OBSTACLES}.`);
+    }
+    const normalized = cloneObstacles(nextObstacles);
     const n = this.grid.n;
-    const res = paintObstacleCpu(
-      this.solidCpu,
-      n,
-      op.x,
-      op.y,
-      op.x1 ?? op.x,
-      op.y1 ?? op.y,
-      op.radius,
-      op.solid ? 1.0 : 0.0,
-      this.config.bcX,
-      this.config.bcY,
-    );
-    this.solidCount = Math.max(0, this.solidCount + res.deltaSolid);
-    return { minRow: res.minRow, maxRow: res.maxRow };
-  }
+    const candidate = new Float32Array(n * n);
+    const nextSolidCount = rasterizeObstacles(normalized, candidate, n, this.config.bcX, this.config.bcY);
+    if (!isDomainConnectedAndUnsealed(candidate, n, this.config.bcX, this.config.bcY)) {
+      throw new Error('Obstacle placement would disconnect the fluid domain or seal an inflow/outflow edge.');
+    }
 
-  private uploadSolidRows(minRow: number, maxRow: number): void {
-    if (minRow > maxRow) return;
-    const n = this.grid.n;
-    const start = minRow * n;
-    const end = (maxRow + 1) * n;
-    this.grid.solid.write(this.solidCpu.subarray(start, end), start * 4);
-  }
-
-  private submitPaintObstacleDispatch(op: Extract<RecipeOp, { type: 'set-obstacle' }>): void {
-    const { minRow, maxRow } = this.paintObstacleIntoCpu(op);
-    this.uploadSolidRows(minRow, maxRow);
-  }
-
-  private finalizeObstacleUnlocked(): void {
-    this.pendingObstacleFinalize = false;
-    this.syncRegionsSync(false);
-    const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacle-project' });
+    this.obstacles = normalized;
+    this.solidCpu.set(candidate);
+    this.solidCount = nextSolidCount;
+    this.grid.solid.write(this.solidCpu);
     this.solver.markSolidDirty();
+
+    const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacles-project' });
     this.encodeBoundaryAndProject(encoder);
     this.flowMap.resetVelocityWindow(encoder, this.grid);
     this.flowMap.resetInkMaps(encoder, true, false);
     this.pendingVelWindowReset = false;
     this.gpu.device.queue.submit([encoder.finish()]);
+    this.emitNotice('');
   }
 
   async applyOp(op: RecipeOp, record = true): Promise<void> {
@@ -2302,18 +1547,21 @@ export class SimulationEngine {
 
   /**
    * Executes a batch of ops while coalescing consecutive same-mode interactive stamps
-   * (`stir`, `splat-dye`, `set-obstacle`) into a single inflow-mask refresh + MGPCG solve.
-   * Non-final ops in a coalesced group are recorded with `project: false` so `runRecipe`
-   * replays the exact same solve boundaries bit-for-bit.
+   * (`stir`, `splat-dye`) into a single MGPCG solve. Non-final `stir` ops in a coalesced
+   * group are recorded with `project: false` so `runRecipe` replays exact solve boundaries.
    */
   async applyOpBatch(ops: RecipeOp[], record = true): Promise<void> {
     return this.runExclusive(async () => {
-      await this.applyOpBatchUnlocked(ops, record);
+      await this.applyOpBatchUnlocked(ops, record, false);
       await this.gpu.device.queue.onSubmittedWorkDone();
     });
   }
 
-  private async applyOpBatchUnlocked(ops: RecipeOp[], record: boolean): Promise<void> {
+  private async applyOpBatchUnlocked(
+    ops: RecipeOp[],
+    record: boolean,
+    skipInvalidInteractiveObstacles = false,
+  ): Promise<void> {
     if (!Array.isArray(ops)) {
       throw new Error('Recipe ops must be an array.');
     }
@@ -2329,9 +1577,6 @@ export class SimulationEngine {
       if (op.type === 'stir') {
         explicitBuoyancy = false;
         explicitPalette = { ...NO_EXPLICIT_PALETTE };
-        if (this.pendingObstacleFinalize) {
-          this.finalizeObstacleUnlocked();
-        }
         const runStart = i;
         while (i < ops.length && ops[i].type === 'stir') {
           i++;
@@ -2341,7 +1586,7 @@ export class SimulationEngine {
           const isLast = k === i - 1;
           this.submitStirDispatch(cur);
           if (record) {
-            const logged = structuredClone(cur);
+            const logged: Extract<RecipeOp, { type: 'stir' }> = { ...cur };
             if (!isLast) {
               logged.project = false;
             } else {
@@ -2361,99 +1606,39 @@ export class SimulationEngine {
       if (op.type === 'splat-dye') {
         explicitBuoyancy = false;
         explicitPalette = { ...NO_EXPLICIT_PALETTE };
-        if (this.pendingObstacleFinalize) {
-          this.finalizeObstacleUnlocked();
-        }
         const runStart = i;
         while (i < ops.length && ops[i].type === 'splat-dye') {
           i++;
         }
         for (let k = runStart; k < i; k++) {
           const cur = ops[k] as Extract<RecipeOp, { type: 'splat-dye' }>;
-          await this.submitSplatDyeDispatch(cur, k === i - 1);
-          if (record) this.recipeLog.push(structuredClone(cur));
+          const logged = this.submitSplatDyeDispatch(cur, k === i - 1);
+          if (record) this.recipeLog.push(logged);
         }
-        continue;
-      }
-
-      if (op.type === 'set-obstacle') {
-        explicitBuoyancy = false;
-        explicitPalette = { ...NO_EXPLICIT_PALETTE };
-        const targetSolid = op.solid;
-        const runStart = i;
-        while (
-          i < ops.length &&
-          ops[i].type === 'set-obstacle' &&
-          (ops[i] as Extract<RecipeOp, { type: 'set-obstacle' }>).solid === targetSolid
-        ) {
-          i++;
-        }
-        let batchMinRow = this.grid.n;
-        let batchMaxRow = -1;
-        for (let k = runStart; k < i; k++) {
-          const cur = ops[k] as Extract<RecipeOp, { type: 'set-obstacle' }>;
-          const isLast = k === i - 1;
-          const { minRow, maxRow } = this.paintObstacleIntoCpu(cur);
-          if (minRow < batchMinRow) batchMinRow = minRow;
-          if (maxRow > batchMaxRow) batchMaxRow = maxRow;
-          if (record) {
-            const logged = structuredClone(cur);
-            if (!isLast) {
-              logged.project = false;
-            } else {
-              delete logged.project;
-            }
-            this.recipeLog.push(logged);
-          }
-        }
-        this.uploadSolidRows(batchMinRow, batchMaxRow);
-        this.finalizeObstacleUnlocked();
         continue;
       }
 
       const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
       const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
-      await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette);
-      explicitBuoyancy = this.nextExplicitBuoyancy(explicitBuoyancy, op);
-      explicitPalette = this.nextExplicitPalette(explicitPalette, op);
+      if (
+        skipInvalidInteractiveObstacles &&
+        (op.type === 'add-obstacle' || op.type === 'set-obstacles')
+      ) {
+        try {
+          await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette);
+        } catch (err) {
+          this.emitNotice(err instanceof Error ? err.message : String(err));
+        }
+      } else {
+        await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette);
+      }
+      explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
+      explicitPalette = nextExplicitPalette(explicitPalette, op);
       i++;
     }
     if (ops.length > 0) {
       this.markStateDirty();
     }
-  }
-
-  /**
-   * Tracks whether consecutive `config` ops immediately preceding a `preset` op explicitly
-   * configured `buoyancy`. Any non-`config` op (or a `config` preset switch without buoyancy)
-   * clears the flag so buoyancy never leaks across multi-phase recipes.
-   */
-  private nextExplicitBuoyancy(prev: boolean, op: RecipeOp): boolean {
-    if (op.type === 'config') {
-      if (op.patch.buoyancy !== undefined) return true;
-      if (op.patch.preset !== undefined) return false;
-      return prev;
-    }
-    return false;
-  }
-
-  private nextExplicitPalette(prev: ExplicitPaletteFlags, op: RecipeOp): ExplicitPaletteFlags {
-    if (op.type === 'set-palette') {
-      return {
-        pigments: true,
-        paperColor: op.paperColor !== undefined ? true : prev.paperColor,
-        numColors: op.numColors !== undefined ? true : prev.numColors,
-      };
-    }
-    if (op.type === 'config') {
-      const base = op.patch.preset !== undefined ? NO_EXPLICIT_PALETTE : prev;
-      return {
-        pigments: op.patch.pigments !== undefined ? true : base.pigments,
-        paperColor: op.patch.paperColor !== undefined ? true : base.paperColor,
-        numColors: op.patch.numColors !== undefined ? true : base.numColors,
-      };
-    }
-    return { ...NO_EXPLICIT_PALETTE };
   }
 
   private async applyOpUnlocked(
@@ -2463,15 +1648,6 @@ export class SimulationEngine {
     preservePaletteOnPreset: ExplicitPaletteFlags = NO_EXPLICIT_PALETTE,
   ): Promise<void> {
     validateRecipeOp(op);
-
-    if (
-      this.pendingObstacleFinalize &&
-      op.type !== 'set-obstacle' &&
-      op.type !== 'clear-obstacles' &&
-      op.type !== 'preset'
-    ) {
-      this.finalizeObstacleUnlocked();
-    }
 
     let loggedOverride: RecipeOp | null = null;
 
@@ -2491,7 +1667,7 @@ export class SimulationEngine {
       }
 
       case 'splat-dye': {
-        await this.submitSplatDyeDispatch(op, true);
+        loggedOverride = this.submitSplatDyeDispatch(op, true);
         break;
       }
 
@@ -2505,11 +1681,11 @@ export class SimulationEngine {
             ? (this.config.pigments[pigment]?.surfactant ?? 1.0) * this.config.dropSurfactant
             : this.config.dropSurfactant * 1.15;
         const surfactant = op.surfactant ?? defaultSurf;
-        // Route through the per-region divergent-Poisson solver whenever obstacles exist so ink flows around walls cleanly
+        // Route through the boundary-respecting divergent-Poisson solver whenever obstacles exist so ink flows around them cleanly
         const effectiveMode = this.solidCount > 0 ? 'physics' : mode;
 
         if (effectiveMode === 'physics') {
-          this.submitRegionPhysicsDrop({ x: op.x, y: op.y, radius, thickness, pigment, surfactant });
+          this.submitPhysicsDrop({ x: op.x, y: op.y, radius, thickness, pigment, surfactant });
         } else {
           const meanH = await this.readLiveTotalInkVolume();
           const eff = computeEffectiveDropParams(
@@ -2529,10 +1705,8 @@ export class SimulationEngine {
           };
           this.dropSystem.submitAnalyticDrops([planned], this.grid, this.flowMap, this.config);
           if (pigment >= 0) {
-            if (pigment < MAX_PIGMENTS) this.occupiedInkSlots[pigment] = 1;
             this.uiPreviewInkVolume = meanH + eff.volume;
           }
-          this.uiPreviewOccupiedMask = null;
         }
         loggedOverride = {
           type: 'drop',
@@ -2571,7 +1745,7 @@ export class SimulationEngine {
 
         if (effectiveMode === 'physics') {
           for (const d of nominalDrops) {
-            this.submitRegionPhysicsDrop(d);
+            this.submitPhysicsDrop(d);
           }
         } else {
           let runningH = await this.readLiveTotalInkVolume();
@@ -2593,13 +1767,11 @@ export class SimulationEngine {
               surfactant: d.surfactant,
             });
             if (d.pigment >= 0) {
-              if (d.pigment < MAX_PIGMENTS) this.occupiedInkSlots[d.pigment] = 1;
               runningH += eff.volume;
             }
           }
           this.dropSystem.submitAnalyticDrops(attenuated, this.grid, this.flowMap, this.config);
           this.uiPreviewInkVolume = runningH;
-          this.uiPreviewOccupiedMask = null;
         }
         loggedOverride = {
           type: 'suminagashi',
@@ -2631,11 +1803,7 @@ export class SimulationEngine {
           this.flowMap.resetInkMaps(encoder, true, false);
           this.flowMap.encodeRefreshInkStats(encoder, this.config);
           this.gpu.device.queue.submit([encoder.finish()]);
-          this.occupiedInkSlots.fill(0);
           this.uiPreviewInkVolume = 0;
-          this.uiPreviewOccupiedMask = 0;
-          this.restoreSplatPaletteBackup(true);
-          this.emitNotice('');
         } else if (!hasObs) {
           initialMeanH = await this.readLiveTotalInkVolume();
         }
@@ -2656,7 +1824,7 @@ export class SimulationEngine {
             0,
           );
           for (const d of nominalStoneDrops) {
-            this.submitRegionPhysicsDrop(d);
+            this.submitPhysicsDrop(d);
           }
         } else {
           const stoneDrops = generateStoneDrops(
@@ -2677,12 +1845,10 @@ export class SimulationEngine {
             let nextVol = initialMeanH;
             for (const d of stoneDrops) {
               if (d.pigment >= 0) {
-                if (d.pigment < MAX_PIGMENTS) this.occupiedInkSlots[d.pigment] = 1;
                 nextVol += Math.PI * d.radius * d.radius * d.thickness;
               }
             }
             this.uiPreviewInkVolume = nextVol;
-            this.uiPreviewOccupiedMask = null;
           } else if (!clearFirst) {
             const encoder = this.gpu.device.createCommandEncoder({ label: 'op:stone-empty-stats' });
             this.flowMap.encodeRefreshInkStats(encoder, this.config);
@@ -2701,10 +1867,8 @@ export class SimulationEngine {
       }
 
       case 'set-palette': {
-        const prevPigments = clonePigments(this.config.pigments);
-        const prevDensities = prevPigments.map((p) => p.density);
+        const prevDensities = this.config.pigments.map((p) => p.density);
         this.config.pigments = clonePigments(op.pigments);
-        this.pruneSplatPaletteBackup(prevPigments, this.config.pigments);
         if (op.paperColor !== undefined) {
           this.config.paperColor = op.paperColor;
         }
@@ -2721,7 +1885,7 @@ export class SimulationEngine {
           this.gpu.device.queue.submit([encoder.finish()]);
         }
         if (record) {
-          this.recipeLog.push(structuredClone(op));
+          this.recipeLog.push(op);
         }
         this.emitConfig();
         return;
@@ -2733,44 +1897,27 @@ export class SimulationEngine {
         this.flowMap.resetInkMaps(encoder, true, false);
         this.flowMap.encodeRefreshInkStats(encoder, this.config);
         this.gpu.device.queue.submit([encoder.finish()]);
-        this.occupiedInkSlots.fill(0);
         this.uiPreviewInkVolume = 0;
-        this.uiPreviewOccupiedMask = 0;
         this.autoPigmentCursor = 0;
-        this.restoreSplatPaletteBackup(true);
-        this.emitNotice('');
         break;
       }
 
-      case 'set-obstacle': {
-        this.submitPaintObstacleDispatch(op);
-        if (op.project === false) {
-          this.pendingObstacleFinalize = true;
-        } else {
-          this.finalizeObstacleUnlocked();
-        }
+      case 'add-obstacle': {
+        const norm = normalizeObstacle(op.obstacle);
+        this.applyObstaclesUnlocked([...this.obstacles, norm]);
+        loggedOverride = { type: 'add-obstacle', obstacle: norm };
+        break;
+      }
+
+      case 'set-obstacles': {
+        const normList = cloneObstacles(op.obstacles);
+        this.applyObstaclesUnlocked(normList);
+        loggedOverride = { type: 'set-obstacles', obstacles: normList };
         break;
       }
 
       case 'clear-obstacles': {
-        this.pendingObstacleFinalize = false;
-        this.solidCpu.fill(0);
-        this.solidCount = 0;
-        {
-          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:clear-obstacles' });
-          this.grid.solid.clear(encoder);
-          this.gpu.device.queue.submit([encoder.finish()]);
-        }
-        this.syncRegionsSync(false);
-        {
-          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:clear-project' });
-          this.solver.markSolidDirty();
-          this.encodeBoundaryAndProject(encoder);
-          this.flowMap.resetVelocityWindow(encoder, this.grid);
-          this.flowMap.resetInkMaps(encoder, true, false);
-          this.pendingVelWindowReset = false;
-          this.gpu.device.queue.submit([encoder.finish()]);
-        }
+        this.applyObstaclesUnlocked([]);
         break;
       }
 
@@ -2807,15 +1954,7 @@ export class SimulationEngine {
     }
 
     if (record) {
-      if (op.type === 'step') {
-        this.recordStep(Math.floor(op.count), op.dt ?? this.config.dt);
-      } else {
-        const logged = structuredClone(loggedOverride ?? op);
-        if ((logged.type === 'stir' || logged.type === 'set-obstacle') && logged.project === true) {
-          delete logged.project;
-        }
-        this.recipeLog.push(logged);
-      }
+      this.recipeLog.recordAppliedOp(op, loggedOverride, this.config.dt);
     }
     this.markStateDirty();
   }
@@ -2834,11 +1973,8 @@ export class SimulationEngine {
         const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
         const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
         await this.applyOpUnlocked(op, true, preserveBuoyancy, preservePalette);
-        explicitBuoyancy = this.nextExplicitBuoyancy(explicitBuoyancy, op);
-        explicitPalette = this.nextExplicitPalette(explicitPalette, op);
-      }
-      if (this.pendingObstacleFinalize) {
-        this.finalizeObstacleUnlocked();
+        explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
+        explicitPalette = nextExplicitPalette(explicitPalette, op);
       }
       await this.gpu.device.queue.onSubmittedWorkDone();
       return this.getMetricsUnlocked();
@@ -2878,6 +2014,11 @@ export class SimulationEngine {
   }
 
   async capturePNG(opts: { viewMode?: ViewMode; tiled?: boolean; size?: number } = {}): Promise<string> {
+    if (opts.viewMode !== undefined && !isValidViewMode(opts.viewMode)) {
+      throw new Error(
+        `Invalid viewMode "${String(opts.viewMode)}". Expected one of: ${VALID_VIEW_MODES.join(', ')}`,
+      );
+    }
     return this.runExclusive(() =>
       this.renderer.capturePNG(
         this.grid,
@@ -2908,7 +2049,6 @@ export class SimulationEngine {
       this.flowMap.readMapStats(this.config),
     ]);
     this.uiPreviewInkVolume = mapStats.totalInkVolume;
-    this.uiPreviewOccupiedMask = mapStats.occupiedMask;
     return {
       step: snapStep,
       simTime: snapTime,

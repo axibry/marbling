@@ -1,0 +1,491 @@
+import {
+  OBSTACLE_ASPECT_MAX,
+  OBSTACLE_ASPECT_MIN,
+  OBSTACLE_RADIUS_MAX,
+  OBSTACLE_RADIUS_MIN,
+} from './obstacles';
+import {
+  DEFAULT_SIM_CONFIG,
+  MAX_LFM_WINDOW,
+  MAX_OBSTACLES,
+  MAX_PIGMENTS,
+  VALID_ADVECTION_MODES,
+  VALID_BOUNDARY_MODES,
+  VALID_DROP_MODES,
+  VALID_INK_RES,
+  VALID_OBSTACLE_SHAPES,
+  VALID_OPTICAL_MODES,
+  VALID_PRESETS,
+  VALID_SIM_RES,
+  VALID_VIEW_MODES,
+  VALID_WALL_SLIP_MODES,
+  isValidAdvectionMode,
+  isValidBoundaryMode,
+  isValidDropMode,
+  isValidHexColor,
+  isValidInkRes,
+  isValidObstacleShape,
+  isValidOpticalMode,
+  isValidPreset,
+  isValidSimRes,
+  isValidViewMode,
+  isValidWallSlipMode,
+  type PigmentSpec,
+  type RecipeOp,
+  type SimConfig,
+} from './types';
+
+export const KNOWN_CONFIG_KEYS = new Set<string>(Object.keys(DEFAULT_SIM_CONFIG));
+
+export function assertFiniteNumber(val: unknown, name: string): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new Error(`Invalid ${name} "${String(val)}". Expected a finite number.`);
+  }
+  return val;
+}
+
+export function validatePigmentsArray(pigments: unknown, label = 'pigments'): void {
+  if (!Array.isArray(pigments) || pigments.length !== MAX_PIGMENTS) {
+    throw new Error(`Invalid ${label}. Expected an array of ${MAX_PIGMENTS} PigmentSpec entries.`);
+  }
+  for (let i = 0; i < pigments.length; i++) {
+    const p = pigments[i] as Partial<PigmentSpec> | null;
+    if (!p || typeof p !== 'object') {
+      throw new Error(`Invalid ${label}[${i}]. Expected a PigmentSpec object.`);
+    }
+    if (!isValidHexColor(p.color)) {
+      throw new Error(`Invalid ${label}[${i}].color "${String(p.color)}". Expected a 3- or 6-digit hex color string.`);
+    }
+    const op = assertFiniteNumber(p.opacity, `${label}[${i}].opacity`);
+    if (op < 0 || op > 1) {
+      throw new Error(`Invalid ${label}[${i}].opacity "${op}". Expected a number in [0, 1].`);
+    }
+    assertFiniteNumber(p.density, `${label}[${i}].density`);
+    const visc = assertFiniteNumber(p.viscosity, `${label}[${i}].viscosity`);
+    if (visc < 0) {
+      throw new Error(`Invalid ${label}[${i}].viscosity "${visc}". Expected a non-negative number.`);
+    }
+    const surf = assertFiniteNumber(p.surfactant, `${label}[${i}].surfactant`);
+    if (surf < 0) {
+      throw new Error(`Invalid ${label}[${i}].surfactant "${surf}". Expected a non-negative number.`);
+    }
+  }
+}
+
+export function validateObstacle(obs: unknown, label: string): void {
+  if (!obs || typeof obs !== 'object' || Array.isArray(obs)) {
+    throw new Error(`Invalid ${label}: expected an obstacle object.`);
+  }
+  const o = obs as Record<string, unknown>;
+  if (!isValidObstacleShape(o.shape)) {
+    throw new Error(
+      `Invalid ${label}.shape "${String(o.shape)}". Expected one of: ${VALID_OBSTACLE_SHAPES.join(', ')}`,
+    );
+  }
+  assertFiniteNumber(o.x, `${label}.x`);
+  assertFiniteNumber(o.y, `${label}.y`);
+  const r = assertFiniteNumber(o.radius, `${label}.radius`);
+  if (r < OBSTACLE_RADIUS_MIN || r > OBSTACLE_RADIUS_MAX) {
+    throw new Error(
+      `Invalid ${label}.radius "${r}". Expected a number in [${OBSTACLE_RADIUS_MIN}, ${OBSTACLE_RADIUS_MAX}].`,
+    );
+  }
+  if (o.aspect !== undefined) {
+    const a = assertFiniteNumber(o.aspect, `${label}.aspect`);
+    if (a < OBSTACLE_ASPECT_MIN || a > OBSTACLE_ASPECT_MAX) {
+      throw new Error(
+        `Invalid ${label}.aspect "${a}". Expected a number in [${OBSTACLE_ASPECT_MIN}, ${OBSTACLE_ASPECT_MAX}].`,
+      );
+    }
+  }
+  if (o.angle !== undefined) {
+    assertFiniteNumber(o.angle, `${label}.angle`);
+  }
+}
+
+export function validateConfigPatch(patch: Partial<SimConfig>): void {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new Error('Config patch must be a plain object.');
+  }
+  const raw = patch as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!KNOWN_CONFIG_KEYS.has(key)) {
+      throw new Error(`Unknown config key "${key}".`);
+    }
+    if (raw[key] === undefined) {
+      throw new Error(`Invalid ${key} "undefined". Omit keys instead of passing undefined.`);
+    }
+  }
+  if ('simRes' in raw && !isValidSimRes(patch.simRes)) {
+    throw new Error(
+      `Invalid simRes "${String(patch.simRes)}". Expected one of: ${VALID_SIM_RES.join(', ')}`,
+    );
+  }
+  if ('inkRes' in raw && !isValidInkRes(patch.inkRes)) {
+    throw new Error(
+      `Invalid inkRes "${String(patch.inkRes)}". Expected one of: ${VALID_INK_RES.join(', ')}`,
+    );
+  }
+  if ('advectionMode' in raw && !isValidAdvectionMode(patch.advectionMode)) {
+    throw new Error(
+      `Invalid advectionMode "${String(patch.advectionMode)}". Expected one of: ${VALID_ADVECTION_MODES.join(', ')}`,
+    );
+  }
+  if (
+    'lfmWindow' in raw &&
+    (!Number.isInteger(patch.lfmWindow) ||
+      (patch.lfmWindow as number) < 1 ||
+      (patch.lfmWindow as number) > MAX_LFM_WINDOW)
+  ) {
+    throw new Error(
+      `Invalid lfmWindow "${String(patch.lfmWindow)}". Expected an integer in [1, ${MAX_LFM_WINDOW}].`,
+    );
+  }
+  if (
+    'reinitThreshold' in raw &&
+    (typeof patch.reinitThreshold !== 'number' ||
+      !Number.isFinite(patch.reinitThreshold) ||
+      patch.reinitThreshold <= 0)
+  ) {
+    throw new Error(
+      `Invalid reinitThreshold "${String(patch.reinitThreshold)}". Expected a positive finite number.`,
+    );
+  }
+  if ('localReinit' in raw && typeof patch.localReinit !== 'boolean') {
+    throw new Error(`Invalid localReinit "${String(patch.localReinit)}". Expected a boolean.`);
+  }
+  if ('buoyancy' in raw && (typeof patch.buoyancy !== 'number' || !Number.isFinite(patch.buoyancy))) {
+    throw new Error(`Invalid buoyancy "${String(patch.buoyancy)}". Expected a finite number.`);
+  }
+  if ('preset' in raw && !isValidPreset(patch.preset)) {
+    throw new Error(
+      `Invalid preset "${String(patch.preset)}". Expected one of: ${VALID_PRESETS.join(', ')}`,
+    );
+  }
+  if ('bcX' in raw && !isValidBoundaryMode(patch.bcX)) {
+    throw new Error(
+      `Invalid bcX "${String(patch.bcX)}". Expected one of: ${VALID_BOUNDARY_MODES.join(', ')}`,
+    );
+  }
+  if ('bcY' in raw && !isValidBoundaryMode(patch.bcY)) {
+    throw new Error(
+      `Invalid bcY "${String(patch.bcY)}". Expected one of: ${VALID_BOUNDARY_MODES.join(', ')}`,
+    );
+  }
+  if ('wallSlip' in raw && !isValidWallSlipMode(patch.wallSlip)) {
+    throw new Error(
+      `Invalid wallSlip "${String(patch.wallSlip)}". Expected one of: ${VALID_WALL_SLIP_MODES.join(', ')}`,
+    );
+  }
+  if ('viewMode' in raw && !isValidViewMode(patch.viewMode)) {
+    throw new Error(
+      `Invalid viewMode "${String(patch.viewMode)}". Expected one of: ${VALID_VIEW_MODES.join(', ')}`,
+    );
+  }
+  if ('opticalMode' in raw && !isValidOpticalMode(patch.opticalMode)) {
+    throw new Error(
+      `Invalid opticalMode "${String(patch.opticalMode)}". Expected one of: ${VALID_OPTICAL_MODES.join(', ')}`,
+    );
+  }
+  if ('dropMode' in raw && !isValidDropMode(patch.dropMode)) {
+    throw new Error(
+      `Invalid dropMode "${String(patch.dropMode)}". Expected one of: ${VALID_DROP_MODES.join(', ')}`,
+    );
+  }
+  if ('dt' in raw && (typeof patch.dt !== 'number' || !Number.isFinite(patch.dt) || patch.dt <= 0)) {
+    throw new Error(`Invalid dt "${String(patch.dt)}". Expected a positive finite number.`);
+  }
+  if ('damping' in raw && (typeof patch.damping !== 'number' || !Number.isFinite(patch.damping) || patch.damping < 0)) {
+    throw new Error(`Invalid damping "${String(patch.damping)}". Expected a non-negative finite number.`);
+  }
+  if (
+    'viscosity' in raw &&
+    (typeof patch.viscosity !== 'number' || !Number.isFinite(patch.viscosity) || patch.viscosity < 0)
+  ) {
+    throw new Error(`Invalid viscosity "${String(patch.viscosity)}". Expected a non-negative finite number.`);
+  }
+  if ('inflowSpeed' in raw && (typeof patch.inflowSpeed !== 'number' || !Number.isFinite(patch.inflowSpeed))) {
+    throw new Error(`Invalid inflowSpeed "${String(patch.inflowSpeed)}". Expected a finite number.`);
+  }
+  if ('mgpcgIters' in raw && (!Number.isInteger(patch.mgpcgIters) || (patch.mgpcgIters as number) < 0)) {
+    throw new Error(`Invalid mgpcgIters "${String(patch.mgpcgIters)}". Expected a non-negative integer.`);
+  }
+  if ('mgPreSmooth' in raw && (!Number.isInteger(patch.mgPreSmooth) || (patch.mgPreSmooth as number) < 1)) {
+    throw new Error(`Invalid mgPreSmooth "${String(patch.mgPreSmooth)}". Expected an integer >= 1.`);
+  }
+  if ('mgPostSmooth' in raw && (!Number.isInteger(patch.mgPostSmooth) || (patch.mgPostSmooth as number) < 1)) {
+    throw new Error(`Invalid mgPostSmooth "${String(patch.mgPostSmooth)}". Expected an integer >= 1.`);
+  }
+  if ('mgCoarseIters' in raw && (!Number.isInteger(patch.mgCoarseIters) || (patch.mgCoarseIters as number) < 2)) {
+    throw new Error(`Invalid mgCoarseIters "${String(patch.mgCoarseIters)}". Expected an integer >= 2.`);
+  }
+  if ('seed' in raw && (typeof patch.seed !== 'number' || !Number.isFinite(patch.seed))) {
+    throw new Error(`Invalid seed "${String(patch.seed)}". Expected a finite number.`);
+  }
+  if (
+    'brushRadius' in raw &&
+    (typeof patch.brushRadius !== 'number' || !Number.isFinite(patch.brushRadius) || patch.brushRadius <= 0)
+  ) {
+    throw new Error(`Invalid brushRadius "${String(patch.brushRadius)}". Expected a positive finite number.`);
+  }
+  if (
+    'stirStrength' in raw &&
+    (typeof patch.stirStrength !== 'number' || !Number.isFinite(patch.stirStrength) || patch.stirStrength < 0)
+  ) {
+    throw new Error(`Invalid stirStrength "${String(patch.stirStrength)}". Expected a non-negative finite number.`);
+  }
+  if ('obstacleShape' in raw && !isValidObstacleShape(patch.obstacleShape)) {
+    throw new Error(
+      `Invalid obstacleShape "${String(patch.obstacleShape)}". Expected one of: ${VALID_OBSTACLE_SHAPES.join(', ')}`,
+    );
+  }
+  if (
+    'obstacleAngle' in raw &&
+    (typeof patch.obstacleAngle !== 'number' || !Number.isFinite(patch.obstacleAngle))
+  ) {
+    throw new Error(`Invalid obstacleAngle "${String(patch.obstacleAngle)}". Expected a finite number.`);
+  }
+  if (
+    'viewGain' in raw &&
+    (typeof patch.viewGain !== 'number' || !Number.isFinite(patch.viewGain) || patch.viewGain <= 0)
+  ) {
+    throw new Error(`Invalid viewGain "${String(patch.viewGain)}". Expected a positive finite number.`);
+  }
+  if ('tiledPreview' in raw && typeof patch.tiledPreview !== 'boolean') {
+    throw new Error(`Invalid tiledPreview "${String(patch.tiledPreview)}". Expected a boolean.`);
+  }
+  if ('paperColor' in raw && !isValidHexColor(patch.paperColor)) {
+    throw new Error(`Invalid paperColor "${String(patch.paperColor)}". Expected a 3- or 6-digit hex color string.`);
+  }
+  if (
+    'numColors' in raw &&
+    (!Number.isInteger(patch.numColors) || (patch.numColors as number) < 1 || (patch.numColors as number) > MAX_PIGMENTS)
+  ) {
+    throw new Error(`Invalid numColors "${String(patch.numColors)}". Expected an integer in [1, ${MAX_PIGMENTS}].`);
+  }
+  if (
+    'activePigment' in raw &&
+    (!Number.isInteger(patch.activePigment) ||
+      (patch.activePigment as number) < -1 ||
+      (patch.activePigment as number) >= MAX_PIGMENTS)
+  ) {
+    throw new Error(`Invalid activePigment "${String(patch.activePigment)}". Expected an integer in [-1, ${MAX_PIGMENTS - 1}].`);
+  }
+  if ('pigments' in raw) {
+    validatePigmentsArray(patch.pigments);
+  }
+  if (
+    'numDrops' in raw &&
+    (!Number.isInteger(patch.numDrops) || (patch.numDrops as number) < 1 || (patch.numDrops as number) > 512)
+  ) {
+    throw new Error(`Invalid numDrops "${String(patch.numDrops)}". Expected an integer in [1, 512].`);
+  }
+  if (
+    'dropRadius' in raw &&
+    (typeof patch.dropRadius !== 'number' ||
+      !Number.isFinite(patch.dropRadius) ||
+      patch.dropRadius <= 0 ||
+      patch.dropRadius > 0.45)
+  ) {
+    throw new Error(`Invalid dropRadius "${String(patch.dropRadius)}". Expected a number in (0, 0.45].`);
+  }
+  if (
+    'dropThickness' in raw &&
+    (typeof patch.dropThickness !== 'number' || !Number.isFinite(patch.dropThickness) || patch.dropThickness <= 0)
+  ) {
+    throw new Error(`Invalid dropThickness "${String(patch.dropThickness)}". Expected a positive finite number.`);
+  }
+  if (
+    'dropSurfactant' in raw &&
+    (typeof patch.dropSurfactant !== 'number' || !Number.isFinite(patch.dropSurfactant) || patch.dropSurfactant < 0)
+  ) {
+    throw new Error(`Invalid dropSurfactant "${String(patch.dropSurfactant)}". Expected a non-negative finite number.`);
+  }
+  if (
+    'surfacePressure' in raw &&
+    (typeof patch.surfacePressure !== 'number' || !Number.isFinite(patch.surfacePressure) || patch.surfacePressure < 0)
+  ) {
+    throw new Error(`Invalid surfacePressure "${String(patch.surfacePressure)}". Expected a non-negative finite number.`);
+  }
+  if (
+    'suminagashiRings' in raw &&
+    (!Number.isInteger(patch.suminagashiRings) ||
+      (patch.suminagashiRings as number) < 1 ||
+      (patch.suminagashiRings as number) > 32)
+  ) {
+    throw new Error(`Invalid suminagashiRings "${String(patch.suminagashiRings)}". Expected an integer in [1, 32].`);
+  }
+}
+
+export function validateRecipeOp(op: RecipeOp): void {
+  if (!op || typeof op !== 'object') {
+    throw new Error('Recipe op must be an object.');
+  }
+  switch (op.type) {
+    case 'stir': {
+      assertFiniteNumber(op.x0, 'stir.x0');
+      assertFiniteNumber(op.y0, 'stir.y0');
+      assertFiniteNumber(op.x1, 'stir.x1');
+      assertFiniteNumber(op.y1, 'stir.y1');
+      const r = assertFiniteNumber(op.radius, 'stir.radius');
+      if (r <= 0) throw new Error(`Invalid stir.radius "${r}". Expected a positive number.`);
+      assertFiniteNumber(op.strength, 'stir.strength');
+      if (op.project !== undefined && typeof op.project !== 'boolean') {
+        throw new Error(`Invalid stir.project "${String(op.project)}". Expected a boolean.`);
+      }
+      return;
+    }
+    case 'splat-dye': {
+      assertFiniteNumber(op.x, 'splat-dye.x');
+      assertFiniteNumber(op.y, 'splat-dye.y');
+      if (op.x1 !== undefined) assertFiniteNumber(op.x1, 'splat-dye.x1');
+      if (op.y1 !== undefined) assertFiniteNumber(op.y1, 'splat-dye.y1');
+      const r = assertFiniteNumber(op.radius, 'splat-dye.radius');
+      if (r <= 0) throw new Error(`Invalid splat-dye.radius "${r}". Expected a positive number.`);
+      if ('color' in op && (op as Record<string, unknown>).color !== undefined) {
+        throw new Error('Invalid splat-dye.color: splat-dye uses 8-pigment slot indices (pigment: 0..7), not raw RGB arrays.');
+      }
+      if (op.pigment !== undefined) {
+        if (!Number.isInteger(op.pigment) || op.pigment < 0 || op.pigment >= MAX_PIGMENTS) {
+          throw new Error(
+            `Invalid splat-dye.pigment "${String(op.pigment)}". Expected an integer in [0, ${MAX_PIGMENTS - 1}].`,
+          );
+        }
+      }
+      if (op.thickness !== undefined) {
+        const th = assertFiniteNumber(op.thickness, 'splat-dye.thickness');
+        if (th <= 0) throw new Error(`Invalid splat-dye.thickness "${th}". Expected a positive number.`);
+      }
+      return;
+    }
+    case 'drop': {
+      assertFiniteNumber(op.x, 'drop.x');
+      assertFiniteNumber(op.y, 'drop.y');
+      const r = assertFiniteNumber(op.radius, 'drop.radius');
+      if (r <= 0 || r > 0.45) throw new Error(`Invalid drop.radius "${r}". Expected a number in (0, 0.45].`);
+      if (!Number.isInteger(op.pigment) || op.pigment < -1 || op.pigment >= MAX_PIGMENTS) {
+        throw new Error(`Invalid drop.pigment "${String(op.pigment)}". Expected an integer in [-1, ${MAX_PIGMENTS - 1}].`);
+      }
+      if (op.thickness !== undefined) {
+        const th = assertFiniteNumber(op.thickness, 'drop.thickness');
+        if (th < 0) throw new Error(`Invalid drop.thickness "${th}". Expected a non-negative number.`);
+      }
+      if (op.surfactant !== undefined) {
+        const sf = assertFiniteNumber(op.surfactant, 'drop.surfactant');
+        if (sf < 0) throw new Error(`Invalid drop.surfactant "${sf}". Expected a non-negative number.`);
+      }
+      if (op.mode !== undefined && !isValidDropMode(op.mode)) {
+        throw new Error(`Invalid drop.mode "${String(op.mode)}". Expected one of: ${VALID_DROP_MODES.join(', ')}`);
+      }
+      return;
+    }
+    case 'suminagashi': {
+      assertFiniteNumber(op.x, 'suminagashi.x');
+      assertFiniteNumber(op.y, 'suminagashi.y');
+      const r = assertFiniteNumber(op.radius, 'suminagashi.radius');
+      if (r <= 0 || r > 0.45) throw new Error(`Invalid suminagashi.radius "${r}". Expected a number in (0, 0.45].`);
+      if (!Number.isInteger(op.rings) || op.rings < 1 || op.rings > 32) {
+        throw new Error(`Invalid suminagashi.rings "${String(op.rings)}". Expected an integer in [1, 32].`);
+      }
+      if (op.pigment !== undefined && (!Number.isInteger(op.pigment) || op.pigment < 0 || op.pigment >= MAX_PIGMENTS)) {
+        throw new Error(`Invalid suminagashi.pigment "${String(op.pigment)}". Expected an integer in [0, ${MAX_PIGMENTS - 1}].`);
+      }
+      if (op.thickness !== undefined) {
+        const th = assertFiniteNumber(op.thickness, 'suminagashi.thickness');
+        if (th <= 0) throw new Error(`Invalid suminagashi.thickness "${th}". Expected a positive number.`);
+      }
+      if (op.surfactant !== undefined) {
+        const sf = assertFiniteNumber(op.surfactant, 'suminagashi.surfactant');
+        if (sf < 0) throw new Error(`Invalid suminagashi.surfactant "${sf}". Expected a non-negative number.`);
+      }
+      if (op.clearSurfactant !== undefined) {
+        const csf = assertFiniteNumber(op.clearSurfactant, 'suminagashi.clearSurfactant');
+        if (csf < 0) throw new Error(`Invalid suminagashi.clearSurfactant "${csf}". Expected a non-negative number.`);
+      }
+      if (op.mode !== undefined && !isValidDropMode(op.mode)) {
+        throw new Error(`Invalid suminagashi.mode "${String(op.mode)}". Expected one of: ${VALID_DROP_MODES.join(', ')}`);
+      }
+      return;
+    }
+    case 'generate-stone': {
+      if (op.numDrops !== undefined && (!Number.isInteger(op.numDrops) || op.numDrops < 1 || op.numDrops > 512)) {
+        throw new Error(`Invalid generate-stone.numDrops "${String(op.numDrops)}". Expected an integer in [1, 512].`);
+      }
+      if (op.dropRadius !== undefined) {
+        const r = assertFiniteNumber(op.dropRadius, 'generate-stone.dropRadius');
+        if (r <= 0 || r > 0.45) throw new Error(`Invalid generate-stone.dropRadius "${r}".`);
+      }
+      if (op.dropThickness !== undefined) {
+        const th = assertFiniteNumber(op.dropThickness, 'generate-stone.dropThickness');
+        if (th <= 0) throw new Error(`Invalid generate-stone.dropThickness "${th}".`);
+      }
+      if (op.seed !== undefined) assertFiniteNumber(op.seed, 'generate-stone.seed');
+      if (op.clearFirst !== undefined && typeof op.clearFirst !== 'boolean') {
+        throw new Error(`Invalid generate-stone.clearFirst "${String(op.clearFirst)}". Expected a boolean.`);
+      }
+      return;
+    }
+    case 'set-palette': {
+      validatePigmentsArray(op.pigments, 'set-palette.pigments');
+      if (op.paperColor !== undefined && !isValidHexColor(op.paperColor)) {
+        throw new Error(`Invalid set-palette.paperColor "${String(op.paperColor)}". Expected a 3- or 6-digit hex string.`);
+      }
+      if (op.numColors !== undefined && (!Number.isInteger(op.numColors) || op.numColors < 1 || op.numColors > MAX_PIGMENTS)) {
+        throw new Error(`Invalid set-palette.numColors "${String(op.numColors)}". Expected an integer in [1, ${MAX_PIGMENTS}].`);
+      }
+      return;
+    }
+    case 'clear-ink':
+      return;
+    case 'add-obstacle': {
+      validateObstacle(op.obstacle, 'add-obstacle.obstacle');
+      return;
+    }
+    case 'set-obstacles': {
+      if (!Array.isArray(op.obstacles)) {
+        throw new Error('Invalid set-obstacles.obstacles: expected an array of ParametricObstacle entries.');
+      }
+      if (op.obstacles.length > MAX_OBSTACLES) {
+        throw new Error(
+          `Invalid set-obstacles.obstacles length (${op.obstacles.length}). Maximum allowed is ${MAX_OBSTACLES}.`,
+        );
+      }
+      for (let i = 0; i < op.obstacles.length; i++) {
+        validateObstacle(op.obstacles[i], `set-obstacles.obstacles[${i}]`);
+      }
+      return;
+    }
+    case 'clear-obstacles':
+      return;
+    case 'step': {
+      const c = assertFiniteNumber(op.count, 'step.count');
+      if (c < 0) throw new Error(`Invalid step count "${c}". Expected a non-negative finite number.`);
+      if (op.dt !== undefined) {
+        const dt = assertFiniteNumber(op.dt, 'step.dt');
+        if (dt <= 0) throw new Error(`Invalid step dt "${dt}". Expected a positive finite number.`);
+      }
+      return;
+    }
+    case 'config':
+      validateConfigPatch(op.patch);
+      return;
+    case 'preset':
+      if (!isValidPreset(op.name)) {
+        throw new Error(`Invalid preset "${String(op.name)}". Expected one of: ${VALID_PRESETS.join(', ')}`);
+      }
+      if (op.keepBoundaries !== undefined && typeof op.keepBoundaries !== 'boolean') {
+        throw new Error(`Invalid preset.keepBoundaries "${String(op.keepBoundaries)}". Expected a boolean.`);
+      }
+      if (op.keepBuoyancy !== undefined && typeof op.keepBuoyancy !== 'boolean') {
+        throw new Error(`Invalid preset.keepBuoyancy "${String(op.keepBuoyancy)}". Expected a boolean.`);
+      }
+      if (op.keepPalette !== undefined && typeof op.keepPalette !== 'boolean') {
+        throw new Error(`Invalid preset.keepPalette "${String(op.keepPalette)}". Expected a boolean.`);
+      }
+      return;
+    default: {
+      const badType = (op as { type?: unknown }).type;
+      throw new Error(`Unknown recipe op type: "${String(badType)}"`);
+    }
+  }
+}

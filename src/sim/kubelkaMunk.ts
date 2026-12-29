@@ -36,7 +36,7 @@ export function hexToLinearRgb(hex: string): [number, number, number] {
   return [srgbToLinear(r), srgbToLinear(g), srgbToLinear(b)];
 }
 
-export function rgbToHex(r: number, g: number, b: number): string {
+function rgbToHex(r: number, g: number, b: number): string {
   const toByte = (v: number) =>
     Math.max(0, Math.min(255, Math.round(v * 255)))
       .toString(16)
@@ -54,12 +54,10 @@ export function rgbToHex(r: number, g: number, b: number): string {
  * - opacity = 1: high hiding power (S = 24), saturating tightly to true color at thick coverage.
  */
 export function pigmentToKubelkaMunk(
-  spec: Pick<PigmentSpec, 'color' | 'rgb' | 'opacity'>,
+  spec: Pick<PigmentSpec, 'color' | 'opacity'>,
 ): PigmentOpticalConstants {
   const alpha = Math.max(0, Math.min(1, Number.isFinite(spec.opacity) ? spec.opacity : 0.65));
-  const [rr, gg, bb] = spec.rgb
-    ? [srgbToLinear(spec.rgb[0]), srgbToLinear(spec.rgb[1]), srgbToLinear(spec.rgb[2])]
-    : hexToLinearRgb(spec.color);
+  const [rr, gg, bb] = hexToLinearRgb(spec.color);
 
   // Calibrated scattering curve:
   // - alpha = 0: S = 0 (exact Beer-Lambert suminagashi glazing)

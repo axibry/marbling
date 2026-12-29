@@ -42,7 +42,7 @@ struct PhysicsDropParams {
   pigment: i32,
   numGroupsSim: u32,
   isClosed: u32,
-  targetRegion: u32,
+  pad0: u32,
   cx: f32,
   cy: f32,
   nominalRadius: f32,
@@ -92,7 +92,6 @@ struct Ink8 {
 @group(0) @binding(9) var<storage, read_write> dropNorm: DropNormState;
 @group(0) @binding(10) var<storage, read_write> partials: array<vec2<f32>>;
 @group(0) @binding(11) var<uniform> physParams: PhysicsDropParams;
-@group(0) @binding(12) var<storage, read> cellRegion: array<u32>;
 
 var<workgroup> wg_sumA: array<f32, 256>;
 var<workgroup> wg_sumB: array<f32, 256>;
@@ -493,7 +492,7 @@ fn apply_analytic_drops(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Kernel 2: Measure local thickness H around (cx, cy) and compute effective drop radius & thickness
 // from surface pressure Pi(H_eff) with H_eff = 0.7 * meanH + 0.3 * localH.
 // Single workgroup (256 threads) -> zero CPU-GPU readback stalls!
-// Bindings: 1 (ink_in), 8 (mapStats), 9 (dropNorm), 11 (physParams), 12 (cellRegion) (4 storage buffers)
+// Bindings: 1 (ink_in), 3 (solid), 8 (mapStats), 9 (dropNorm), 11 (physParams) (4 storage buffers)
 @compute @workgroup_size(16, 16)
 fn measure_local_thickness(@builtin(local_invocation_id) lid: vec3<u32>) {
   let lidx = lid.y * 16u + lid.x;
@@ -514,7 +513,7 @@ fn measure_local_thickness(@builtin(local_invocation_id) lid: vec3<u32>) {
     let sp = clamp_or_wrap(vec2<f32>(physParams.cx + u * rad, physParams.cy + v * rad), perX, perY);
     let sx = min(u32(floor(sp.x * simNf)), simN - 1u);
     let sy = min(u32(floor(sp.y * simNf)), simN - 1u);
-    if (physParams.targetRegion != 0u && cellRegion[idx_cell(sx, sy, simN)] == physParams.targetRegion) {
+    if (solid[idx_cell(sx, sy, simN)] <= 0.5) {
       let ix = min(u32(floor(sp.x * mf)), m - 1u);
       let iy = min(u32(floor(sp.y * mf)), m - 1u);
       let ink = read_ink_in(idx_cell(ix, iy, m));
@@ -564,9 +563,8 @@ fn measure_local_thickness(@builtin(local_invocation_id) lid: vec3<u32>) {
   }
 }
 
-// Kernel 3: Stamp smooth Gaussian source profile on simRes fluid cells in the drop's connected region
-// & reduce sumRaw + regionFluidCount so sealed chambers stay strictly balanced and decoupled.
-// Bindings: 3 (solid), 4 (dropField), 9 (dropNorm), 10 (partials), 11 (physParams), 12 (cellRegion) (5 storage buffers)
+// Kernel 3: Stamp smooth Gaussian source profile on simRes fluid cells & reduce sumRaw + fluidCount.
+// Bindings: 3 (solid), 4 (dropField), 9 (dropNorm), 10 (partials), 11 (physParams) (4 storage buffers)
 @compute @workgroup_size(8, 8)
 fn stamp_drop_source(
   @builtin(global_invocation_id) gid: vec3<u32>,
@@ -582,8 +580,7 @@ fn stamp_drop_source(
   var fl = 0.0;
   if (i < n && j < n) {
     let cid = idx_cell(i, j, n);
-    let inRegion = solid[cid] <= 0.5 && physParams.targetRegion != 0u && cellRegion[cid] == physParams.targetRegion;
-    if (inRegion) {
+    if (solid[cid] <= 0.5) {
       fl = 1.0;
       let nf = f32(n);
       let x = (f32(i) + 0.5) / nf;
@@ -616,7 +613,7 @@ fn stamp_drop_source(
   }
 }
 
-// Kernel 4: Finalize discrete normalization, exact per-region closed-domain contraction cUniform, tauTotal & hSrc.
+// Kernel 4: Finalize discrete normalization, exact closed-domain contraction cUniform, tauTotal & hSrc.
 // Bindings: 9 (dropNorm), 10 (partials), 11 (physParams) (2 storage buffers)
 @compute @workgroup_size(256)
 fn finalize_drop_norm(@builtin(local_invocation_id) lid: vec3<u32>) {
@@ -652,12 +649,12 @@ fn finalize_drop_norm(@builtin(local_invocation_id) lid: vec3<u32>) {
     let totalFl = wg_sumB[0];
     let fluidFrac = max(totalFl / max(totalCells, 1.0), 1e-7);
 
-    let hasSupport = physParams.targetRegion != 0u && totalW >= 0.05 && totalFl > 0.5;
+    let hasSupport = totalW >= 0.05 && totalFl > 0.5;
     dropNorm.invSumRaw = select(0.0, totalCells / totalW, hasSupport);
     let isClosed = physParams.isClosed != 0u;
     dropNorm.cUniform = select(0.0, totalCells / max(totalFl, 1.0), isClosed && hasSupport);
 
-    // Exact area expansion time tau so drop reaches effArea while the drop's connected region contracts by (1 - effArea/fluidFrac)
+    // Exact area expansion time tau so drop reaches effArea while the fluid domain contracts by (1 - effArea/fluidFrac)
     let effA = min(dropNorm.effArea, fluidFrac * 0.55);
     let tau = select(effA, -fluidFrac * log(max(1.0 - effA / fluidFrac, 0.2)), isClosed);
     let vol = dropNorm.hSrc; // stored nominal pipette volume pi * r0^2 * h0 in pass 1
@@ -667,8 +664,8 @@ fn finalize_drop_norm(@builtin(local_invocation_id) lid: vec3<u32>) {
 }
 
 // Kernel 5: Normalize dropField.x to unit integral and write exact zero-mean Poisson RHS (s_1 - c_1) / N
-// strictly inside targetRegion (zero RHS in solid cells and all other disconnected chambers).
-// Bindings: 3 (solid), 4 (dropField), 5 (rhsOrP = grid.rhs), 9 (dropNorm), 11 (physParams), 12 (cellRegion) (5 storage buffers)
+// across fluid cells (zero RHS in solid obstacle cells).
+// Bindings: 3 (solid), 4 (dropField), 5 (rhsOrP = grid.rhs), 9 (dropNorm), 11 (physParams) (4 storage buffers)
 @compute @workgroup_size(8, 8)
 fn normalize_drop_rhs(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n = physParams.simRes;
@@ -677,8 +674,7 @@ fn normalize_drop_rhs(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= n || j >= n) { return; }
 
   let cid = idx_cell(i, j, n);
-  let inRegion = solid[cid] <= 0.5 && physParams.targetRegion != 0u && cellRegion[cid] == physParams.targetRegion;
-  if (!inRegion) {
+  if (solid[cid] > 0.5) {
     dropField[cid] = vec2<f32>(0.0, 0.0);
     rhsOrP[cid] = 0.0;
     return;
@@ -905,11 +901,10 @@ fn sample_drop_field(pos: vec2<f32>) -> vec2<f32> {
   let id01 = idx_cell(ix0, iy1, n);
   let id11 = idx_cell(ix1, iy1, n);
 
-  let tr = physParams.targetRegion;
-  let w00 = select((1.0 - tx) * (1.0 - ty), 0.0, solid[id00] > 0.5 || cellRegion[id00] != tr);
-  let w10 = select(tx * (1.0 - ty), 0.0, solid[id10] > 0.5 || cellRegion[id10] != tr);
-  let w01 = select((1.0 - tx) * ty, 0.0, solid[id01] > 0.5 || cellRegion[id01] != tr);
-  let w11 = select(tx * ty, 0.0, solid[id11] > 0.5 || cellRegion[id11] != tr);
+  let w00 = select((1.0 - tx) * (1.0 - ty), 0.0, solid[id00] > 0.5);
+  let w10 = select(tx * (1.0 - ty), 0.0, solid[id10] > 0.5);
+  let w01 = select((1.0 - tx) * ty, 0.0, solid[id01] > 0.5);
+  let w11 = select(tx * ty, 0.0, solid[id11] > 0.5);
   let wSum = w00 + w10 + w01 + w11;
   if (wSum <= 1e-6) {
     return vec2<f32>(0.0, 0.0);
@@ -921,7 +916,7 @@ fn sample_drop_field(pos: vec2<f32>) -> vec2<f32> {
 // Integrates dh/dt + (div u_drop) h = s_1 * h_src over [0, tauTotal] in 16 RK4 substeps,
 // sampling ink_in ONCE via clamped Catmull-Rom so existing rings stay sharp, contract visibly,
 // deepen saturation via F_old = exp(-integral div dt), and conserve total pigment volume < 1%.
-// Bindings: 1 (ink_in), 2 (ink_out), 3 (solid), 4 (dropField), 6 (u_drop), 7 (v_drop), 9 (dropNorm), 11 (physParams), 12 (cellRegion) (8 storage buffers)
+// Bindings: 1 (ink_in), 2 (ink_out), 3 (solid), 4 (dropField), 6 (u_drop), 7 (v_drop), 9 (dropNorm), 11 (physParams) (7 storage buffers)
 @compute @workgroup_size(8, 8)
 fn apply_physics_drop(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = physParams.inkRes;
@@ -938,10 +933,7 @@ fn apply_physics_drop(@builtin(global_invocation_id) gid: vec3<u32>) {
   let perX = bcX == 0u;
   let perY = bcY == 0u;
 
-  let sx = min(u32(floor(origPos.x * f32(simN))), simN - 1u);
-  let sy = min(u32(floor(origPos.y * f32(simN))), simN - 1u);
-  let inTargetRegion = physParams.targetRegion != 0u && cellRegion[idx_cell(sx, sy, simN)] == physParams.targetRegion;
-  if (!inTargetRegion || is_solid_tray(origPos.x, origPos.y, simN, bcX, bcY) || dropNorm.tauTotal <= 1e-9) {
+  if (is_solid_tray(origPos.x, origPos.y, simN, bcX, bcY) || dropNorm.tauTotal <= 1e-9) {
     write_ink_out(cid, read_ink_in(cid));
     return;
   }

@@ -188,7 +188,6 @@ export class DropSystem {
       thickness: number;
       pigment: number;
       surfactant: number;
-      targetRegion: number;
       isClosed: boolean;
     },
     grid: MacGrid,
@@ -196,8 +195,6 @@ export class DropSystem {
     flowMap: FlowMapSystem,
     cfg: SimConfig,
   ): void {
-    if (drop.targetRegion === 0) return;
-
     const n = grid.n;
     const m = flowMap.inkRes;
     const groupsX = Math.ceil(n / 8);
@@ -211,7 +208,7 @@ export class DropSystem {
     this.physI32[4] = drop.pigment;
     this.physU32[5] = numGroups;
     this.physU32[6] = drop.isClosed ? 1 : 0;
-    this.physU32[7] = drop.targetRegion >>> 0;
+    this.physU32[7] = 0;
     this.physF32[8] = drop.x;
     this.physF32[9] = drop.y;
     this.physF32[10] = Math.max(1e-4, drop.radius);
@@ -228,7 +225,7 @@ export class DropSystem {
     // Preserve fluid pressure grid.p across the temporary drop potential solve
     this.savedP.copyFrom(encoder, grid.p);
 
-    // 1. Measure local thickness & build normalized per-region zero-mean Poisson RHS
+    // 1. Measure local thickness & build normalized zero-mean Poisson RHS
     {
       const pass = encoder.beginComputePass({ label: 'drops:physics-rhs' });
       this.kernels.measure_local_thickness.dispatch2D(
@@ -237,7 +234,7 @@ export class DropSystem {
           null,
           flowMap.dye.read,
           null,
-          null,
+          grid.solid,
           null,
           null,
           null,
@@ -246,7 +243,6 @@ export class DropSystem {
           this.dropNorm,
           null,
           this.physUniform,
-          grid.cellRegion,
         ],
         16,
         16,
@@ -268,7 +264,6 @@ export class DropSystem {
           this.dropNorm,
           this.partials,
           this.physUniform,
-          grid.cellRegion,
         ],
         n,
         n,
@@ -307,7 +302,6 @@ export class DropSystem {
           this.dropNorm,
           null,
           this.physUniform,
-          grid.cellRegion,
         ],
         n,
         n,
@@ -374,7 +368,6 @@ export class DropSystem {
           this.dropNorm,
           null,
           this.physUniform,
-          grid.cellRegion,
         ],
         m,
         m,

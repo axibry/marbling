@@ -831,7 +831,10 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
         maxPDiff = Math.max(maxPDiff, Math.abs(pBefore[i] - pAfter[i]));
       }
 
-      await window.__marbling!.applyOp({ type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.2, solid: true });
+      await window.__marbling!.applyOp({
+        type: 'add-obstacle',
+        obstacle: { shape: 'circle', x: 0.5, y: 0.5, radius: 0.2 },
+      });
       const volPreObsDrop = (await window.__marbling!.getMetrics()).totalInkVolume;
       await window.__marbling!.applyOp({
         type: 'drop',
@@ -853,7 +856,7 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
         { type: 'preset', name: 'swirl', keepBoundaries: true },
         { type: 'clear-ink' },
       ]);
-      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.3, y: 0.3, radius: 0.25, color: [0.9, 0.2, 0.2] });
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.3, y: 0.3, radius: 0.25, pigment: 3 });
       await window.__marbling!.getMetrics(); // simulates interactive 4 Hz diagnostics poll
       await window.__marbling!.applyOp({
         type: 'drop',
@@ -910,11 +913,11 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
     expect(res.maxReplayDiff).toBeLessThan(1e-5);
   });
 
-  it('handles divided-tray and closed-box physics drops, preserves physics in refreshColors, protects live palette in splat-dye, keeps getMetrics pure for analytic replay, and conserves volume for analytic drops near obstacles', async () => {
+  it('enforces parametric obstacle topology & BC pruning, conserves volume for physics & analytic drops around obstacles, preserves physics in refreshColors, protects live palette in splat-dye, and keeps getMetrics pure for analytic replay', async () => {
     const res = await page.evaluate(async () => {
       const expectedDropVol = (r: number, h: number) => Math.PI * r * r * h;
 
-      // 1a. Full-height dividing wall: physics drop on left balances strictly inside left chamber & leaves right chamber untouched
+      // 1a. Rejects dividing walls under walled/walled and prunes periodic-only walls when switching to inflow
       await window.__marbling!.runRecipe([
         {
           type: 'config',
@@ -929,79 +932,56 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
         },
         { type: 'preset', name: 'stone', keepBoundaries: true },
         { type: 'clear-ink' },
-        { type: 'set-obstacle', x: 0.5, y: 0.0, x1: 0.5, y1: 1.0, radius: 0.045, solid: true },
-        // Reference drop in right chamber
-        { type: 'drop', x: 0.75, y: 0.5, radius: 0.06, thickness: 0.8, pigment: 1, mode: 'physics' },
       ]);
-      const rightBeforeWallDrop = await window.__marbling!.readField('thickness', {
-        x: 78,
-        y: 0,
-        width: 50,
-        height: 128,
-      });
-      const volBeforeLeftDrop = (await window.__marbling!.getMetrics()).totalInkVolume;
-      await window.__marbling!.applyOp({
-        type: 'drop',
-        x: 0.25,
-        y: 0.4,
-        radius: 0.065,
-        thickness: 0.6,
-        pigment: 0,
-        mode: 'physics',
-      });
-      const wallDropMetrics = await window.__marbling!.getMetrics();
-      const rightAfterWallDrop = await window.__marbling!.readField('thickness', {
-        x: 78,
-        y: 0,
-        width: 50,
-        height: 128,
-      });
-      let maxRightChamberDiff = 0;
-      for (let i = 0; i < rightBeforeWallDrop.length; i++) {
-        maxRightChamberDiff = Math.max(maxRightChamberDiff, Math.abs(rightBeforeWallDrop[i] - rightAfterWallDrop[i]));
+      let rejectedDividingWall = false;
+      try {
+        await window.__marbling!.applyOp({
+          type: 'set-obstacles',
+          obstacles: [
+            { shape: 'ellipse', x: 0.5, y: 0.25, radius: 0.25, aspect: 0.2, angle: Math.PI / 2 },
+            { shape: 'ellipse', x: 0.5, y: 0.75, radius: 0.25, aspect: 0.2, angle: Math.PI / 2 },
+          ],
+        });
+      } catch {
+        rejectedDividingWall = true;
       }
-      const wallLeftVolAdded = wallDropMetrics.totalInkVolume - volBeforeLeftDrop;
-      const wallLeftVolExpected = expectedDropVol(0.065, 0.6);
 
-      // 1b. Closed interior box: physics drop inside box balances strictly inside box & leaves outer region untouched
-      await window.__marbling!.runRecipe([
-        { type: 'clear-obstacles' },
-        { type: 'clear-ink' },
-        { type: 'set-obstacle', x: 0.3, y: 0.3, x1: 0.7, y1: 0.3, radius: 0.035, solid: true, project: false },
-        { type: 'set-obstacle', x: 0.3, y: 0.7, x1: 0.7, y1: 0.7, radius: 0.035, solid: true, project: false },
-        { type: 'set-obstacle', x: 0.3, y: 0.3, x1: 0.3, y1: 0.7, radius: 0.035, solid: true, project: false },
-        { type: 'set-obstacle', x: 0.7, y: 0.3, x1: 0.7, y1: 0.7, radius: 0.035, solid: true },
-        { type: 'drop', x: 0.14, y: 0.5, radius: 0.055, thickness: 0.7, pigment: 2, mode: 'physics' },
-      ]);
-      const outerBeforeBoxDrop = await window.__marbling!.readField('thickness', {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 128,
-      });
-      const volBeforeBoxDrop = (await window.__marbling!.getMetrics()).totalInkVolume;
+      // Valid under periodic X, pruned to 1 obstacle when switching bcX to inflow
+      await window.__marbling!.setConfig({ bcX: 'periodic', bcY: 'walled' });
       await window.__marbling!.applyOp({
-        type: 'drop',
-        x: 0.5,
-        y: 0.5,
-        radius: 0.065,
-        thickness: 0.6,
-        pigment: 0,
-        mode: 'physics',
+        type: 'set-obstacles',
+        obstacles: [
+          { shape: 'ellipse', x: 0.5, y: 0.25, radius: 0.25, aspect: 0.2, angle: Math.PI / 2 },
+          { shape: 'ellipse', x: 0.5, y: 0.75, radius: 0.25, aspect: 0.2, angle: Math.PI / 2 },
+        ],
       });
-      const boxDropMetrics = await window.__marbling!.getMetrics();
-      const outerAfterBoxDrop = await window.__marbling!.readField('thickness', {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 128,
+      const prePruneCount = window.__marbling!.getObstacles().length;
+      await window.__marbling!.setConfig({ bcX: 'inflow' });
+      const postPruneCount = window.__marbling!.getObstacles().length;
+
+      // 1b. Physics drops in a walled tray with ellipse + tilted airfoil conserve volume < 2% with zero NaNs
+      await window.__marbling!.runRecipe([
+        { type: 'config', patch: { bcX: 'walled', bcY: 'walled', dropMode: 'physics', surfacePressure: 0 } },
+        { type: 'clear-ink' },
+        {
+          type: 'set-obstacles',
+          obstacles: [
+            { shape: 'ellipse', x: 0.65, y: 0.35, radius: 0.12, aspect: 0.4, angle: 0.4 },
+            { shape: 'airfoil', x: 0.6, y: 0.72, radius: 0.14, aspect: 0.24, angle: -0.25 },
+          ],
+        },
+        { type: 'drop', x: 0.25, y: 0.5, radius: 0.08, thickness: 0.7, pigment: 0, mode: 'physics' },
+        { type: 'drop', x: 0.32, y: 0.42, radius: 0.065, thickness: 0.6, pigment: 1, mode: 'physics' },
+      ]);
+      const paraDropMetrics = await window.__marbling!.getMetrics();
+      const paraDropVolExpected = expectedDropVol(0.08, 0.7) + expectedDropVol(0.065, 0.6);
+      const foilCenterThick = await window.__marbling!.readField('thickness', {
+        x: Math.floor(0.6 * 128),
+        y: Math.floor(0.72 * 128),
+        width: 1,
+        height: 1,
       });
-      let maxOuterBoxDiff = 0;
-      for (let i = 0; i < outerBeforeBoxDrop.length; i++) {
-        maxOuterBoxDiff = Math.max(maxOuterBoxDiff, Math.abs(outerBeforeBoxDrop[i] - outerAfterBoxDrop[i]));
-      }
-      const boxVolAdded = boxDropMetrics.totalInkVolume - volBeforeBoxDrop;
-      const boxVolExpected = expectedDropVol(0.065, 0.6);
+      const maxFoilCenterInk = Math.max(...foilCenterThick);
 
       // 2. refreshColors() preserves Rayleigh-Taylor densities & custom surfactant
       await window.__marbling!.loadPreset('rayleigh-taylor');
@@ -1014,26 +994,18 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
       const rtPostCfg = window.__marbling!.getConfig();
       const rtPostMetrics = await window.__marbling!.step(60);
 
-      // 3. splat-dye never overwrites live marbling slots and restores spare splat slots on reset()
+      // 3. splat-dye paints directly into 8-pigment slots without mutating the palette
       await window.__marbling!.loadPreset('swirl');
       await window.__marbling!.setConfig({ simRes: 64, inkRes: 128 });
       const swirlOrigPigments = window.__marbling!.getConfig().pigments;
       const topStripBefore = await window.__marbling!.readField('dye', { x: 0, y: 96, width: 128, height: 32 });
-      const splatColors: [number, number, number][] = [
-        [0.95, 0.1, 0.1],
-        [0.1, 0.95, 0.1],
-        [0.1, 0.1, 0.95],
-        [0.95, 0.95, 0.1],
-        [0.95, 0.1, 0.95],
-        [0.1, 0.95, 0.95],
-      ];
-      for (let k = 0; k < splatColors.length; k++) {
+      for (let k = 0; k < 6; k++) {
         await window.__marbling!.applyOp({
           type: 'splat-dye',
           x: 0.12 + k * 0.15,
           y: 0.15,
           radius: 0.04,
-          color: splatColors[k],
+          pigment: k,
         });
       }
       const swirlAfterSplatPigments = window.__marbling!.getConfig().pigments;
@@ -1047,31 +1019,25 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
           Math.abs(topStripBefore[i + 2] - topStripAfter[i + 2]),
         );
       }
-      const activeSlotsUnchanged = swirlOrigPigments
-        .slice(0, 5)
-        .every((orig, idx) => orig.color === swirlAfterSplatPigments[idx].color && orig.opacity === swirlAfterSplatPigments[idx].opacity);
-      // Editing an unrelated pigment slot (like Tweakpane single-slot color edit) must NOT bake temporary splat slots
+      const activeSlotsUnchanged = swirlOrigPigments.every(
+        (orig, idx) => orig.color === swirlAfterSplatPigments[idx].color && orig.opacity === swirlAfterSplatPigments[idx].opacity,
+      );
       const editedPigments = window.__marbling!.getConfig().pigments;
       editedPigments[0].color = '#123456';
       await window.__marbling!.setConfig({ pigments: editedPigments });
       await window.__marbling!.reset();
       const swirlResetPigments = window.__marbling!.getConfig().pigments;
-      const allSlotsRestoredOnReset =
+      const allSlotsPreservedOnReset =
         swirlResetPigments[0].color === '#123456' &&
         swirlOrigPigments.slice(1).every(
           (orig, idx) =>
             orig.color === swirlResetPigments[idx + 1].color &&
-            Math.abs(orig.opacity - swirlResetPigments[idx + 1].opacity) < 1e-6 &&
-            orig.rgb === undefined &&
-            swirlResetPigments[idx + 1].rgb === undefined,
+            Math.abs(orig.opacity - swirlResetPigments[idx + 1].opacity) < 1e-6,
         );
-      // clear-ink must also restore temporary splat slots immediately
-      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.2, y: 0.2, radius: 0.04, color: [0, 1, 0] });
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.2, y: 0.2, radius: 0.04, pigment: 7 });
       await window.__marbling!.applyOp({ type: 'clear-ink' });
       const swirlClearInkPigments = window.__marbling!.getConfig().pigments;
-      const slot7RestoredOnClearInk =
-        swirlClearInkPigments[7].color === swirlOrigPigments[7].color &&
-        swirlClearInkPigments[7].rgb === undefined;
+      const slot7PreservedOnClearInk = swirlClearInkPigments[7].color === swirlOrigPigments[7].color;
 
       // 4. Interleaved getMetrics() polls do NOT alter subsequent analytic drop sizes (live vs runRecipe bit-exact)
       await window.__marbling!.runRecipe([
@@ -1126,7 +1092,7 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
         },
         { type: 'preset', name: 'stone', keepBoundaries: true },
         { type: 'clear-ink' },
-        { type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.12, solid: true },
+        { type: 'add-obstacle', obstacle: { shape: 'circle', x: 0.5, y: 0.5, radius: 0.12 } },
       ]);
       for (let k = 0; k < 8; k++) {
         await window.__marbling!.applyOp({
@@ -1159,12 +1125,12 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
       }
 
       return {
-        wallDropNans: wallDropMetrics.nanCount,
-        wallLeftRelErr: Math.abs(wallLeftVolAdded - wallLeftVolExpected) / wallLeftVolExpected,
-        maxRightChamberDiff,
-        boxDropNans: boxDropMetrics.nanCount,
-        boxRelErr: Math.abs(boxVolAdded - boxVolExpected) / boxVolExpected,
-        maxOuterBoxDiff,
+        rejectedDividingWall,
+        prePruneCount,
+        postPruneCount,
+        paraDropNans: paraDropMetrics.nanCount,
+        paraDropRelErr: Math.abs(paraDropMetrics.totalInkVolume - paraDropVolExpected) / paraDropVolExpected,
+        maxFoilCenterInk,
         rtColorChanged: rtPostCfg.pigments[0].color !== rtPreColors[0] || rtPostCfg.pigments[1].color !== rtPreColors[1],
         rtDens0: rtPostCfg.pigments[0].density,
         rtDens1: rtPostCfg.pigments[1].density,
@@ -1173,8 +1139,8 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
         rtNans: rtPostMetrics.nanCount,
         activeSlotsUnchanged,
         maxTopRecolorDiff,
-        allSlotsRestoredOnReset,
-        slot7RestoredOnClearInk,
+        allSlotsPreservedOnReset,
+        slot7PreservedOnClearInk,
         maxMultiReplayDiff,
         obsAnalyticNans: obsAnalyticMetrics.nanCount,
         obsAnalyticRelErr: Math.abs(obsAnalyticMetrics.totalInkVolume - obsAnalyticExpected) / obsAnalyticExpected,
@@ -1188,14 +1154,14 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
     expect(res.errors).toEqual([]);
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
-    // 1a. Full-height wall
-    expect(res.wallDropNans).toBe(0);
-    expect(res.wallLeftRelErr).toBeLessThan(0.02);
-    expect(res.maxRightChamberDiff).toBe(0);
-    // 1b. Closed box
-    expect(res.boxDropNans).toBe(0);
-    expect(res.boxRelErr).toBeLessThan(0.02);
-    expect(res.maxOuterBoxDiff).toBe(0);
+    // 1a. Rejects dividing wall & prunes periodic-only wall on inflow switch
+    expect(res.rejectedDividingWall).toBe(true);
+    expect(res.prePruneCount).toBe(2);
+    expect(res.postPruneCount).toBe(1);
+    // 1b. Physics drops around ellipse + airfoil conserve volume & keep obstacle interior clear
+    expect(res.paraDropNans).toBe(0);
+    expect(res.paraDropRelErr).toBeLessThan(0.02);
+    expect(res.maxFoilCenterInk).toBeLessThan(1e-6);
     // 2. refreshColors preserves RT physics & surfactant
     expect(res.rtColorChanged).toBe(true);
     expect(res.rtDens0).toBe(-1);
@@ -1203,11 +1169,11 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
     expect(res.rtSurf0).toBeCloseTo(2.25, 6);
     expect(res.rtNans).toBe(0);
     expect(res.rtKe).toBeGreaterThan(0.005);
-    // 3. splat-dye palette protection, single-slot edit safety, clear-ink & reset restore
+    // 3. splat-dye palette preservation across single-slot edits, reset & clear-ink
     expect(res.activeSlotsUnchanged).toBe(true);
     expect(res.maxTopRecolorDiff).toBeLessThan(1e-5);
-    expect(res.allSlotsRestoredOnReset).toBe(true);
-    expect(res.slot7RestoredOnClearInk).toBe(true);
+    expect(res.allSlotsPreservedOnReset).toBe(true);
+    expect(res.slot7PreservedOnClearInk).toBe(true);
     // 4. getMetrics purity for analytic drop replay
     expect(res.maxMultiReplayDiff).toBeLessThan(1e-5);
     // 5. Analytic drops & stone near obstacle conserve volume
@@ -1218,130 +1184,169 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
     expect(res.maxObsCenterInk).toBeLessThan(1e-6);
   });
 
-  it('protects inflow pigment slots after clear-ink, reclaims painted-over splat channels via GPU occupancy, and shows Dye fallback cursor/notice UX', async () => {
-    // 1. Inflow slots 0 & 1 remain protected after clear-ink even when 7 distinct splat colors are painted
-    const inflowRes = await page.evaluate(async () => {
-      await window.__marbling!.setConfig({ simRes: 64, inkRes: 128 });
+  it('paints directly into 8-pigment palette slots with the Dye tool, preserves palette & inflow channels, supports live recoloring, validates ops, and previews active palette color on cursor ring', async () => {
+    // 1. Direct pigment-slot Dye painting writes to all 8 channels and never mutates palette
+    const paletteRes = await page.evaluate(async () => {
+      await window.__marbling!.setConfig({ simRes: 64, inkRes: 128, activePigment: -1 });
       await window.__marbling!.loadPreset('channel-obstacle');
-      const before = window.__marbling!.getConfig().pigments.slice(0, 2).map((p) => ({
+      const before = window.__marbling!.getConfig().pigments.map((p) => ({
         color: p.color,
         opacity: p.opacity,
       }));
       await window.__marbling!.applyOp({ type: 'clear-ink' });
       await window.__marbling!.setConfig({ inflowSpeed: 1.5 });
-      await window.__marbling!.step(40);
+      await window.__marbling!.step(30);
 
-      // Verify inflow ink actually streamed into slots 0 & 1 near the left edge
-      const inflowStrip = await window.__marbling!.readField('thickness', { x: 0, y: 0, width: 6, height: 128 });
-      let maxSlot0 = 0;
-      let maxSlot1 = 0;
-      for (let i = 0; i < inflowStrip.length; i += 8) {
-        if (inflowStrip[i] > maxSlot0) maxSlot0 = inflowStrip[i];
-        if (inflowStrip[i + 1] > maxSlot1) maxSlot1 = inflowStrip[i + 1];
+      const coords: Array<[number, number]> = [];
+      for (let slot = 0; slot < 8; slot++) {
+        const sx = 0.42 + (slot % 4) * 0.14;
+        const sy = 0.25 + Math.floor(slot / 4) * 0.5;
+        coords.push([sx, sy]);
+        await window.__marbling!.applyOp({
+          type: 'splat-dye',
+          x: sx,
+          y: sy,
+          radius: 0.035,
+          pigment: slot,
+        });
       }
 
-      const sevenColors: Array<[number, number, number]> = [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [1.0, 1.0, 0.0],
-        [1.0, 0.0, 1.0],
-        [0.0, 1.0, 1.0],
-        [0.95, 0.45, 0.1],
+      const slotValues: number[] = [];
+      for (let slot = 0; slot < 8; slot++) {
+        const px = Math.floor(coords[slot][0] * 128);
+        const py = Math.floor(coords[slot][1] * 128);
+        const sample = await window.__marbling!.readField('thickness', { x: px, y: py, width: 1, height: 1 });
+        slotValues.push(sample[slot]);
+      }
+
+      const after = window.__marbling!.getConfig().pigments.map((p) => ({
+        color: p.color,
+        opacity: p.opacity,
+      }));
+
+      // Validate rejected splat-dye inputs and removed dyeColor config key
+      const rejected: string[] = [];
+      const badCalls: Array<[string, () => Promise<unknown>]> = [
+        ['pigment=-1', () => window.__marbling!.applyOp({ type: 'splat-dye', x: 0.5, y: 0.5, radius: 0.05, pigment: -1 })],
+        ['pigment=8', () => window.__marbling!.applyOp({ type: 'splat-dye', x: 0.5, y: 0.5, radius: 0.05, pigment: 8 })],
+        ['pigment=1.5', () => window.__marbling!.applyOp({ type: 'splat-dye', x: 0.5, y: 0.5, radius: 0.05, pigment: 1.5 })],
+        ['pigment=NaN', () => window.__marbling!.applyOp({ type: 'splat-dye', x: 0.5, y: 0.5, radius: 0.05, pigment: Number.NaN })],
+        ['thickness=0', () => window.__marbling!.applyOp({ type: 'splat-dye', x: 0.5, y: 0.5, radius: 0.05, thickness: 0 })],
+        ['thickness=-1', () => window.__marbling!.applyOp({ type: 'splat-dye', x: 0.5, y: 0.5, radius: 0.05, thickness: -1 })],
+        ['thickness=NaN', () => window.__marbling!.applyOp({ type: 'splat-dye', x: 0.5, y: 0.5, radius: 0.05, thickness: Number.NaN })],
+        ['thickness=Inf', () => window.__marbling!.applyOp({ type: 'splat-dye', x: 0.5, y: 0.5, radius: 0.05, thickness: Number.POSITIVE_INFINITY })],
+        [
+          'legacy-color',
+          () =>
+            window.__marbling!.applyOp({
+              type: 'splat-dye',
+              x: 0.5,
+              y: 0.5,
+              radius: 0.05,
+              color: [1, 0, 0],
+            } as unknown as RecipeOp),
+        ],
+        [
+          'removed-dyeColor',
+          () => window.__marbling!.setConfig({ dyeColor: '#ff0000' } as Record<string, unknown>),
+        ],
       ];
-      for (let k = 0; k < sevenColors.length; k++) {
-        await window.__marbling!.applyOp({
-          type: 'splat-dye',
-          x: 0.42 + (k % 4) * 0.14,
-          y: 0.25 + Math.floor(k / 4) * 0.5,
-          radius: 0.035,
-          color: sevenColors[k],
-        });
+      for (const [label, fn] of badCalls) {
+        try {
+          await fn();
+        } catch {
+          rejected.push(label);
+        }
       }
 
-      const after = window.__marbling!.getConfig().pigments.slice(0, 2).map((p) => ({
-        color: p.color,
-        opacity: p.opacity,
-        hasRgb: p.rgb !== undefined,
-      }));
-
-      // Switching bcX off 'inflow' after streaming must still protect the live streamed ink in slots 0 & 1
-      await window.__marbling!.loadPreset('channel-obstacle');
-      await window.__marbling!.applyOp({ type: 'clear-ink' });
-      await window.__marbling!.setConfig({ inflowSpeed: 1.5 });
-      await window.__marbling!.step(40);
-      await window.__marbling!.setConfig({ bcX: 'walled' });
-      for (let k = 0; k < sevenColors.length; k++) {
-        await window.__marbling!.applyOp({
-          type: 'splat-dye',
-          x: 0.42 + (k % 4) * 0.14,
-          y: 0.25 + Math.floor(k / 4) * 0.5,
-          radius: 0.035,
-          color: sevenColors[k],
-        });
-      }
-      const afterSwitchOff = window.__marbling!.getConfig().pigments.slice(0, 2).map((p) => ({
-        color: p.color,
-        opacity: p.opacity,
-        hasRgb: p.rgb !== undefined,
-      }));
-
-      return { before, after, afterSwitchOff, maxSlot0, maxSlot1, errors: window.__marbling!.getErrors() };
+      return { before, after, slotValues, rejected, expectedRejected: badCalls.map(([l]) => l), errors: window.__marbling!.getErrors() };
     });
 
-    expect(inflowRes.errors).toEqual([]);
-    expect(inflowRes.maxSlot0).toBeGreaterThan(0.2);
-    expect(inflowRes.maxSlot1).toBeGreaterThan(0.2);
-    expect(inflowRes.after[0]).toEqual({ ...inflowRes.before[0], hasRgb: false });
-    expect(inflowRes.after[1]).toEqual({ ...inflowRes.before[1], hasRgb: false });
-    expect(inflowRes.afterSwitchOff[0]).toEqual({ ...inflowRes.before[0], hasRgb: false });
-    expect(inflowRes.afterSwitchOff[1]).toEqual({ ...inflowRes.before[1], hasRgb: false });
+    expect(paletteRes.errors).toEqual([]);
+    expect(paletteRes.after).toEqual(paletteRes.before);
+    expect(paletteRes.rejected).toEqual(paletteRes.expectedRejected);
+    for (let slot = 0; slot < 8; slot++) {
+      expect(paletteRes.slotValues[slot], `slot ${slot} thickness`).toBeGreaterThan(0.8);
+    }
 
-    // 2. Painted-over splat channel is reclaimed deterministically via GPU occupiedMask
-    const reclaimRes = await page.evaluate(async () => {
+    // 2. Omitting pigment auto-cycles and wraps through 0..numColors-1, honors custom thickness,
+    //    exports resolved slots for bit-exact replay, and updates painted regions live when palette colors change
+    const cycleRes = await page.evaluate(async () => {
       await window.__marbling!.setConfig({ simRes: 64, inkRes: 128 });
-      await window.__marbling!.loadPreset('swirl'); // uses 5 active slots (0..4)
-      const colA: [number, number, number] = [0.1, 0.9, 0.2];
-      const colB: [number, number, number] = [0.9, 0.1, 0.8];
-      const colC: [number, number, number] = [0.1, 0.2, 0.95];
-      const colD: [number, number, number] = [0.95, 0.92, 0.08];
+      await window.__marbling!.loadPreset('swirl');
+      await window.__marbling!.setConfig({ activePigment: -1, numColors: 3 });
+      await window.__marbling!.applyOp({ type: 'clear-ink' });
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.2, y: 0.5, radius: 0.06 });
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.4, y: 0.5, radius: 0.06 });
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.6, y: 0.5, radius: 0.06 });
+      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.8, y: 0.5, radius: 0.06, thickness: 2.5 });
 
-      // Fill the 3 spare slots (7, 6, 5)
-      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.2, y: 0.2, radius: 0.03, color: colA });
-      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.8, y: 0.2, radius: 0.04, color: colB });
-      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.8, y: 0.8, radius: 0.04, color: colC });
-
-      // Completely paint over colA (slot 7) with a larger disc of colB (slot 6)
-      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.2, y: 0.2, radius: 0.08, color: colB });
-
-      // A 4th distinct splat color (colD) should reclaim now-empty slot 7 rather than snapping
-      await window.__marbling!.applyOp({ type: 'splat-dye', x: 0.2, y: 0.8, radius: 0.04, color: colD });
-
-      const slot7 = window.__marbling!.getConfig().pigments[7];
-      const m = 128;
-      const sample = await window.__marbling!.readField('thickness', {
-        x: Math.floor(0.2 * m),
-        y: Math.floor(0.8 * m),
+      const exported = window.__marbling!.exportRecipe();
+      const splatOps = exported.filter((op) => op.type === 'splat-dye');
+      const thickBefore = await window.__marbling!.readField('thickness');
+      const customSpot = await window.__marbling!.readField('thickness', {
+        x: Math.floor(0.8 * 128),
+        y: 64,
         width: 1,
         height: 1,
       });
-      await window.__marbling!.getMetrics(); // sync UI preview occupiedMask = 0xff (all 8 channels live)
-      return { slot7Rgb: slot7.rgb, sampleSlot7: sample[7], errors: window.__marbling!.getErrors() };
+
+      // Live recoloring updates rendered dye while keeping thickness identical
+      const recolored = window.__marbling!.getConfig().pigments;
+      recolored[0].color = '#00ff88';
+      recolored[0].opacity = 1.0;
+      await window.__marbling!.applyOp({ type: 'set-palette', pigments: recolored });
+      const dyeSpot0 = await window.__marbling!.readField('dye', {
+        x: Math.floor(0.2 * 128),
+        y: 64,
+        width: 1,
+        height: 1,
+      });
+      const thickAfterRecolor = await window.__marbling!.readField('thickness');
+
+      await window.__marbling!.loadPreset('stone');
+      await window.__marbling!.runRecipe(exported);
+      const thickReplay = await window.__marbling!.readField('thickness');
+
+      let maxRecolorThickDiff = 0;
+      let maxReplayThickDiff = 0;
+      for (let i = 0; i < thickBefore.length; i++) {
+        maxRecolorThickDiff = Math.max(maxRecolorThickDiff, Math.abs(thickBefore[i] - thickAfterRecolor[i]));
+        maxReplayThickDiff = Math.max(maxReplayThickDiff, Math.abs(thickBefore[i] - thickReplay[i]));
+      }
+
+      return {
+        loggedPigments: splatOps.map((op) => op.pigment),
+        loggedThicknesses: splatOps.map((op) => op.thickness),
+        customSpotThick0: customSpot[0],
+        dyeSpot0: Array.from(dyeSpot0),
+        maxRecolorThickDiff,
+        maxReplayThickDiff,
+        errors: window.__marbling!.getErrors(),
+      };
     });
 
-    expect(reclaimRes.errors).toEqual([]);
-    expect(reclaimRes.slot7Rgb).toBeDefined();
-    expect(reclaimRes.slot7Rgb![0]).toBeCloseTo(0.95, 4);
-    expect(reclaimRes.slot7Rgb![1]).toBeCloseTo(0.92, 4);
-    expect(reclaimRes.slot7Rgb![2]).toBeCloseTo(0.08, 4);
-    expect(reclaimRes.sampleSlot7).toBeGreaterThan(0.5);
+    expect(cycleRes.errors).toEqual([]);
+    expect(cycleRes.loggedPigments).toEqual([0, 1, 2, 0]);
+    expect(cycleRes.loggedThicknesses).toEqual([1, 1, 1, 2.5]);
+    expect(cycleRes.customSpotThick0).toBeGreaterThan(2.2);
+    expect(cycleRes.customSpotThick0).toBeLessThanOrEqual(2.51);
+    expect(cycleRes.maxRecolorThickDiff).toBe(0);
+    expect(cycleRes.maxReplayThickDiff).toBeLessThan(1e-5);
+    expect(cycleRes.dyeSpot0[1]).toBeGreaterThan(0.95);
+    expect(cycleRes.dyeSpot0[0]).toBeLessThan(0.05);
 
-    // 3. When all 8 channels truly hold live ink, Dye cursor previews snapped color (dashed)
-    //    and painting shows #status-notice; clear-ink hides the notice and unsnaps the cursor.
-    await page.click('[data-tool-id="dye"]');
+    // 3. Interactive Dye tool previews active palette pigment color, locks cursor ring during Auto Cycle drag,
+    //    and advances to the next cycled pigment on pointerup
     await page.evaluate(async () => {
-      await window.__marbling!.setConfig({ dyeColor: '#00ffaa' });
+      const pigments = window.__marbling!.getConfig().pigments;
+      pigments[0].color = '#ff2244';
+      pigments[1].color = '#2266ff';
+      pigments[2].color = '#00ffaa';
+      await window.__marbling!.setConfig({ activePigment: 2, pigments });
+      await window.__marbling!.applyOp({ type: 'clear-ink' });
     });
+    await page.click('[data-tool-id="dye"]');
 
     const rect = await page.evaluate(() => {
       const r = document.getElementById('marbling-canvas')!.getBoundingClientRect();
@@ -1353,54 +1358,56 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
     await page.mouse.move(cx, cy);
     await page.waitForFunction(() => {
       const ring = document.getElementById('cursor-ring');
-      return ring && ring.style.display === 'block' && ring.dataset.snapped === 'true';
+      return Boolean(ring && ring.style.display === 'block');
     });
-    const snappedCursor = await page.evaluate(() => {
+    const pinnedCursor = await page.evaluate(() => {
       const ring = document.getElementById('cursor-ring')!;
-      const cs = getComputedStyle(ring);
       return {
-        snapped: ring.dataset.snapped,
         borderStyle: ring.style.borderStyle,
-        borderColor: cs.borderTopColor,
+        borderColor: getComputedStyle(ring).borderTopColor,
       };
     });
-    expect(snappedCursor.snapped).toBe('true');
-    expect(snappedCursor.borderStyle).toBe('dashed');
-    expect(snappedCursor.borderColor).not.toBe('rgb(0, 255, 170)');
+    expect(pinnedCursor.borderStyle).toBe('solid');
+    expect(pinnedCursor.borderColor).toBe('rgb(0, 255, 170)');
 
-    // Click to paint with the 9th color -> triggers non-intrusive #status-notice
     await page.mouse.click(cx, cy);
-    await page.waitForFunction(() => {
-      const notice = document.getElementById('status-notice');
-      return Boolean(notice && !notice.hidden && notice.textContent && notice.textContent.includes('8 pigment channels'));
+    const centerThick = await page.evaluate(async () => {
+      await window.__marbling!.getMetrics();
+      return window.__marbling!.readField('thickness', { x: 64, y: 64, width: 1, height: 1 });
     });
-    const noticeText = await page.evaluate(() => document.getElementById('status-notice')!.textContent ?? '');
-    expect(noticeText).toContain('nearest');
-    await page.evaluate(() => window.__marbling!.getMetrics());
+    expect(centerThick[2]).toBeGreaterThan(0.8);
 
-    // Clearing ink hides the notice and unsnaps the Dye cursor back to exact #00ffaa
+    // Switch to Auto Cycle (-1) starting at slot 0: ring shows slot 0 before & during drag, advances to slot 1 on pointerup
     await page.evaluate(async () => {
+      await window.__marbling!.applyOp({ type: 'preset', name: 'swirl', keepPalette: true });
+      await window.__marbling!.setConfig({ activePigment: -1, numColors: 3 });
       await window.__marbling!.applyOp({ type: 'clear-ink' });
     });
-    await page.waitForFunction(() => {
-      const notice = document.getElementById('status-notice');
-      const ring = document.getElementById('cursor-ring');
-      return Boolean(notice?.hidden && ring?.dataset.snapped === 'false');
+    await page.mouse.move(rect.left + 0.3 * rect.width, cy);
+    const preDragColor = await page.evaluate(() => getComputedStyle(document.getElementById('cursor-ring')!).borderTopColor);
+    await page.mouse.down();
+    await page.mouse.move(rect.left + 0.45 * rect.width, cy, { steps: 3 });
+    const midDragColor = await page.evaluate(() => getComputedStyle(document.getElementById('cursor-ring')!).borderTopColor);
+    await page.mouse.up();
+    const postDragColor = await page.evaluate(() => getComputedStyle(document.getElementById('cursor-ring')!).borderTopColor);
+
+    const dragCheck = await page.evaluate(async () => {
+      await window.__marbling!.getMetrics();
+      const s = await window.__marbling!.readField('thickness', {
+        x: Math.floor(0.45 * 128),
+        y: 64,
+        width: 1,
+        height: 1,
+      });
+      return { slot0: s[0], slot1: s[1] };
     });
-    const unsnappedCursor = await page.evaluate(() => {
-      const ring = document.getElementById('cursor-ring')!;
-      const cs = getComputedStyle(ring);
-      return {
-        snapped: ring.dataset.snapped,
-        borderStyle: ring.style.borderStyle,
-        borderColor: cs.borderTopColor,
-        noticeHidden: document.getElementById('status-notice')!.hidden,
-      };
-    });
-    expect(unsnappedCursor.noticeHidden).toBe(true);
-    expect(unsnappedCursor.snapped).toBe('false');
-    expect(unsnappedCursor.borderStyle).toBe('solid');
-    expect(unsnappedCursor.borderColor).toBe('rgb(0, 255, 170)');
+
+    expect(preDragColor).toBe('rgb(255, 34, 68)');
+    expect(midDragColor).toBe('rgb(255, 34, 68)');
+    expect(postDragColor).toBe('rgb(34, 102, 255)');
+    expect(dragCheck.slot0).toBeGreaterThan(0.8);
+    expect(dragCheck.slot1).toBeLessThan(1e-4);
+
     expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);

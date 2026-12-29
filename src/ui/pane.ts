@@ -64,9 +64,6 @@ export function createControlPane(
     const next = clonePigments(engine.getConfig().pigments);
     const idx = Math.max(0, Math.min(7, paletteEdit.slot));
     const target = { ...next[idx], ...patch };
-    if (patch.color !== undefined) {
-      delete target.rgb;
-    }
     next[idx] = target;
     applyPatch({ pigments: next });
   };
@@ -339,8 +336,19 @@ export function createControlPane(
     .on('change', (ev) => applyPatch({ stirStrength: ev.value }));
 
   toolFolder
-    .addBinding(state, 'dyeColor', { label: 'Dye Color' })
-    .on('change', (ev) => applyPatch({ dyeColor: ev.value }));
+    .addBinding(state, 'obstacleShape', {
+      label: 'Obstacle',
+      options: {
+        Cylinder: 'circle',
+        Ellipse: 'ellipse',
+        'NACA Airfoil': 'airfoil',
+      },
+    })
+    .on('change', (ev) => applyPatch({ obstacleShape: ev.value }));
+
+  toolFolder
+    .addBinding(state, 'obstacleAngle', { label: 'Angle (deg)', min: -180, max: 180, step: 5 })
+    .on('change', (ev) => applyPatch({ obstacleAngle: ev.value }));
 
   toolFolder.addButton({ title: 'Clear Obstacles' }).on('click', () => {
     void engine.applyOp({ type: 'clear-obstacles' }).then(() => engine.render());

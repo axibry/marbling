@@ -1,0 +1,143 @@
+import {
+  clonePigments,
+  type PigmentSpec,
+  type PresetName,
+  type RecipeOp,
+  type SimConfig,
+} from './types';
+
+export interface ExplicitPaletteFlags {
+  pigments: boolean;
+  paperColor: boolean;
+  numColors: boolean;
+}
+
+export const NO_EXPLICIT_PALETTE: ExplicitPaletteFlags = {
+  pigments: false,
+  paperColor: false,
+  numColors: false,
+};
+
+export const RECIPE_STATE_KEYS = [
+  'simRes',
+  'inkRes',
+  'advectionMode',
+  'lfmWindow',
+  'reinitThreshold',
+  'localReinit',
+  'buoyancy',
+  'seed',
+  'dt',
+  'damping',
+  'viscosity',
+  'wallSlip',
+  'inflowSpeed',
+  'mgpcgIters',
+  'mgPreSmooth',
+  'mgPostSmooth',
+  'mgCoarseIters',
+  'opticalMode',
+  'paperColor',
+  'numColors',
+  'activePigment',
+  'pigments',
+  'dropMode',
+  'numDrops',
+  'dropRadius',
+  'dropThickness',
+  'dropSurfactant',
+  'surfacePressure',
+  'suminagashiRings',
+] as const;
+
+export function buildInitialRecipe(config: SimConfig, name: PresetName): RecipeOp[] {
+  const patch: Partial<SimConfig> = {
+    bcX: config.bcX,
+    bcY: config.bcY,
+  };
+  for (const key of RECIPE_STATE_KEYS) {
+    const val = config[key];
+    (patch as Record<string, unknown>)[key] =
+      key === 'pigments' ? clonePigments(val as PigmentSpec[]) : val;
+  }
+  return [
+    { type: 'config', patch },
+    { type: 'preset', name, keepBoundaries: true, keepBuoyancy: true, keepPalette: true },
+  ];
+}
+
+/**
+ * Tracks whether consecutive `config` ops immediately preceding a `preset` op explicitly
+ * configured `buoyancy`. Any non-`config` op (or a `config` preset switch without buoyancy)
+ * clears the flag so buoyancy never leaks across multi-phase recipes.
+ */
+export function nextExplicitBuoyancy(prev: boolean, op: RecipeOp): boolean {
+  if (op.type === 'config') {
+    if (op.patch.buoyancy !== undefined) return true;
+    if (op.patch.preset !== undefined) return false;
+    return prev;
+  }
+  return false;
+}
+
+export function nextExplicitPalette(prev: ExplicitPaletteFlags, op: RecipeOp): ExplicitPaletteFlags {
+  if (op.type === 'set-palette') {
+    return {
+      pigments: true,
+      paperColor: op.paperColor !== undefined ? true : prev.paperColor,
+      numColors: op.numColors !== undefined ? true : prev.numColors,
+    };
+  }
+  if (op.type === 'config') {
+    const base = op.patch.preset !== undefined ? NO_EXPLICIT_PALETTE : prev;
+    return {
+      pigments: op.patch.pigments !== undefined ? true : base.pigments,
+      paperColor: op.patch.paperColor !== undefined ? true : base.paperColor,
+      numColors: op.patch.numColors !== undefined ? true : base.numColors,
+    };
+  }
+  return { ...NO_EXPLICIT_PALETTE };
+}
+
+/**
+ * Owns the canonical, replayable `RecipeOp[]` history for a simulation session,
+ * coalescing consecutive fixed-dt steps and cloning records on insert and export.
+ */
+export class RecipeLog {
+  private ops: RecipeOp[] = [];
+
+  resetFromPreset(config: SimConfig, name: PresetName): void {
+    this.ops = buildInitialRecipe(config, name);
+  }
+
+  push(op: RecipeOp): void {
+    this.ops.push(structuredClone(op));
+  }
+
+  recordStep(count: number, dt: number, defaultDt: number): void {
+    const steps = Math.floor(count);
+    if (steps <= 0) return;
+    const last = this.ops[this.ops.length - 1];
+    if (last && last.type === 'step' && Math.abs((last.dt ?? defaultDt) - dt) < 1e-9) {
+      last.count += steps;
+    } else {
+      this.ops.push({ type: 'step', count: steps, dt });
+    }
+  }
+
+  recordAppliedOp(op: RecipeOp, loggedOverride: RecipeOp | null, defaultDt: number): void {
+    if (op.type === 'step') {
+      this.recordStep(Math.floor(op.count), op.dt ?? defaultDt, defaultDt);
+      return;
+    }
+    const logged = structuredClone(loggedOverride ?? op);
+    if (logged.type === 'stir' && logged.project === true) {
+      delete logged.project;
+    }
+    this.ops.push(logged);
+  }
+
+  export(): RecipeOp[] {
+    return this.ops.map((op) => structuredClone(op));
+  }
+}
