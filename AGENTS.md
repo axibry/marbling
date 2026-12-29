@@ -47,27 +47,32 @@ marbling/
     │   ├── dropMath.ts       # Surface-pressure Pi(H), finite-tray Strang-split Jaffer pullback, Stone & Suminagashi generators, discrete Poisson RHS
     │   ├── combMath.ts       # Mixwell cylindrical-tine RDF math, septic-windowed brush kernel, interactive rigid-rake polyline comb builder & 2D Curl Noise
     │   ├── svgCombing.ts     # Pure SVG combing pattern parser (<g> simultaneous passes, transforms, Béziers/arcs, stroke-width, viewBox, data-mode/speed)
-    │   ├── combPatterns.ts   # 8 built-in combing pattern presets (bouquet, bouquet2way, birdwing, birdwing2way, dovetail, chrysanthemum, spiked, brushed)
+    │   ├── combPatterns.ts   # 11 built-in combing pattern presets (bouquet, bouquet2way, birdwing, birdwing2way, dovetail, chrysanthemum, spiked, brushed, truchet, hexagonal, hyperbolic)
     │   ├── turbulenceMath.ts # Pure CPU reference math for zonal shear jets, thickness-coupled variable viscosity, Reynolds estimate & sub-grid ink diffusion
     │   ├── workflows.ts      # 5 curated one-click workflow presets (traditional-marbling, suminagashi-pond, rayleigh-taylor-plumes, jovian-bands, von-karman-vortex-street)
+    │   ├── velocityField.ts  # Direct velocity-field brushes, analytic vector-field presets & RG/luminance-curl image decoder
+    │   ├── offlineExport.ts  # Pure planning & stitching helpers for offline recipe-replayed tiled 2K–8K print PNG export
+    │   ├── timeline.ts       # Pure non-destructive operation timeline model over canonical RecipeOp[] logs
     │   ├── pngMetadata.ts    # Pure IEEE 802.3 CRC-32 & PNG pHYs DPI metadata injector/reader
     │   ├── grid.ts           # MAC staggered grid + Multigrid level buffers (at simRes)
     │   ├── flowMap.ts        # LFM velocity ring buffer + decoupled inkRes 8-channel bidirectional flow maps & local tile reinit
     │   ├── drops.ts          # Analytic batched Jaffer drops & GPU-resident divergent-Poisson physics drop pipeline
     │   ├── combs.ts          # GPU Mixwell RDF (analytic/hybrid/physical) & discrete MAC Curl Noise orchestrator
     │   ├── turbulence.ts     # GPU zonal shear-jet forcing, thickness-coupled variable viscosity & conservative 8-channel ink diffusion
-    │   ├── history.ts        # Lazy GPU snapshot undo stack (adaptive 10–15 capacity, buffer recycling, explicit post-submit release)
+    │   ├── history.ts        # Lazy GPU snapshot undo stack (adaptive 10–15 capacity, buffer recycling, explicit post-submit release, timeline scrub/mute restoration)
     │   ├── multigrid.ts      # Geometric Multigrid V-cycle & 256-thread MGPCG Poisson solver
     │   ├── metrics.ts        # GPU parallel reductions (divergence, energy, enstrophy, velocity/pressure NaNs)
     │   ├── engine.ts         # Top-level SimulationEngine stepping, locking, interactive FIFO queue & GPU orchestration
-    │   ├── renderer.ts       # Canvas & offscreen COPY_SRC PNG renderer with 4 specialized per-view pipelines (fs_ink, fs_velocity, fs_scalar, fs_displacement)
+    │   ├── renderer.ts       # Canvas & offscreen/tiled COPY_SRC PNG renderer with 4 specialized per-view pipelines (fs_ink, fs_velocity, fs_scalar, fs_displacement)
     │   ├── debugApi.ts       # window.__marbling automation & inspection interface
-    │   └── shaders/          # Modular .wgsl compute & render shaders (imported via ?raw, incl. combs.wgsl, turbulence.wgsl)
+    │   └── shaders/          # Modular .wgsl compute & render shaders (imported via ?raw, incl. combs.wgsl, turbulence.wgsl, velocity_field.wgsl)
     ├── ui/
-    │   ├── pane.ts           # Tweakpane control panel (Workflows, Domain, Combing/Curl Noise/SVG, Drops, Palette, Fluid/Turbulence, Brush/Obstacles, Display/Export/Undo, Diagnostics/Reynolds)
-    │   ├── toolbar.ts        # Floating canvas tool pill & keyboard shortcuts (Stir, Dye, Obstacle, Drop, Sumi, Comb, Distort, Undo, Pause, Step, Reset, 2×2, Fit)
+    │   ├── pane.ts           # Tweakpane control panel (Workflows, Domain, Combing/Curl Noise/SVG, Drops, Palette, Fluid/Turbulence, Velocity Field, Brush/Obstacles, Display/Print Export/Undo, Diagnostics/Reynolds)
+    │   ├── paletteDock.ts    # Visual Kubelka–Munk pigment palette dock (8 gradient wells, 5 curated presets, live zero-history preview)
+    │   ├── timeline.ts       # Collapsible non-destructive operation timeline drawer (inline edit, mute/unmute, reorder, delete, scrub)
+    │   ├── toolbar.ts        # Floating canvas tool pill & keyboard shortcuts (Stir, Dye, Obstacle, Drop, Sumi, Comb, Vel, Distort, Undo, Pause, Step, Reset, 2×2, Fit, Colors, History)
     │   ├── viewport.ts       # Responsive safe-area 1:1 tray camera (zoom/pan), pointer input, draggable obstacles & live drop/obstacle/multi-tine comb preview
-    │   └── export.ts         # Browser High-DPI PNG & JSON recipe download + safe file-picker importer
+    │   └── export.ts         # Browser High-DPI / tiled print PNG & JSON recipe download + safe file-picker importer (incl. SVG & vector-field images)
     └── tests/                # Vitest unit tests + Playwright WebGPU integration suite
 ```
 
@@ -143,23 +148,26 @@ When the app is running in any browser (interactive or Playwright), `window.__ma
   - `await step(count?: number, dt?: number): Promise<SimMetrics>` — deterministic fixed-step advance, serialized against interactive rAF stepping, awaits GPU queue completion.
   - `await undo(): Promise<boolean>`, `getUndoDepth(): number`, `canUndo(): boolean` — GPU snapshot undo stack (adaptive `10–15` depth at `<= 1024²`, `3` at `2048²`) restoring ink thickness, MAC velocity, non-resolution physics/palette/BC config (with `'canvas' | 'palette' | 'preset' | 'workflow'` restore scopes), obstacles, recipe log, and deterministic seed counters atomically.
 - **Configuration & actions:**
-  - `getConfig()`, `setConfig(patch)` — validated before mutation, syncs with Tweakpane. Supports M2 fields (`inkRes`, `advectionMode`, `lfmWindow`, `reinitThreshold`, `localReinit`, `buoyancy`), M3 fields (`opticalMode`: `'marbling' | 'turbulent'`, `paperColor`, `numColors`, `activePigment`, `pigments` [8× `PigmentSpec`], `dropMode`: `'physics' | 'analytic'`, `numDrops`, `dropRadius`, `dropThickness`, `dropSurfactant`, `surfacePressure`, `suminagashiRings`), M4 fields (`combMode`: `'analytic' | 'hybrid' | 'physical'`, `combTines`, `combSpacing`, `combTineRadius`, `combTineWidthScale`, `combWakeStrength`, `combPattern`, `curlNoiseStrength`, `curlNoiseScale`, `exportDpi`), M5 turbulence/rheology fields (`shearJetStrength`, `shearJetBands`, `thicknessViscosity`, `inkDiffusion`), and parametric obstacle tool fields (`obstacleShape`: `'circle' | 'ellipse' | 'airfoil'`, `obstacleAspect`, `obstacleAngle` in degrees). Updating pigment colors/opacities/paperColor/opticalMode live-recolors via Kubelka–Munk with zero re-simulation; changing physics parameters (`damping`, `viscosity`, `thicknessViscosity`, `buoyancy`, `shearJetStrength`, `shearJetBands`, pigment densities when `buoyancy != 0`, pigment viscosities when `thicknessViscosity > 0`, `wallSlip`, `advectionMode`, BCs, or shrinking `lfmWindow`) resets the LFM velocity window cleanly, and toggling `inkDiffusion` between `0` and `> 0` rebases ink flow maps cleanly.
+  - `getConfig()`, `setConfig(patch)` — validated before mutation, syncs with Tweakpane and Palette Dock. Supports M2 fields (`inkRes`, `advectionMode`, `lfmWindow`, `reinitThreshold`, `localReinit`, `buoyancy`), M3 fields (`opticalMode`: `'marbling' | 'turbulent'`, `paperColor`, `numColors`, `activePigment`, `pigments` [8× `PigmentSpec`], `dropMode`: `'physics' | 'analytic'`, `numDrops`, `dropRadius`, `dropThickness`, `dropSurfactant`, `surfacePressure`, `suminagashiRings`), M4 fields (`combMode`: `'analytic' | 'hybrid' | 'physical'`, `combTines`, `combSpacing`, `combTineRadius`, `combTineWidthScale`, `combWakeStrength`, `combPattern`, `curlNoiseStrength`, `curlNoiseScale`, `exportDpi`), M5 turbulence/rheology fields (`shearJetStrength`, `shearJetBands`, `thicknessViscosity`, `inkDiffusion`), M6 velocity-field fields (`velocityBrushMode`: `'directional' | 'vortex-cw' | 'vortex-ccw' | 'radial-out' | 'radial-in'`, `velocityFieldStrength`), and parametric obstacle tool fields (`obstacleShape`: `'circle' | 'ellipse' | 'airfoil'`, `obstacleAspect`, `obstacleAngle` in degrees). Updating pigment colors/opacities/paperColor/opticalMode live-recolors via Kubelka–Munk with zero re-simulation; changing physics parameters (`damping`, `viscosity`, `thicknessViscosity`, `buoyancy`, `shearJetStrength`, `shearJetBands`, pigment densities when `buoyancy != 0`, pigment viscosities when `thicknessViscosity > 0`, `wallSlip`, `advectionMode`, BCs, or shrinking `lfmWindow`) resets the LFM velocity window cleanly, and toggling `inkDiffusion` between `0` and `> 0` rebases ink flow maps cleanly.
   - `getObstacles(): ParametricObstacle[]` — returns a cloned list of active parametric obstacles.
   - `loadPreset(name)` — `'swirl' | 'vortex-pair' | 'shear-jet' | 'channel-obstacle' | 'rayleigh-taylor' | 'stone'`.
   - `applyWorkflow(name, opts?)` — atomic one-click curated workflow loader (`'traditional-marbling' | 'suminagashi-pond' | 'rayleigh-taylor-plumes' | 'jovian-bands' | 'von-karman-vortex-street'`), preserving caller `simRes`/`inkRes` with full rollback on error and single-step `'workflow'` undo.
   - `refreshColors(style?)` / `refreshDrops()` — deterministic live palette refresh (`'marbling' | 'suminagashi' | 'jovian'`) and analytic Stone drop regeneration.
-  - `applyCombPass(pass, mode?)` / `applyCombPattern(name?, opts?)` / `importSvgPattern(svgText, opts?)` / `applyCurlNoise(opts?)` — direct combing, built-in pattern preset, SVG combing import, and Curl Noise APIs.
+  - `applyCombPass(pass, mode?)` / `applyCombPattern(name?, opts?)` / `importSvgPattern(svgText, opts?)` / `applyCurlNoise(opts?)` / `applyVelocityField(field)` — direct combing, built-in pattern preset, SVG combing import, Curl Noise, and 2D vector-field injection APIs.
+  - `getTimeline()` / `editTimelineOp(start, end, fieldKey, value)` / `toggleTimelineOp(start, end, enabled?)` / `deleteTimelineOp(start, end)` / `moveTimelineRow(fromStart, fromEnd, insertBeforeIndex)` / `scrubTimeline(headIndex | null)` — non-destructive operation timeline APIs backed by atomic post-GPU-sync JS commits and single-step `'timeline'` undo.
   - `applyOp(op)` / `runRecipe(ops)` / `exportRecipe()` / `importRecipeJson(jsonText)`:
-    - Supports fluid/interaction ops (`stir`, `splat-dye` using 8-pigment slot `pigment: 0..7` + `thickness`, `add-obstacle`, `set-obstacles`, `clear-obstacles`, `step`, `config`, `preset`), M3 ink/drop ops (`drop`, `suminagashi`, `generate-stone`, `set-palette`, `clear-ink`, plus `preset.keepPalette`), M4 combing/distortion ops (`comb-pass`, `comb-pattern`, `curl-noise`), and M5 `workflow` ops.
-    - `stir` accepts an optional `project?: boolean` (defaults to `true`). When `false`, the op stamps velocity without running MGPCG pressure projection.
-    - Coalesced interactive `stir` bursts record non-final ops in a batch with `project: false` and the final op with default projection (`project` omitted), while `runRecipe(ops)` replays ops sequentially honoring each op's `project` flag so replayed state matches bit-for-bit.
+    - Supports fluid/interaction ops (`stir`, `splat-dye` using 8-pigment slot `pigment: 0..7` + `thickness`, `add-obstacle`, `set-obstacles`, `clear-obstacles`, `step`, `config`, `preset`), M3 ink/drop ops (`drop`, `suminagashi`, `generate-stone`, `set-palette`, `clear-ink`, plus `preset.keepPalette`), M4 combing/distortion ops (`comb-pass`, `comb-pattern`, `curl-noise`), M5 `workflow` ops, and M6 `velocity-brush` / `apply-velocity-field` ops.
+    - `stir` and `velocity-brush` accept an optional `project?: boolean` (defaults to `true`). When `false`, the op stamps velocity without running MGPCG pressure projection.
+    - Coalesced interactive `stir` / `velocity-brush` bursts record non-final ops in a batch with `project: false` and the final op with default projection (`project` omitted), while `runRecipe(ops)` replays ops sequentially honoring each op's `project` flag so replayed state matches bit-for-bit.
 - **Inspection & capture:**
   - `await getMetrics(): Promise<SimMetrics>` — returns `{ step, simTime, simRes, inkRes, maxDivergence, maxCellDivergence, meanDivergence, maxSpeed, kineticEnergy, enstrophy, maxMapDistortion, inkReinitCount, lastReinitTiles, totalInkVolume, nanCount, fluidCells, lastStepMs, fps }`.
   - `await readField(field, rect?): Promise<number[]>` — raw values from `'u' | 'v' | 'p' | 'div' | 'vort' | 'solid'` (at `simRes`), `'thickness'` (`M × M × 8` raw pigment thicknesses), `'dye'` (`M × M × 4` CPU-evaluated Kubelka–Munk sRGB + buoyancy density alpha), or `'psi' | 'phi'` (at `inkRes`, plain `number[]` for clean Playwright serialization).
   - `setViewMode(mode)` — `'dye' | 'thickness' | 'displacement' | 'velocity' | 'vorticity' | 'pressure' | 'divergence'`.
   - `await capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number; dpi?: number }): Promise<string>` — deterministic offscreen `COPY_SRC` render-target readback as PNG data URL (with optional injected `pHYs` DPI metadata).
+  - `await exportPrintPNG(opts: { size, dpi?, tiled?, replayInkRes?, tileSize?, viewMode? })` — offline recipe-replayed tiled `2K–8K` print PNG export with embedded `pHYs` DPI metadata, per-dimension GPU readback cache, and lossless live session restore (preserving raw muted/future timeline ops, `inkReinitCount`, and undo stack).
   - `getErrors(): GpuDiagnosticError[]` — all captured WGSL compilation & WebGPU validation errors.
   - `getAdapterInfo(): GpuAdapterSummary` — adapter description, fallback flag, present mode, limits.
+- **Toolbar hotkeys:** `1` Stir, `2` Dye, `3` Obstacle, `4` Drop, `5` Sumi, `6` Comb, `7` Vel (Right/Alt-click flips vortex/radial sign), `D` Distort (Curl Noise), `Ctrl/Cmd+Z` Undo, `P` Pause/Run, `.` Step, `R` Reset, `T` 2×2 tiled preview, `0` Fit camera, `C` Colors (Palette Dock), `H` History (Timeline Drawer).
 
 ### URL Deep-Link Query Parameters
 
@@ -171,8 +179,9 @@ Open the app with query params to jump straight to a reproducible state:
 - `&advection=lfm|semi-lagrangian`
 - `&lfmWindow=8` / `&reinitThreshold=0.5` / `&localReinit=1|0` / `&buoyancy=1.8`
 - `&shearJetStrength=0.75` / `&shearJetBands=2` / `&thicknessViscosity=0.0006` / `&inkDiffusion=0.0001` / `&obstacleAspect=0.5`
+- `&velocityBrushMode=directional|vortex-cw|vortex-ccw|radial-out|radial-in` / `&velocityFieldStrength=1.5`
 - `&optical=marbling|turbulent` / `&dropMode=physics|analytic` / `&numDrops=60` / `&dropRadius=0.065` / `&dropThickness=0.6` / `&dropSurfactant=1.0` / `&surfacePressure=1.0` / `&numColors=5` / `&paperColor=%23f4efe6`
-- `&combMode=analytic|hybrid|physical` / `&combPattern=bouquet|bouquet2way|birdwing|birdwing2way|dovetail|chrysanthemum|spiked|brushed` / `&combTines=8` / `&combSpacing=0.08` / `&combTineRadius=0.012` / `&combTineWidthScale=1.0` / `&combWakeStrength=1.2` / `&curlNoiseStrength=0.8` / `&curlNoiseScale=4` / `&exportDpi=300`
+- `&combMode=analytic|hybrid|physical` / `&combPattern=bouquet|bouquet2way|birdwing|birdwing2way|dovetail|chrysanthemum|spiked|brushed|truchet|hexagonal|hyperbolic` / `&combTines=8` / `&combSpacing=0.08` / `&combTineRadius=0.012` / `&combTineWidthScale=1.0` / `&combWakeStrength=1.2` / `&curlNoiseStrength=0.8` / `&curlNoiseScale=4` / `&exportDpi=300`
 - `&bcX=periodic|walled|inflow` / `&bcY=periodic|walled|inflow`
 - `&seed=42`
 - `&steps=100` (auto-runs `N` deterministic steps on load)
@@ -183,11 +192,11 @@ Open the app with query params to jump straight to a reproducible state:
 
 ---
 
-## Numerical Acceptance Targets (Milestones 1–5 — Verified)
+## Numerical Acceptance Targets (Milestones 1–6 — Verified)
 
 - `errors.length === 0` (zero WGSL or WebGPU validation errors)
 - `metrics.nanCount === 0` (detected via IEEE-754 exponent bitcast `>= 190u` across velocity, pressure, divergence, vorticity, and full `inkRes` 8-channel thickness/psi/phi so WGSL fast-math cannot elide `val != val`)
-- `metrics.maxDivergence <= max(1e-4, simRes^2 * 1.5e-8 * max(1, maxSpeed))` — verified across all 6 presets (including `rayleigh-taylor` under Covector/LFM and `stone`), all 5 Milestone 5 workflows, hybrid/physical combs, and curl noise across `periodic`, `walled`, and `inflow` BCs at `64²` and `256²`.
+- `metrics.maxDivergence <= max(1e-4, simRes^2 * 1.5e-8 * max(1, maxSpeed))` — verified across all 6 presets (including `rayleigh-taylor` under Covector/LFM and `stone`), all 5 Milestone 5 workflows, hybrid/physical combs, velocity brushes/fields, and curl noise across `periodic`, `walled`, and `inflow` BCs at `64²` and `256²`.
 - Smooth kinetic energy decay under viscosity (adaptive Red-Black SOR) / damping with no checkerboard pressure blowup, including thin parametric gapped baffles (preserved via finite-volume coarse face apertures) and 1-connected unsealed analytical obstacles (cylinder, ellipse, NACA 4-digit airfoil).
 - Covector/LFM retains `> 2.5×` enstrophy and `> 3×` peak vorticity over Semi-Lagrangian on `vortex-pair`, and delivers `> 3×` sharper effective interface width (`2.19 px` vs `6.74 px`) and `> 2.4×` longer rolled-up interface perimeter on 120-step `rayleigh-taylor` while remaining stable through 300+ frames with `nanCount === 0`.
 - Per-tile `localReinit` uses a two-layer reference (`dyeBase`/`phiBase` immutable for epoch `0`, `dyeInit`/`phi` mutable for local epochs `>= 1`), Eulerian `psi -> phi` distortion measurement (excluding `SOLID_EPOCH_BIT` obstacle corners so solid `(0, 0)` never bleeds into free-slip fluid), dual-threshold hysteresis seeding (`0.5×` threshold when triggered), and 9+1 race-free propagation passes (early-outing on quiet frames via `mapStats.hasDirty`). Calm epoch-0 tiles never join local reinits, reinitializing only active shear/eddy tiles (`1%–35%` of `256..4096` tiles on `rayleigh-taylor`, `vortex-pair`, `channel-obstacle`, and localized stirs at up to `256²/1024²`) while preserving calm displacement (`|psi| > 0`) and matching global-reinit sharpness with zero seam artifacts; the Diagnostics panel also reports live `Reinit Tiles` (`<count>/<total>`) and `Ink Volume`.
@@ -205,6 +214,12 @@ Open the app with query params to jump straight to a reproducible state:
   - Thickness-coupled variable viscosity $\nu(\mathbf{x}) = \nu_0 + \nu_H \operatorname{clamp}(\sum_k w_k h_k, 0, 4)$ uses a symmetric SPD MAC face-conductance Red-Black SOR solver (`build_nu_field`, `diffuse_u_var`, `diffuse_v_var`) preserving exact bare-bath identity when $\nu = 0$ and selectively damping thick pigment regions (`< 0.65×` KE vs bare bath).
   - Controlled sub-grid pigment diffusion ($D \nabla^2 h_k$ on 8 channels at `inkRes`) uses conservative zero-flux explicit substeps for small $\alpha \le 1.6$ and unclamped GS-warmed/polished implicit Red-Black SOR + single post-solve `ink_clamp_nonneg` pass for large $\alpha > 1.6$, conserving mass within `< 1%` across walled, periodic, and obstacle domains while rebasing LFM maps seamlessly on toggle.
   - Interactive obstacle dragging (`Obstacle` tool) resolves hit-test vs placement atomically via session-scoped FIFO entries inside the exclusive engine lock, applies a 2-iteration MGPCG polish pass on move/placement, validates 1-connected/unsealed domain topology live, records one canonical `set-obstacles` op + one undo checkpoint per drag, and supports all 5 curated one-click workflows (`applyWorkflow`).
+- **Milestone 6 Creative Tooling Extensions (Verified):**
+  - Alternative combing tilings (`truchet`, `hexagonal`, `hyperbolic`) conserve ink volume within `< 1.5%`, retain L2 sharpness (`> 0.78`), and keep fluid velocity zero on both periodic and walled trays.
+  - Direct velocity-field brushes (`directional`, `vortex-cw`, `vortex-ccw`, plus midpoint-centered divergence-free 4-lobe starburst `radial-out`/`radial-in` with $O(h^2)$ divergence convergence and `w <= 1e-7` cutoff), preset vector fields (`vortex-lattice`, `swirl-ring`, `radial-burst` with `sigma = 0.15` seam jump `< 0.01`), and `rg-vector` / `luma-curl` image imports all preserve `maxSpeed > 0.05`, exact `defaultMaxDivergenceLimit`, sign-flipping via Right-click, and exact JSON recipe replay.
+  - Offline tiled print export matches single-pass rendering within `<= 1 LSB` (including non-divisor edge tiles and `2×2` tiling), embeds exact `300 DPI` `pHYs` metadata (`ppmX = 11811`), sharpens edges on higher-`inkRes` replay (`64² -> 256²`), and losslessly restores live thickness, `inkReinitCount`, muted/future timeline ops, and the undo stack.
+  - Non-destructive operation timeline drawer supports inline parameter editing, mute/unmute round-trips, auto-pausing scrub playback, reorder, delete, export filtering, atomic post-GPU-sync JS commits, and 1-step `Ctrl/Cmd+Z` undo.
+  - Visual Kubelka–Munk pigment palette dock displays 8 paper-to-masstone gradient wells and 5 curated presets on desktop (`>= 1180×640`), previews edits live without pushing history until `change` commits, preserves bit-identical `thickness`, and collapses cleanly on compact/mobile viewports (`390×844`, `844×390`, `1024×480`) with zero toolbar overflow.
 
 ---
 

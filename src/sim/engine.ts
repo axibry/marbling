@@ -198,6 +198,7 @@ export class SimulationEngine {
   private pendingVelWindowReset = false;
   private suspendUndoReset = false;
   private suppressConfigEmit = false;
+  private pendingPaletteRestore = false;
   private dragObstacleSessionId = 0;
   private dragObstacleTargetIndex = -1;
   private dragObstacleOrigin: [number, number] = [0.5, 0.5];
@@ -367,7 +368,20 @@ export class SimulationEngine {
       return await fn();
     } finally {
       this.busyCount--;
+      const shouldRestorePalette =
+        this.busyCount === 0 && this.pendingPaletteRestore && !this.destroyed;
+      if (shouldRestorePalette) {
+        this.pendingPaletteRestore = false;
+      }
       release();
+      if (shouldRestorePalette) {
+        this.renderer.updatePalette(
+          this.config.pigments,
+          this.config.paperColor,
+          this.config.opticalMode,
+        );
+        this.render();
+      }
     }
   }
 
@@ -947,6 +961,34 @@ export class SimulationEngine {
     this.emitConfig();
   }
 
+  /** Updates only the GPU Kubelka-Munk palette uniform and renders immediately (no config/recipe/undo mutation). */
+  previewPalette(pigments: readonly PigmentSpec[], paperColor?: string): void {
+    if (this.destroyed || this.isBusy()) return;
+    this.pendingPaletteRestore = false;
+    this.renderer.updatePalette(
+      pigments,
+      paperColor ?? this.config.paperColor,
+      this.config.opticalMode,
+    );
+    this.render();
+  }
+
+  /** Restores the committed `config` palette uniform to the renderer after a cancelled preview. */
+  cancelPalettePreview(): void {
+    if (this.destroyed) return;
+    if (this.isBusy()) {
+      this.pendingPaletteRestore = true;
+      return;
+    }
+    this.pendingPaletteRestore = false;
+    this.renderer.updatePalette(
+      this.config.pigments,
+      this.config.paperColor,
+      this.config.opticalMode,
+    );
+    this.render();
+  }
+
   /**
    * Generates a fresh deterministic pigment palette and live-recolors the tray without re-simulating,
    * preserving each slot's physical properties (density, viscosity, surfactant).
@@ -1434,12 +1476,13 @@ export class SimulationEngine {
         this.gpu.device.queue.submit([snapEnc.finish()]);
       }
 
+      await this.gpu.device.queue.onSubmittedWorkDone();
+      backupSynced = true;
+
       this.recipeLog.replace(nextOps);
       this.timelineDisabledIndices = new Set(nextDisabled);
       this.timelineHeadIndex = nextHead;
 
-      await this.gpu.device.queue.onSubmittedWorkDone();
-      backupSynced = true;
       this.suppressConfigEmit = false;
       this.emitNotice('');
       this.emitConfig();

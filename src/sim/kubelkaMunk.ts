@@ -345,3 +345,128 @@ export function packPaletteUniform(
 
   return out;
 }
+
+export interface CuratedPalettePreset {
+  id: 'traditional-ebru' | 'suminagashi-ink' | 'jovian-ochre' | 'indigo-gold' | 'botanical';
+  name: string;
+  paperColor: string;
+  numColors: number;
+  pigments: readonly PigmentSpec[];
+}
+
+function makePaletteSpecs(
+  entries: ReadonlyArray<readonly [string, number, number?, number?, number?]>,
+): readonly PigmentSpec[] {
+  return entries.map(([color, opacity, density = 0, viscosity = 1.0, surfactant = 1.0]) => ({
+    color,
+    opacity,
+    density,
+    viscosity,
+    surfactant,
+  }));
+}
+
+/** Five curated 8-pigment palettes tuned for thin-film Kubelka-Munk marbling and turbulent scenes. */
+export const CURATED_PALETTES: readonly CuratedPalettePreset[] = [
+  {
+    id: 'traditional-ebru',
+    name: 'Ebru',
+    paperColor: '#f4efe6',
+    numColors: 5,
+    pigments: makePaletteSpecs([
+      ['#183a5c', 0.68],
+      ['#d85c4a', 0.68],
+      ['#268a86', 0.65],
+      ['#e8b954', 0.66],
+      ['#5c3c7e', 0.68],
+      ['#3a7a5c', 0.65],
+      ['#c93f5d', 0.68],
+      ['#2b2d42', 0.72],
+    ]),
+  },
+  {
+    id: 'suminagashi-ink',
+    name: 'Sumi',
+    paperColor: '#f7f4ec',
+    numColors: 4,
+    pigments: makePaletteSpecs([
+      ['#1f242d', 0.08, 0, 1.0, 1.05],
+      ['#35536b', 0.14, 0, 1.0, 1.0],
+      ['#5e6e78', 0.1, 0, 1.0, 1.05],
+      ['#8a5a44', 0.12, 0, 1.0, 1.0],
+      ['#2d4a47', 0.12, 0, 1.0, 1.0],
+      ['#738594', 0.08, 0, 1.0, 1.1],
+      ['#4e4259', 0.14, 0, 1.0, 1.0],
+      ['#a69076', 0.1, 0, 1.0, 1.05],
+    ]),
+  },
+  {
+    id: 'jovian-ochre',
+    name: 'Jovian',
+    paperColor: '#e8dcc8',
+    numColors: 5,
+    pigments: makePaletteSpecs([
+      ['#c27347', 0.74],
+      ['#dbc7a8', 0.7],
+      ['#855c47', 0.76],
+      ['#ede3cc', 0.68],
+      ['#a66b46', 0.74],
+      ['#6b4d3e', 0.78],
+      ['#d6b68a', 0.7],
+      ['#4a5568', 0.74],
+    ]),
+  },
+  {
+    id: 'indigo-gold',
+    name: 'Indigo',
+    paperColor: '#f5f1e8',
+    numColors: 4,
+    pigments: makePaletteSpecs([
+      ['#13294b', 0.76],
+      ['#d9a441', 0.72],
+      ['#2d5d8c', 0.68],
+      ['#f0d99e', 0.64],
+      ['#0f1c33', 0.82],
+      ['#b8822c', 0.74],
+      ['#5682a3', 0.62],
+      ['#7a542e', 0.72],
+    ]),
+  },
+  {
+    id: 'botanical',
+    name: 'Flora',
+    paperColor: '#f3f1e7',
+    numColors: 5,
+    pigments: makePaletteSpecs([
+      ['#2c5e42', 0.7],
+      ['#d97a66', 0.66],
+      ['#769e7d', 0.62],
+      ['#e5c168', 0.64],
+      ['#4b3b52', 0.72],
+      ['#a64b56', 0.68],
+      ['#9ab596', 0.58],
+      ['#233b33', 0.78],
+    ]),
+  },
+];
+
+/**
+ * Evaluates thin-film Kubelka-Munk sRGB preview colors for a single pigment over `paperColor`
+ * at thin (`h = 0.25`), mid (`h = 0.75`), and thick (`h = 1.8`) coverage so UI wells display
+ * authentic paper-to-masstone pigment depth gradients.
+ */
+export function computePigmentSwatchPreview(
+  spec: Pick<PigmentSpec, 'color' | 'opacity'>,
+  paperColor: string,
+): { thinHex: string; midHex: string; thickHex: string } {
+  const paper = hexToLinearRgb(paperColor);
+  const km = pigmentToKubelkaMunk(spec);
+  const thin = evalKubelkaMunkRgb([0.25], [km], paper, 1.0);
+  const mid = evalKubelkaMunkRgb([0.75], [km], paper, 1.0);
+  const thick = evalKubelkaMunkRgb([1.8], [km], paper, 1.0);
+  return {
+    thinHex: rgbToHex(thin[0], thin[1], thin[2]),
+    midHex: rgbToHex(mid[0], mid[1], mid[2]),
+    thickHex: rgbToHex(thick[0], thick[1], thick[2]),
+  };
+}

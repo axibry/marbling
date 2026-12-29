@@ -9,6 +9,7 @@ import { CanvasViewport } from './ui/viewport';
 import { createToolbar } from './ui/toolbar';
 import { createControlPane } from './ui/pane';
 import { createTimelineDrawer } from './ui/timeline';
+import { createPaletteDock } from './ui/paletteDock';
 
 const WORKFLOW_RECIPE_OVERRIDE_KEYS = new Set<string>([...RECIPE_STATE_KEYS, 'bcX', 'bcY']);
 
@@ -158,9 +159,13 @@ async function bootstrap(): Promise<void> {
   const timeline = createTimelineDrawer(leftRailHost, engine, showNotice, () => {
     toolbar?.sync();
   });
+  const paletteDock = createPaletteDock(leftRailHost, engine, showNotice, () => {
+    toolbar?.sync();
+  });
 
   const syncAllUi = () => {
     pane.syncFromEngine();
+    paletteDock.sync();
     timeline.sync();
     toolbar.sync();
     viewport.syncCursorRing();
@@ -168,6 +173,8 @@ async function bootstrap(): Promise<void> {
   };
 
   toolbar = createToolbar(toolbarHost, engine, viewport, syncAllUi, showNotice, {
+    onTogglePalette: () => paletteDock.toggle(),
+    isPaletteOpen: () => paletteDock.isOpen(),
     onToggleTimeline: () => timeline.toggle(),
     isTimelineOpen: () => timeline.isOpen(),
   });
@@ -185,6 +192,7 @@ async function bootstrap(): Promise<void> {
 
   engine.onConfigChange(() => {
     pane.syncFromEngine();
+    paletteDock.sync();
     toolbar.sync();
     viewport.syncCursorRing();
     updateHud();
