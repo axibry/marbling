@@ -221,6 +221,122 @@ describe('Velocity-field brush & vector-field image import math (Milestone 6)', 
     expect(Math.abs(dy)).toBeLessThan(1e-6);
   });
 
+  it('produces analytically divergence-free flow with strong curl for radial-out, radial-in, and radial-burst', () => {
+    const measureDivAndCurl = (
+      res: number,
+      sample: (i: number, j: number) => [number, number],
+      periodic = false,
+    ) => {
+      let maxSpeed = 0;
+      let maxDiv = 0;
+      let maxCurl = 0;
+      const jStart = periodic ? 0 : 1;
+      const jEnd = periodic ? res : res - 1;
+      const iStart = periodic ? 0 : 1;
+      const iEnd = periodic ? res : res - 1;
+      const get = (i: number, j: number) =>
+        periodic ? sample((i + res) % res, (j + res) % res) : sample(i, j);
+      for (let j = 0; j < res; j++) {
+        for (let i = 0; i < res; i++) {
+          const [u, v] = sample(i, j);
+          maxSpeed = Math.max(maxSpeed, Math.hypot(u, v));
+        }
+      }
+      for (let j = jStart; j < jEnd; j++) {
+        for (let i = iStart; i < iEnd; i++) {
+          const duDx = (get(i + 1, j)[0] - get(i - 1, j)[0]) * (0.5 * res);
+          const dvDy = (get(i, j + 1)[1] - get(i, j - 1)[1]) * (0.5 * res);
+          const dvDx = (get(i + 1, j)[1] - get(i - 1, j)[1]) * (0.5 * res);
+          const duDy = (get(i, j + 1)[0] - get(i, j - 1)[0]) * (0.5 * res);
+          maxDiv = Math.max(maxDiv, Math.abs(duDx + dvDy));
+          maxCurl = Math.max(maxCurl, Math.abs(dvDx - duDy));
+        }
+      }
+      return { maxSpeed, maxDiv, maxCurl };
+    };
+
+    // Test both radial-out and radial-in across point and diagonal drag segments (res-scaled O(h^2) convergence)
+    for (const mode of ['radial-out', 'radial-in'] as const) {
+      for (const [x0, y0, x1, y1] of [
+        [0.5, 0.5, 0.5, 0.5],
+        [0.35, 0.37, 0.65, 0.63],
+      ]) {
+        const s32 = measureDivAndCurl(32, (i, j) =>
+          evalVelocityBrushKernel(
+            (i + 0.5) / 32,
+            (j + 0.5) / 32,
+            x0,
+            y0,
+            x1,
+            y1,
+            0.18,
+            1.0,
+            mode,
+            'periodic',
+            'periodic',
+          ),
+        );
+        const s64 = measureDivAndCurl(64, (i, j) =>
+          evalVelocityBrushKernel(
+            (i + 0.5) / 64,
+            (j + 0.5) / 64,
+            x0,
+            y0,
+            x1,
+            y1,
+            0.18,
+            1.0,
+            mode,
+            'periodic',
+            'periodic',
+          ),
+        );
+        const s128 = measureDivAndCurl(128, (i, j) =>
+          evalVelocityBrushKernel(
+            (i + 0.5) / 128,
+            (j + 0.5) / 128,
+            x0,
+            y0,
+            x1,
+            y1,
+            0.18,
+            1.0,
+            mode,
+            'periodic',
+            'periodic',
+          ),
+        );
+        expect(s64.maxSpeed).toBeGreaterThan(0.5);
+        expect(s64.maxCurl).toBeGreaterThan(5.0);
+        // O(h^2) convergence: doubling resolution reduces centered-difference divergence ~4x
+        expect(s64.maxDiv).toBeLessThan(s32.maxDiv * 0.3);
+        expect(s128.maxDiv).toBeLessThan(s64.maxDiv * 0.3);
+      }
+    }
+
+    // Periodic radial-burst preset: verify full periodic wrap divergence and tiny seam jump
+    const burst = generatePresetVelocityField('radial-burst', 32, 1.0);
+    const burstStats = measureDivAndCurl(
+      32,
+      (i, j) => [burst.vectors[(j * 32 + i) * 2], burst.vectors[(j * 32 + i) * 2 + 1]],
+      true,
+    );
+    expect(burstStats.maxSpeed).toBeGreaterThan(0.5);
+    expect(burstStats.maxCurl).toBeGreaterThan(5.0);
+    expect(burstStats.maxDiv).toBeLessThan(1.5);
+
+    let maxSeamJump = 0;
+    for (let j = 0; j < 32; j++) {
+      const l = (j * 32 + 0) * 2;
+      const r = (j * 32 + 31) * 2;
+      maxSeamJump = Math.max(
+        maxSeamJump,
+        Math.hypot(burst.vectors[l] - burst.vectors[r], burst.vectors[l + 1] - burst.vectors[r + 1]),
+      );
+    }
+    expect(maxSeamJump).toBeLessThan(0.01);
+  });
+
   it('validates velocity-brush and apply-velocity-field recipe ops and keeps WGSL <= 8 storage buffers', () => {
     expect(() =>
       validateRecipeOp({

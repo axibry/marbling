@@ -271,12 +271,15 @@ export function generatePresetVelocityField(
           v = (dx / r) * ring;
         }
       } else {
-        const dx = x - 0.5;
-        const dy = y - 0.5;
-        const r2 = dx * dx + dy * dy;
-        const scale = Math.exp(-r2 / (2 * 0.16 * 0.16)) / 0.16;
-        u = dx * scale;
-        v = dy * scale;
+        const sigma = 0.15;
+        const dx = (x - 0.5) / sigma;
+        const dy = (y - 0.5) / sigma;
+        const dx2 = dx * dx;
+        const dy2 = dy * dy;
+        const diff = dx2 - dy2;
+        const w = Math.exp(-(dx2 + dy2));
+        u = 1.5 * dx * (dx2 - 3 * dy2 - 2 * dy2 * diff) * w;
+        v = 1.5 * dy * (dy2 - 3 * dx2 + 2 * dx2 * diff) * w;
       }
       const idx = (j * n + i) * 2;
       vectors[idx] = quantize4(u);
@@ -321,13 +324,14 @@ export function evalVelocityBrushKernel(
   const rel0Y = pNearY - y0;
   const len2 = segX * segX + segY * segY;
   const t = len2 > 1e-10 ? Math.max(0, Math.min(1, (rel0X * segX + rel0Y * segY) / len2)) : 0;
-  const relX = rel0X - segX * t;
-  const relY = rel0Y - segY * t;
+  const isRadial = mode === 'radial-out' || mode === 'radial-in';
+  const relX = isRadial ? pNearX - midX : rel0X - segX * t;
+  const relY = isRadial ? pNearY - midY : rel0Y - segY * t;
   const r = Math.max(radius, 1e-4);
   const d2 = relX * relX + relY * relY;
   const invR = 1 / r;
   const w = Math.exp(-d2 * invR * invR);
-  if (w <= 1e-4) return [0, 0];
+  if (w <= 1e-7) return [0, 0];
 
   const s = strength * w;
   const dx = relX * invR;
@@ -337,10 +341,22 @@ export function evalVelocityBrushKernel(
       return [dy * s, -dx * s];
     case 'vortex-ccw':
       return [-dy * s, dx * s];
-    case 'radial-out':
-      return [dx * s, dy * s];
-    case 'radial-in':
-      return [-dx * s, -dy * s];
+    case 'radial-out': {
+      const dx2 = dx * dx;
+      const dy2 = dy * dy;
+      const diff = dx2 - dy2;
+      const rx = 1.5 * dx * (dx2 - 3 * dy2 - 2 * dy2 * diff);
+      const ry = 1.5 * dy * (dy2 - 3 * dx2 + 2 * dx2 * diff);
+      return [rx * s, ry * s];
+    }
+    case 'radial-in': {
+      const dx2 = dx * dx;
+      const dy2 = dy * dy;
+      const diff = dx2 - dy2;
+      const rx = 1.5 * dx * (dx2 - 3 * dy2 - 2 * dy2 * diff);
+      const ry = 1.5 * dy * (dy2 - 3 * dx2 + 2 * dx2 * diff);
+      return [-rx * s, -ry * s];
+    }
     case 'directional': {
       const segLen = Math.sqrt(len2);
       const ux = segLen > 1e-6 ? segX / segLen : 1;

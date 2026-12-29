@@ -108,12 +108,13 @@ fn eval_brush_vel(pos: vec2<f32>) -> vec2<f32> {
   if (len2 > 1e-10) {
     t = clamp(dot(rel0, seg) / len2, 0.0, 1.0);
   }
-  let rel = rel0 - seg * t;
+  let isRadial = brushParams.mode == 3u || brushParams.mode == 4u;
+  let rel = select(rel0 - seg * t, pNear - mid, isRadial);
   let r = max(brushParams.radius, 1e-4);
   let d2 = dot(rel, rel);
   let invR = 1.0 / r;
   let w = exp(-d2 * invR * invR);
-  if (w <= 1e-4) {
+  if (w <= 1e-7) {
     return vec2<f32>(0.0);
   }
   let s = brushParams.strength * w;
@@ -127,10 +128,20 @@ fn eval_brush_vel(pos: vec2<f32>) -> vec2<f32> {
       return vec2<f32>(-dy, dx) * s;
     }
     case 3u: {
-      return vec2<f32>(dx, dy) * s;
+      let dx2 = dx * dx;
+      let dy2 = dy * dy;
+      let diff = dx2 - dy2;
+      let rx = 1.5 * dx * (dx2 - 3.0 * dy2 - 2.0 * dy2 * diff);
+      let ry = 1.5 * dy * (dy2 - 3.0 * dx2 + 2.0 * dx2 * diff);
+      return vec2<f32>(rx, ry) * s;
     }
     case 4u: {
-      return vec2<f32>(-dx, -dy) * s;
+      let dx2 = dx * dx;
+      let dy2 = dy * dy;
+      let diff = dx2 - dy2;
+      let rx = 1.5 * dx * (dx2 - 3.0 * dy2 - 2.0 * dy2 * diff);
+      let ry = 1.5 * dy * (dy2 - 3.0 * dx2 + 2.0 * dx2 * diff);
+      return vec2<f32>(-rx, -ry) * s;
     }
     default: {
       return vec2<f32>(brushParams.dirX, brushParams.dirY) * s;
