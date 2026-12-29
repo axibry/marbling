@@ -380,6 +380,8 @@ export type RecipeOp =
       thickness?: number;
       surfactant?: number;
       mode?: DropMode;
+      /** Optional interactive stroke ID grouping held Suminagashi growth pulses into one timeline row. */
+      strokeId?: number;
     }
   | {
       type: 'suminagashi';

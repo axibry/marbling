@@ -303,5 +303,27 @@ describe('Non-destructive operation timeline engine (Milestone 6)', () => {
     // Schema max bounds are enforced on commit (step.count max is 500)
     expect(() => applyTimelineRowEdit(ops, 9, 9, 'count', 501)).toThrow(/at most 500/i);
     expect(() => applyTimelineRowEdit(ops, 9, 9, 'count', 500)).not.toThrow();
+
+    // Held Suminagashi drop pulses sharing a strokeId collapse into one timeline row across interleaved steps
+    const sumiOps: RecipeOp[] = [
+      { type: 'config', patch: { simRes: 64, inkRes: 128 } },
+      { type: 'preset', name: 'stone' },
+      { type: 'drop', x: 0.5, y: 0.5, radius: 0.024, pigment: 0, thickness: 0.6, mode: 'analytic', strokeId: 9 },
+      { type: 'step', count: 1, dt: 1 / 60 },
+      { type: 'drop', x: 0.5, y: 0.5, radius: 0.02, pigment: 0, thickness: 0.6, mode: 'analytic', strokeId: 9 },
+      { type: 'drop', x: 0.5, y: 0.5, radius: 0.02, pigment: -1, thickness: 0, mode: 'analytic', strokeId: 10 },
+      { type: 'drop', x: 0.5, y: 0.5, radius: 0.02, pigment: -1, thickness: 0, mode: 'analytic', strokeId: 10 },
+    ];
+    const sumiRows = buildTimelineRows(sumiOps);
+    expect(sumiRows).toHaveLength(4); // config, preset, Sumi P1 ×2, Sumi Clear ×2
+    expect(sumiRows[2].label).toBe('Sumi P1 ×2');
+    expect(sumiRows[2].opCount).toBe(2);
+    expect(sumiRows[2].startIndex).toBe(2);
+    expect(sumiRows[2].endIndex).toBe(4);
+    expect(sumiRows[3].label).toBe('Sumi Clear ×2');
+    expect(sumiRows[3].opCount).toBe(2);
+    const mutedSumi = toggleTimelineRange(sumiOps, new Set(), sumiRows[2].startIndex, sumiRows[2].endIndex);
+    expect(mutedSumi).toEqual(new Set([2, 4]));
   });
 });
+

@@ -802,7 +802,12 @@ export class SimulationEngine {
 
   private bumpStrokeIdAbove(ops: readonly RecipeOp[]): void {
     for (const op of ops) {
-      if (op.type === 'stir' || op.type === 'velocity-brush' || op.type === 'splat-dye') {
+      if (
+        op.type === 'stir' ||
+        op.type === 'velocity-brush' ||
+        op.type === 'splat-dye' ||
+        op.type === 'drop'
+      ) {
         if (op.strokeId !== undefined && op.strokeId >= this.nextStrokeId) {
           this.nextStrokeId = op.strokeId + 1;
         }
@@ -3470,7 +3475,8 @@ export class SimulationEngine {
       const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
       const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
       const preserveTurbulence = op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
-      const opPushUndo = undoPolicy === 'discrete';
+      const opPushUndo =
+        undoPolicy === 'discrete' && !(op.type === 'drop' && op.strokeId !== undefined);
       if (
         skipInvalidInteractiveObstacles &&
         (op.type === 'add-obstacle' || op.type === 'set-obstacles')
@@ -3646,6 +3652,7 @@ export class SimulationEngine {
           thickness,
           surfactant,
           mode,
+          ...(op.strokeId !== undefined ? { strokeId: op.strokeId } : {}),
         };
         break;
       }

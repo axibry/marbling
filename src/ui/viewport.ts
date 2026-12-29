@@ -3,7 +3,11 @@ import {
   buildInteractiveCombPolylinePass,
   getCombTineOffsets,
 } from '../sim/combMath';
-import { computeEffectiveDropParams } from '../sim/dropMath';
+import {
+  SUMI_HOLD_INTERVAL_MS,
+  computeEffectiveDropParams,
+  computeSumiHoldPulse,
+} from '../sim/dropMath';
 import {
   VELOCITY_STAMP_MIN_INTERVAL_MS,
   computeDirectionalBrushDragStrength,
@@ -30,6 +34,8 @@ import {
 } from '../sim/types';
 
 export { computeDraggedObstaclePos };
+
+export type SumiInputMode = 'contact' | 'stack';
 
 export interface TraySegment {
   x0: number;
@@ -389,6 +395,17 @@ export class CanvasViewport {
   private velDragAccumDist = 0;
   private velHoldTray: [number, number] = [0.5, 0.5];
   private velHoldRafId: number | null = null;
+  private sumiInputMode: SumiInputMode = 'contact';
+  private sumiAlternateClear = true;
+  private sumiNextIsClear = false;
+  private sumiHoldTray: [number, number] = [0.5, 0.5];
+  private sumiHoldPigment = 0;
+  private sumiHoldIsClear = false;
+  private sumiHoldPulseIndex = 0;
+  private sumiHoldAccumArea = 0;
+  private sumiHoldLastPulseTime = 0;
+  private sumiHoldRafId: number | null = null;
+  private readonly toolChangeListeners = new Set<(tool: ToolMode) => void>();
 
   constructor(
     viewportEl: HTMLElement,
@@ -554,12 +571,53 @@ export class CanvasViewport {
   }
 
   setTool(tool: ToolMode): void {
+    const changed = this.tool !== tool;
     this.tool = tool;
     this.syncCursorRing();
+    if (changed) {
+      for (const listener of this.toolChangeListeners) {
+        listener(tool);
+      }
+    }
   }
 
   getTool(): ToolMode {
     return this.tool;
+  }
+
+  onToolChange(listener: (tool: ToolMode) => void): () => void {
+    this.toolChangeListeners.add(listener);
+    return () => this.toolChangeListeners.delete(listener);
+  }
+
+  getSumiInputMode(): SumiInputMode {
+    return this.sumiInputMode;
+  }
+
+  setSumiInputMode(mode: SumiInputMode): void {
+    this.sumiInputMode = mode;
+    this.syncCursorRing();
+  }
+
+  getSumiAlternateClear(): boolean {
+    return this.sumiAlternateClear;
+  }
+
+  setSumiAlternateClear(alternate: boolean): void {
+    this.sumiAlternateClear = alternate;
+    if (!alternate) {
+      this.sumiNextIsClear = false;
+    }
+    this.syncCursorRing();
+  }
+
+  isSumiNextClear(): boolean {
+    return this.sumiInputMode === 'contact' && this.sumiAlternateClear && this.sumiNextIsClear;
+  }
+
+  resetSumiAlternation(): void {
+    this.sumiNextIsClear = false;
+    this.syncCursorRing();
   }
 
   syncCursorRing(): void {
@@ -679,7 +737,7 @@ export class CanvasViewport {
     let borderColor = 'rgba(255, 255, 255, 0.72)';
     let borderStyle = 'solid';
 
-    if (activeTool === 'drop' || activeTool === 'suminagashi') {
+    if (activeTool === 'drop') {
       const slot = this.engine.peekNextDropPigment();
       const pig = cfg.pigments[slot];
       const surf = Math.max(0.15, (pig?.surfactant ?? 1.0) * cfg.dropSurfactant);
@@ -690,9 +748,42 @@ export class CanvasViewport {
         cfg.surfacePressure,
         surf,
       );
-      trayRadius = activeTool === 'suminagashi' ? eff.radius * 1.45 : eff.radius;
+      trayRadius = eff.radius;
       borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.85)';
-      borderStyle = activeTool === 'suminagashi' ? 'dashed' : 'solid';
+      borderStyle = 'solid';
+    } else if (activeTool === 'suminagashi') {
+      if (this.sumiInputMode === 'stack') {
+        const slot = this.engine.peekNextDropPigment();
+        const pig = cfg.pigments[slot];
+        const surf = Math.max(0.15, (pig?.surfactant ?? 1.0) * cfg.dropSurfactant);
+        const eff = computeEffectiveDropParams(
+          cfg.dropRadius,
+          cfg.dropThickness,
+          this.engine.getCachedTotalInkVolume(),
+          cfg.surfacePressure,
+          surf,
+        );
+        trayRadius = eff.radius * 1.45;
+        borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.85)';
+        borderStyle = 'dashed';
+      } else if (this.isDrawing && this.strokeTool === 'suminagashi') {
+        trayRadius = Math.max(0.015, Math.sqrt(Math.max(0, this.sumiHoldAccumArea) / Math.PI));
+        const pig = this.sumiHoldPigment >= 0 ? cfg.pigments[this.sumiHoldPigment] : undefined;
+        borderColor = this.sumiHoldIsClear
+          ? 'rgba(255, 255, 255, 0.9)'
+          : (pig?.color ?? 'rgba(255, 255, 255, 0.85)');
+        borderStyle = this.sumiHoldIsClear ? 'dashed' : 'solid';
+      } else {
+        const nextClear = this.sumiAlternateClear && this.sumiNextIsClear;
+        const slot = this.engine.peekNextDropPigment();
+        const pig = cfg.pigments[slot];
+        const initPulse = computeSumiHoldPulse(cfg.dropRadius, 0, 0);
+        trayRadius = initPulse ? initPulse.effectiveRadius : Math.max(0.015, cfg.dropRadius * 0.45);
+        borderColor = nextClear
+          ? 'rgba(255, 255, 255, 0.88)'
+          : (pig?.color ?? 'rgba(255, 255, 255, 0.85)');
+        borderStyle = nextClear ? 'dashed' : 'solid';
+      }
     } else if (activeTool === 'dye') {
       const slot =
         this.isDrawing && this.strokeTool === 'dye'
@@ -835,9 +926,65 @@ export class CanvasViewport {
     this.velHoldRafId = requestAnimationFrame(tick);
   }
 
+  private stopSumiHoldLoop(): void {
+    if (this.sumiHoldRafId !== null) {
+      cancelAnimationFrame(this.sumiHoldRafId);
+      this.sumiHoldRafId = null;
+    }
+    this.sumiHoldPulseIndex = 0;
+    this.sumiHoldAccumArea = 0;
+  }
+
+  private emitSumiHoldPulse(cfg: ReturnType<SimulationEngine['getConfig']>): boolean {
+    const pulse = computeSumiHoldPulse(cfg.dropRadius, this.sumiHoldPulseIndex, this.sumiHoldAccumArea);
+    if (!pulse) return false;
+    this.sumiHoldPulseIndex++;
+    this.sumiHoldAccumArea = pulse.nextArea;
+    this.sumiHoldLastPulseTime = performance.now();
+    this.enqueueOps([
+      {
+        type: 'drop',
+        x: this.sumiHoldTray[0],
+        y: this.sumiHoldTray[1],
+        radius: pulse.pulseRadius,
+        pigment: this.sumiHoldPigment,
+        thickness: this.sumiHoldIsClear ? 0 : cfg.dropThickness,
+        ...(this.sumiHoldIsClear ? { surfactant: cfg.dropSurfactant * 1.25 } : {}),
+        mode: cfg.dropMode,
+        ...(this.activeStrokeId > 0 ? { strokeId: this.activeStrokeId } : {}),
+      },
+    ]);
+    this.syncCursorRing();
+    return true;
+  }
+
+  private startSumiHoldLoop(): void {
+    if (this.sumiHoldRafId !== null) {
+      cancelAnimationFrame(this.sumiHoldRafId);
+      this.sumiHoldRafId = null;
+    }
+    const tick = () => {
+      if (!this.isDrawing || this.strokeTool !== 'suminagashi' || this.sumiInputMode !== 'contact') {
+        this.sumiHoldRafId = null;
+        return;
+      }
+      const now = performance.now();
+      if (now - this.sumiHoldLastPulseTime >= SUMI_HOLD_INTERVAL_MS && !this.engine.hasPendingInteractiveOps()) {
+        const emitted = this.emitSumiHoldPulse(this.engine.getConfig());
+        if (!emitted) {
+          this.sumiHoldRafId = null;
+          return;
+        }
+      }
+      this.sumiHoldRafId = requestAnimationFrame(tick);
+    };
+    this.sumiHoldRafId = requestAnimationFrame(tick);
+  }
+
   private resetInputState(): void {
     this.clearObstacleDragState();
     this.stopVelHoldLoop();
+    this.stopSumiHoldLoop();
     this.activePointerId = null;
     this.isPanning = false;
     this.isDrawing = false;
@@ -897,7 +1044,10 @@ export class CanvasViewport {
 
       const isPanAction = e.button === 1 || this.spaceHeld;
       const supportsRightClick =
-        this.tool === 'obstacle' || this.tool === 'drop' || this.tool === 'velocity';
+        this.tool === 'obstacle' ||
+        this.tool === 'drop' ||
+        this.tool === 'suminagashi' ||
+        this.tool === 'velocity';
       if (!isPanAction && e.button !== 0 && !(e.button === 2 && supportsRightClick)) {
         return;
       }
@@ -923,7 +1073,10 @@ export class CanvasViewport {
       this.strokeTool = this.tool;
       this.stirUndoQueued = false;
       this.activeStrokeId =
-        this.strokeTool === 'stir' || this.strokeTool === 'velocity' || this.strokeTool === 'dye'
+        this.strokeTool === 'stir' ||
+        this.strokeTool === 'velocity' ||
+        this.strokeTool === 'dye' ||
+        (this.strokeTool === 'suminagashi' && this.sumiInputMode === 'contact')
           ? this.engine.allocateStrokeId()
           : 0;
       this.eraseMode = e.button === 2 || e.altKey;
@@ -1004,6 +1157,17 @@ export class CanvasViewport {
       } else if (this.strokeTool === 'dye') {
         this.engine.enqueueInteractiveUndoCheckpoint(prevAutoPigmentCursor);
         this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+      } else if (this.strokeTool === 'suminagashi' && this.sumiInputMode === 'contact') {
+        const isClear = this.eraseMode || (this.sumiAlternateClear && this.sumiNextIsClear);
+        this.sumiHoldIsClear = isClear;
+        this.sumiHoldPigment = isClear ? -1 : this.engine.consumeNextDropPigment();
+        this.sumiHoldTray = [tx, ty];
+        this.sumiHoldPulseIndex = 0;
+        this.sumiHoldAccumArea = 0;
+        this.sumiHoldLastPulseTime = performance.now();
+        this.engine.enqueueInteractiveUndoCheckpoint(prevAutoPigmentCursor);
+        this.emitSumiHoldPulse(cfg);
+        this.startSumiHoldLoop();
       } else if (this.strokeTool === 'velocity') {
         if (cfg.velocityBrushMode !== 'directional') {
           this.stirUndoQueued = true;
@@ -1059,6 +1223,10 @@ export class CanvasViewport {
             this.combPath.push([tx, ty]);
             this.combScreenPath.push([e.clientX, e.clientY]);
           }
+          this.lastCanvasU = u1;
+          this.lastCanvasV = v1;
+        } else if (this.strokeTool === 'suminagashi' && this.sumiInputMode === 'contact') {
+          this.sumiHoldTray = mapCanvasPointToTray(u1, v1, cfg.tiledPreview);
           this.lastCanvasU = u1;
           this.lastCanvasV = v1;
         } else if (this.strokeTool === 'obstacle' && !this.eraseMode && this.dragObstacleSessionId > 0) {
@@ -1155,8 +1323,19 @@ export class CanvasViewport {
         }
       }
 
+      if (
+        commitComb &&
+        this.isDrawing &&
+        this.strokeTool === 'suminagashi' &&
+        this.sumiInputMode === 'contact' &&
+        this.sumiAlternateClear
+      ) {
+        this.sumiNextIsClear = this.eraseMode ? false : !this.sumiHoldIsClear;
+      }
+
       this.clearObstacleDragState();
       this.stopVelHoldLoop();
+      this.stopSumiHoldLoop();
       this.activePointerId = null;
       this.isPanning = false;
       this.isDrawing = false;

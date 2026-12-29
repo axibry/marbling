@@ -150,7 +150,10 @@ function describeOp(op: RecipeOp, opCount: number): { label: string; summary: st
       return { label: 'Workflow', summary: `${op.name}${op.seed !== undefined ? ` #${op.seed}` : ''}` };
     case 'drop':
       return {
-        label: op.pigment < 0 ? 'Clear Drop' : `Drop P${op.pigment + 1}`,
+        label:
+          op.pigment < 0
+            ? `${opCount > 1 ? 'Sumi Clear' : 'Clear Drop'}${segTag}`
+            : `${opCount > 1 ? `Sumi P${op.pigment + 1}` : `Drop P${op.pigment + 1}`}${segTag}`,
         summary: `(${fmt(op.x)}, ${fmt(op.y)}) r=${fmt(op.radius, 3)}`,
       };
     case 'suminagashi':
@@ -232,8 +235,13 @@ export function formatStepSummary(count: number, _dt?: number): string {
 
 function isStrokeOp(
   op: RecipeOp,
-): op is Extract<RecipeOp, { type: 'stir' | 'velocity-brush' | 'splat-dye' }> {
-  return op.type === 'stir' || op.type === 'velocity-brush' || op.type === 'splat-dye';
+): op is Extract<RecipeOp, { type: 'stir' | 'velocity-brush' | 'splat-dye' | 'drop' }> {
+  return (
+    op.type === 'stir' ||
+    op.type === 'velocity-brush' ||
+    op.type === 'splat-dye' ||
+    op.type === 'drop'
+  );
 }
 
 function cloneRepresentativeOp(op: RecipeOp, stripVectors: boolean): RecipeOp {

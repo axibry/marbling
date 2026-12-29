@@ -622,6 +622,7 @@ export function validateRecipeOp(op: RecipeOp): void {
       if (op.mode !== undefined && !isValidDropMode(op.mode)) {
         throw new Error(`Invalid drop.mode "${String(op.mode)}". Expected one of: ${VALID_DROP_MODES.join(', ')}`);
       }
+      assertOptionalStrokeId(op.strokeId, 'drop');
       return;
     }
     case 'suminagashi': {
