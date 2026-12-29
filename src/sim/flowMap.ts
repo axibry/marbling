@@ -47,6 +47,9 @@ export class FlowMapSystem {
   private dvRing: StorageBuffer;
   private uPreDelta: StorageBuffer;
   private vPreDelta: StorageBuffer;
+  private outflowSl: StorageBuffer;
+  private _pOut: StorageBuffer;
+  private _zeroPOut: StorageBuffer;
   private readonly ringMeta: StorageBuffer;
 
   // Decoupled 8-channel ink (2 * M * M vec4f) & flow-map buffers at inkRes
@@ -92,6 +95,8 @@ export class FlowMapSystem {
     | 'lfm_advance_slot'
     | 'lfm_advect_u'
     | 'lfm_advect_v'
+    | 'lfm_compute_outflow_sl'
+    | 'lfm_build_outflow_gauge'
     | 'apply_buoyancy_v'
     | 'record_delta_u'
     | 'record_delta_v'
@@ -137,6 +142,9 @@ export class FlowMapSystem {
     this.dvRing = simBufs.dvRing;
     this.uPreDelta = simBufs.uPreDelta;
     this.vPreDelta = simBufs.vPreDelta;
+    this.outflowSl = simBufs.outflowSl;
+    this._pOut = simBufs.pOut;
+    this._zeroPOut = simBufs.zeroPOut;
     this.ringMeta = new StorageBuffer(gpu, 'lfm:ringMeta', 40, 4);
 
     const inkBufs = this.allocateInkBuffers(inkRes);
@@ -170,6 +178,8 @@ export class FlowMapSystem {
         'lfm_advance_slot',
         'lfm_advect_u',
         'lfm_advect_v',
+        'lfm_compute_outflow_sl',
+        'lfm_build_outflow_gauge',
         'apply_buoyancy_v',
         'record_delta_u',
         'record_delta_v',
@@ -221,6 +231,14 @@ export class FlowMapSystem {
     return this.mapStats;
   }
 
+  get outflowPressureBuffer(): StorageBuffer {
+    return this._pOut;
+  }
+
+  get zeroOutflowPressureBuffer(): StorageBuffer {
+    return this._zeroPOut;
+  }
+
   get tilesPerSide(): number {
     return Math.max(1, this._inkRes >> 4);
   }
@@ -240,6 +258,9 @@ export class FlowMapSystem {
       dvRing: new StorageBuffer(this.gpu, `lfm:dvRing:${n}`, vStride * MAX_LFM_WINDOW, 4),
       uPreDelta: new StorageBuffer(this.gpu, `lfm:uPreDelta:${n}`, uStride, 4),
       vPreDelta: new StorageBuffer(this.gpu, `lfm:vPreDelta:${n}`, vStride, 4),
+      outflowSl: new StorageBuffer(this.gpu, `lfm:outflowSl:${n}`, 4 * n, 4),
+      pOut: new StorageBuffer(this.gpu, `lfm:pOut:${n}`, 2 * n, 4),
+      zeroPOut: new StorageBuffer(this.gpu, `lfm:zeroPOut:${n}`, 2 * n, 4),
     };
   }
 
@@ -271,6 +292,9 @@ export class FlowMapSystem {
       this.dvRing,
       this.uPreDelta,
       this.vPreDelta,
+      this.outflowSl,
+      this._pOut,
+      this._zeroPOut,
     ];
     this.simRes = newSimRes;
     const next = this.allocateSimBuffers(newSimRes);
@@ -280,6 +304,9 @@ export class FlowMapSystem {
     this.dvRing = next.dvRing;
     this.uPreDelta = next.uPreDelta;
     this.vPreDelta = next.vPreDelta;
+    this.outflowSl = next.outflowSl;
+    this._pOut = next.pOut;
+    this._zeroPOut = next.zeroPOut;
     this.ringMeta.clear();
     this.clearBindCaches();
     for (const buf of old) buf.destroy();
@@ -520,6 +547,33 @@ export class FlowMapSystem {
   }
 
   /**
+   * Computes 1-step midpoint-RK2 SL advected velocities along open outflow strips only (`O(N)`).
+   * Must be invoked after `storeMidpointVelocity` (when `grid.u/v.write` still holds `u^k, v^k`)
+   * and before `encodeLfmVelocityPullback` overwrites `grid.u/v.write`.
+   */
+  encodeOutflowSl(encoder: GPUCommandEncoder, grid: MacGrid): void {
+    const n = grid.n;
+    const pass = encoder.beginComputePass({ label: 'lfm:outflow-sl' });
+    this.lfmKernels.lfm_compute_outflow_sl.dispatch1D(
+      pass,
+      [
+        this.lfmAdvectUniform,
+        this.uRing,
+        this.vRing,
+        this.ringMeta,
+        grid.u.write,
+        grid.v.write,
+        null,
+        grid.solid,
+        this.outflowSl,
+      ],
+      n,
+      64,
+    );
+    pass.end();
+  }
+
+  /**
    * Performs coupled RK4 backward flow-map + pure SL(2) Jacobian covector pullback through
    * `uRing/vRing[0..ringMeta.activeLen-1]`, writing into `grid.u.write/v.write`, swapping `grid.u/v`,
    * and reducing peak `||J||_F^2` into `ringMeta.maxFrob2Bits`.
@@ -562,6 +616,35 @@ export class FlowMapSystem {
     pass.end();
     grid.u.swap();
     grid.v.swap();
+  }
+
+  /**
+   * Integrates tangential Weber gauge differences `(m_t - v_SL)` along open outflow boundaries
+   * into `outflowPressureBuffer` (`p_out = -varphi + C + p_DK`) and writes gauge-free normal velocities
+   * (`u_SL`, `v_SL`) onto outflow faces so MGPCG matches physical `p_phys = 0` exactly.
+   */
+  encodeBuildOutflowGauge(encoder: GPUCommandEncoder, grid: MacGrid): void {
+    const pass = encoder.beginComputePass({ label: 'lfm:outflow-gauge' });
+    this.lfmKernels.lfm_build_outflow_gauge.dispatch1D(
+      pass,
+      [
+        this.lfmAdvectUniform,
+        null,
+        null,
+        null,
+        this.outflowSl,
+        null,
+        null,
+        grid.solid,
+        this._pOut,
+        null,
+        grid.u.read,
+        grid.v.read,
+      ],
+      1,
+      1,
+    );
+    pass.end();
   }
 
   /**
@@ -996,6 +1079,9 @@ export class FlowMapSystem {
     this.dvRing.destroy();
     this.uPreDelta.destroy();
     this.vPreDelta.destroy();
+    this.outflowSl.destroy();
+    this._pOut.destroy();
+    this._zeroPOut.destroy();
     this.ringMeta.destroy();
 
     this._dye.destroy();

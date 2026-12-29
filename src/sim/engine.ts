@@ -442,7 +442,9 @@ export class SimulationEngine {
                   ? 'Obstacle blocked: no open fluid would remain.'
                   : status === 'sealed-edge'
                     ? 'Obstacle blocked: would seal an inflow or outflow edge.'
-                    : 'Obstacle blocked: would trap a pocket of fluid.';
+                    : status === 'split-outflow'
+                      ? 'Obstacle blocked: would split an open outflow edge.'
+                      : 'Obstacle blocked: would trap a pocket of fluid.';
               this.emitNotice(reason);
             } else {
               const pushUndo = !this.dragObstacleUndoPushed;
@@ -753,6 +755,7 @@ export class SimulationEngine {
     if (status === 'ok') return null;
     if (status === 'empty') return 'Obstacle blocked: no open fluid would remain.';
     if (status === 'sealed-edge') return 'Obstacle blocked: would seal an inflow or outflow edge.';
+    if (status === 'split-outflow') return 'Obstacle blocked: would split an open outflow edge.';
     return 'Obstacle blocked: would trap a pocket of fluid.';
   }
 
@@ -1877,8 +1880,13 @@ export class SimulationEngine {
     encoder: GPUCommandEncoder,
     iters = this.config.mgpcgIters,
     polishIters = 0,
+    useOutflowGauge = false,
   ): void {
     const n = this.grid.n;
+    const pOutPrimary = useOutflowGauge
+      ? this.flowMap.outflowPressureBuffer
+      : this.flowMap.zeroOutflowPressureBuffer;
+    const pOutZero = this.flowMap.zeroOutflowPressureBuffer;
 
     // Enforce MAC BCs
     {
@@ -1911,6 +1919,7 @@ export class SimulationEngine {
           this.grid.solid,
           this.grid.div,
           this.grid.rhs,
+          pOutPrimary,
         ],
         n,
         n,
@@ -1938,6 +1947,9 @@ export class SimulationEngine {
           null,
           this.grid.p,
           this.grid.solid,
+          null,
+          null,
+          pOutPrimary,
         ],
         n + 1,
         n,
@@ -1950,6 +1962,9 @@ export class SimulationEngine {
           this.grid.v.read,
           this.grid.p,
           this.grid.solid,
+          null,
+          null,
+          pOutPrimary,
         ],
         n,
         n + 1,
@@ -1974,7 +1989,7 @@ export class SimulationEngine {
     }
 
     // Optional iterative-refinement polish pass: eliminates f32 pressure-gradient cancellation
-    // when projecting large multi-step covector potentials m = T^T u_0 = u + grad(q).
+    // when projecting large multi-step covector potentials m = T^T u_0 = u - grad(varphi).
     if (polishIters > 0) {
       // Stash primary physical pressure in vort (untouched by solver/project, overwritten below)
       this.grid.vort.copyFrom(encoder, this.grid.p);
@@ -1990,6 +2005,7 @@ export class SimulationEngine {
             this.grid.solid,
             this.grid.div,
             this.grid.rhs,
+            pOutZero,
           ],
           n,
           n,
@@ -2013,6 +2029,9 @@ export class SimulationEngine {
             null,
             this.grid.p,
             this.grid.solid,
+            null,
+            null,
+            pOutZero,
           ],
           n + 1,
           n,
@@ -2025,6 +2044,9 @@ export class SimulationEngine {
             this.grid.v.read,
             this.grid.p,
             this.grid.solid,
+            null,
+            null,
+            pOutZero,
           ],
           n,
           n + 1,
@@ -2173,6 +2195,8 @@ export class SimulationEngine {
       // Prepare shared full-step LFM uniform once for this command encoder
       this.flowMap.prepareLfmStepUniform(this.config, dt);
 
+      const hasOutflow = this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
+
       // 1. Midpoint velocity predictor u^k -> u^{k+1/2} (RK2 SL half-step + half buoyancy/shear + MGPCG)
       this.encodeSemiLagrangianVelAdvect(encoder, this.simParamsHalfBuf);
       if (hasBuoyancy) {
@@ -2184,14 +2208,26 @@ export class SimulationEngine {
       this.encodeBoundaryAndProject(encoder, Math.min(this.config.mgpcgIters, 6), 0);
       this.flowMap.storeMidpointVelocity(encoder, this.grid);
 
+      // 1b. When open outflow boundaries are active, compute 1-step midpoint-RK2 SL velocities along
+      // the outflow strip while grid.u/v.write still holds u^k, v^k (before pullback overwrites .write).
+      if (hasOutflow) {
+        this.flowMap.encodeOutflowSl(encoder, this.grid);
+      }
+
       // 2. Coupled RK4 backward flow-map + pure SL(2) Jacobian covector pullback through velocity ring
       this.flowMap.encodeLfmVelocityPullback(encoder, this.grid);
 
+      // 2b. Extract exact discrete Weber gauge potential p_out = -varphi + C along open outflow edges
+      // so Dirichlet pressure projection cancels the covector gauge and preserves physical p_phys = 0.
+      if (hasOutflow) {
+        this.flowMap.encodeBuildOutflowGauge(encoder, this.grid);
+      }
+
       // 3. Apply non-gradient external/viscous impulses and record Duhamel delta into ring buffer.
-      // When viscosity or zonal shear-jet forcing is active, project m = u + grad(q) to divergence-free u*
-      // first so neither Laplacian wall stencils nor zonal row-mean calculations see the Bernoulli potential grad(q).
+      // When viscosity or zonal shear-jet forcing is active, project m = u - grad(varphi) to divergence-free u*
+      // first so neither Laplacian wall stencils nor zonal row-mean calculations see the Weber potential grad(varphi).
       if (hasViscosity || hasShearJet) {
-        this.encodeBoundaryAndProject(encoder, this.config.mgpcgIters, 0);
+        this.encodeBoundaryAndProject(encoder, this.config.mgpcgIters, 0, hasOutflow);
         this.flowMap.encodeSnapshotPreDelta(encoder, this.grid);
         if (hasBuoyancy) {
           this.flowMap.encodeBuoyancy(encoder, this.grid, this.config, dt, false);
@@ -2214,6 +2250,7 @@ export class SimulationEngine {
         encoder,
         this.config.mgpcgIters,
         this.config.mgpcgIters >= 6 ? 2 : 0,
+        hasOutflow && !(hasViscosity || hasShearJet),
       );
 
       // 5. GPU-resident adaptive velocity-window reset (when activeLen >= lfmWindow or peak ||J||_F^2 > threshold)
@@ -2441,7 +2478,7 @@ export class SimulationEngine {
     const candidate = new Float32Array(n * n);
     const nextSolidCount = rasterizeObstacles(normalized, candidate, n, this.config.bcX, this.config.bcY);
     if (!isDomainConnectedAndUnsealed(candidate, n, this.config.bcX, this.config.bcY)) {
-      throw new Error('Obstacle placement would disconnect the fluid domain or seal an inflow/outflow edge.');
+      throw new Error('Obstacle placement would disconnect the fluid domain, seal an edge, or split an open outflow edge.');
     }
 
     if (pushUndo) {
@@ -2540,7 +2577,7 @@ export class SimulationEngine {
             const cand = new Float32Array(this.grid.n * this.grid.n);
             rasterizeObstacles(simObstacles, cand, this.grid.n, this.config.bcX, this.config.bcY);
             if (!isDomainConnectedAndUnsealed(cand, this.grid.n, this.config.bcX, this.config.bcY)) {
-              throw new Error('Obstacle placement would disconnect the fluid domain or seal an inflow/outflow edge.');
+              throw new Error('Obstacle placement would disconnect the fluid domain, seal an edge, or split an open outflow edge.');
             }
           }
         }

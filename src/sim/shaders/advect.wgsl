@@ -56,7 +56,15 @@ fn sample_u(px_in: f32, py_in: f32) -> f32 {
   if (params.bcX == 2u && px <= 0.0) {
     let jRow = inflow_edge_index(py, params.bcY, n);
     let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5;
-    return select(0.0, params.inflowSpeed, inflowOpen);
+    let ambDecayY = select(1.0, exp(-(py - nf) / (nf * 0.02)), params.bcY == 2u && py > nf);
+    return select(0.0, params.inflowSpeed * ambDecayY, inflowOpen);
+  }
+  var amb_decay = 1.0;
+  if (params.bcX == 2u && px > nf) {
+    amb_decay *= exp(-(px - nf) / (nf * 0.02));
+  }
+  if (params.bcY == 2u && py > nf) {
+    amb_decay *= exp(-(py - nf) / (nf * 0.02));
   }
   // Note: when bcY == 2u and py <= 0.0, tangential u extrapolates with zero normal
   // gradient (du/dy = 0 via clamp below) so uniform inflow remains irrotational.
@@ -113,7 +121,7 @@ fn sample_u(px_in: f32, py_in: f32) -> f32 {
 
   let a = mix(u00, u10, tx);
   let b = mix(u01, u11, tx);
-  return mix(a, b, ty) * slip_scale;
+  return mix(a, b, ty) * slip_scale * amb_decay;
 }
 
 // Sample vertical velocity v at grid coordinates (px, py) in [0, N]^2.
@@ -129,7 +137,15 @@ fn sample_v(px_in: f32, py_in: f32) -> f32 {
   if (params.bcY == 2u && py <= 0.0) {
     let iCol = inflow_edge_index(px, params.bcX, n);
     let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5;
-    return select(0.0, params.inflowSpeed, inflowOpen);
+    let ambDecayX = select(1.0, exp(-(px - nf) / (nf * 0.02)), params.bcX == 2u && px > nf);
+    return select(0.0, params.inflowSpeed * ambDecayX, inflowOpen);
+  }
+  var amb_decay = 1.0;
+  if (params.bcX == 2u && px > nf) {
+    amb_decay *= exp(-(px - nf) / (nf * 0.02));
+  }
+  if (params.bcY == 2u && py > nf) {
+    amb_decay *= exp(-(py - nf) / (nf * 0.02));
   }
   // Note: when bcX == 2u and px <= 0.0, tangential v extrapolates with zero normal
   // gradient (dv/dx = 0 via clamp below) so uniform inflow remains irrotational.
@@ -185,7 +201,7 @@ fn sample_v(px_in: f32, py_in: f32) -> f32 {
 
   let a = mix(v00, v10, tx);
   let b = mix(v01, v11, tx);
-  return mix(a, b, ty) * slip_scale;
+  return mix(a, b, ty) * slip_scale * amb_decay;
 }
 
 fn backtrace_rk2(pos: vec2<f32>) -> vec2<f32> {

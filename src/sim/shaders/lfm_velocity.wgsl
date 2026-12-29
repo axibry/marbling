@@ -46,6 +46,8 @@ struct RingMeta {
 @group(0) @binding(7) var<storage, read> solid: array<f32>;
 @group(0) @binding(8) var<storage, read_write> outField: array<f32>;
 @group(0) @binding(9) var<storage, read> dyeRo: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read_write> uRw: array<f32>;
+@group(0) @binding(11) var<storage, read_write> vRw: array<f32>;
 
 fn wrap_f(x: f32, n: f32) -> f32 {
   return x - floor(x / n) * n;
@@ -591,6 +593,7 @@ fn lfm_covector_pullback(pos: vec2<f32>) -> vec3<f32> {
   var mAcc = vec2<f32>(0.0, 0.0);
   var elapsedT = 0.0;
   var peakFrob2 = 2.0;
+  var ambDecay = 1.0;
 
   let activeLen = min(ringMeta.activeLen, BASE_SLOT);
   var s = i32(activeLen) - 1;
@@ -651,13 +654,19 @@ fn lfm_covector_pullback(pos: vec2<f32>) -> vec3<f32> {
       J = project_sl2(mix(J, JCand, frac));
       peakFrob2 = max(peakFrob2, dot(J, J));
       if (tOut < tIn) {
-        // Open ambient outflow backflow has no Dirichlet pump, so apply full window damping
-        elapsedT += dt;
+        // Exterior ambient fluid drawn in during backflow relaxes smoothly toward quiescent
+        // ambient air over physical length L_amb = 0.02 (C0 continuous at x = 1, untouched on outflow).
+        var remT = 0.0;
         var rem = s - 1;
         while (rem >= 0) {
-          elapsedT += get_dt(u32(rem));
+          remT += get_dt(u32(rem));
           rem -= 1;
         }
+        let invDtN = 1.0 / (nf * max(dt, 1e-6));
+        let dOutX = select(0.0, max(pRaw.x - nf, 0.0) / nf + max(pRaw.x - p.x, 0.0) * invDtN * remT, crossOutX);
+        let dOutY = select(0.0, max(pRaw.y - nf, 0.0) / nf + max(pRaw.y - p.y, 0.0) * invDtN * remT, crossOutY);
+        ambDecay = exp(-(dOutX + dOutY) / 0.02);
+        elapsedT += dt + remT;
       } else {
         elapsedT += frac * dt;
       }
@@ -687,7 +696,7 @@ fn lfm_covector_pullback(pos: vec2<f32>) -> vec3<f32> {
 
   let u0 = sample_u_base_bicubic(p.x, p.y);
   let v0 = sample_v_base_bicubic(p.x, p.y);
-  let dampTotal = exp(-dampRate * elapsedT);
+  let dampTotal = exp(-dampRate * elapsedT) * ambDecay;
   let Js = safe_jacobian(J);
   let mBase = vec2<f32>(Js.x * u0 + Js.z * v0, Js.y * u0 + Js.w * v0);
   let mOut = mAcc + mBase * dampTotal;
@@ -751,12 +760,12 @@ fn lfm_advect_u(@builtin(global_invocation_id) gid: vec3<u32>) {
       outField[uid] = 0.0;
       return;
     }
-    if (params.bcX == 0u) {
-      if (solid[idx_cell(n - 1u, j, n)] > 0.5 || solid[idx_cell(0u, j, n)] > 0.5) {
-        outField[uid] = 0.0;
-        return;
-      }
-    } else if (solid[idx_cell(n - 1u, j, n)] > 0.5) {
+    if (params.bcX == 2u) {
+      // Open outflow face u[n, j] is populated by lfm_build_outflow_gauge (u_SL) so Weber gauge cancels exactly.
+      outField[uid] = 0.0;
+      return;
+    }
+    if (solid[idx_cell(n - 1u, j, n)] > 0.5 || solid[idx_cell(0u, j, n)] > 0.5) {
       outField[uid] = 0.0;
       return;
     }
@@ -803,12 +812,12 @@ fn lfm_advect_v(@builtin(global_invocation_id) gid: vec3<u32>) {
       outField[vid] = 0.0;
       return;
     }
-    if (params.bcY == 0u) {
-      if (solid[idx_cell(i, n - 1u, n)] > 0.5 || solid[idx_cell(i, 0u, n)] > 0.5) {
-        outField[vid] = 0.0;
-        return;
-      }
-    } else if (solid[idx_cell(i, n - 1u, n)] > 0.5) {
+    if (params.bcY == 2u) {
+      // Open outflow face v[i, n] is populated by lfm_build_outflow_gauge (v_SL) so Weber gauge cancels exactly.
+      outField[vid] = 0.0;
+      return;
+    }
+    if (solid[idx_cell(i, n - 1u, n)] > 0.5 || solid[idx_cell(i, 0u, n)] > 0.5) {
       outField[vid] = 0.0;
       return;
     }
@@ -948,3 +957,498 @@ fn lfm_maybe_copy_base_v(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (id >= params.vStride) { return; }
   outField[BASE_SLOT * params.vStride + id] = srcA[id];
 }
+
+fn outflow_inflow_edge_index(p: f32, bc: u32, n: u32) -> u32 {
+  if (bc == 0u) {
+    return wrap_i(i32(floor(p)), i32(n));
+  }
+  return min(u32(max(floor(p), 0.0)), n - 1u);
+}
+
+// Plain bilinear sampler on srcA (u^k) matching advect.wgsl boundary semantics + exterior ambient decay on backflow
+fn sample_u_plain(px: f32, py: f32) -> f32 {
+  let n = params.n;
+  let nf = f32(n);
+  let ni = i32(n);
+  if (params.bcX == 2u && px <= 0.0) {
+    let jRow = outflow_inflow_edge_index(py, params.bcY, n);
+    let ambDecayY = select(1.0, exp(-(py - nf) / (nf * 0.02)), params.bcY == 2u && py > nf);
+    return select(0.0, params.inflowSpeed * ambDecayY, solid[idx_cell(0u, jRow, n)] < 0.5);
+  }
+  var ambDecay = 1.0;
+  if (params.bcX == 2u && px > nf) {
+    ambDecay *= exp(-(px - nf) / (nf * 0.02));
+  }
+  if (params.bcY == 2u && py > nf) {
+    ambDecay *= exp(-(py - nf) / (nf * 0.02));
+  }
+  var i0: u32;
+  var i1: u32;
+  var tx: f32;
+  if (params.bcX == 0u) {
+    let fx = wrap_f(px, nf);
+    let fi = floor(fx);
+    tx = fx - fi;
+    i0 = wrap_i(i32(fi), ni);
+    i1 = (i0 + 1u) % n;
+  } else {
+    let fx = clamp(px, 0.0, nf);
+    let fi = min(floor(fx), nf - 1.0);
+    tx = fx - fi;
+    i0 = u32(fi);
+    i1 = i0 + 1u;
+  }
+  var fy = py - 0.5;
+  var j0: u32;
+  var j1: u32;
+  var ty: f32;
+  var slipScale = 1.0;
+  if (params.bcY == 0u) {
+    fy = wrap_f(fy, nf);
+    let fj = floor(fy);
+    ty = fy - fj;
+    j0 = wrap_i(i32(fj), ni);
+    j1 = (j0 + 1u) % n;
+  } else {
+    if (params.wallSlip == 1u && params.bcY == 1u) {
+      if (py < 0.5) {
+        slipScale = clamp(py * 2.0, 0.0, 1.0);
+      } else if (py > nf - 0.5) {
+        slipScale = clamp((nf - py) * 2.0, 0.0, 1.0);
+      }
+    }
+    let fyc = clamp(fy, 0.0, nf - 1.0);
+    let fj = min(floor(fyc), nf - 2.0);
+    ty = fyc - fj;
+    j0 = u32(fj);
+    j1 = min(j0 + 1u, n - 1u);
+  }
+  let a = mix(srcA[idx_u(i0, j0, n)], srcA[idx_u(i1, j0, n)], tx);
+  let b = mix(srcA[idx_u(i0, j1, n)], srcA[idx_u(i1, j1, n)], tx);
+  return mix(a, b, ty) * slipScale * ambDecay;
+}
+
+// Plain bilinear sampler on duRing (bound to v^k) matching advect.wgsl boundary semantics + exterior ambient decay on backflow
+fn sample_v_plain(px: f32, py: f32) -> f32 {
+  let n = params.n;
+  let nf = f32(n);
+  let ni = i32(n);
+  if (params.bcY == 2u && py <= 0.0) {
+    let iCol = outflow_inflow_edge_index(px, params.bcX, n);
+    let ambDecayX = select(1.0, exp(-(px - nf) / (nf * 0.02)), params.bcX == 2u && px > nf);
+    return select(0.0, params.inflowSpeed * ambDecayX, solid[idx_cell(iCol, 0u, n)] < 0.5);
+  }
+  var ambDecay = 1.0;
+  if (params.bcX == 2u && px > nf) {
+    ambDecay *= exp(-(px - nf) / (nf * 0.02));
+  }
+  if (params.bcY == 2u && py > nf) {
+    ambDecay *= exp(-(py - nf) / (nf * 0.02));
+  }
+  var fx = px - 0.5;
+  var i0: u32;
+  var i1: u32;
+  var tx: f32;
+  var slipScale = 1.0;
+  if (params.bcX == 0u) {
+    fx = wrap_f(fx, nf);
+    let fi = floor(fx);
+    tx = fx - fi;
+    i0 = wrap_i(i32(fi), ni);
+    i1 = (i0 + 1u) % n;
+  } else {
+    if (params.wallSlip == 1u && params.bcX == 1u) {
+      if (px < 0.5) {
+        slipScale = clamp(px * 2.0, 0.0, 1.0);
+      } else if (px > nf - 0.5) {
+        slipScale = clamp((nf - px) * 2.0, 0.0, 1.0);
+      }
+    }
+    let fxc = clamp(fx, 0.0, nf - 1.0);
+    let fi = min(floor(fxc), nf - 2.0);
+    tx = fxc - fi;
+    i0 = u32(fi);
+    i1 = min(i0 + 1u, n - 1u);
+  }
+  var j0: u32;
+  var j1: u32;
+  var ty: f32;
+  if (params.bcY == 0u) {
+    let fy = wrap_f(py, nf);
+    let fj = floor(fy);
+    ty = fy - fj;
+    j0 = wrap_i(i32(fj), ni);
+    j1 = (j0 + 1u) % n;
+  } else {
+    let fy = clamp(py, 0.0, nf);
+    let fj = min(floor(fy), nf - 1.0);
+    ty = fy - fj;
+    j0 = u32(fj);
+    j1 = j0 + 1u;
+  }
+  let a = mix(duRing[idx_v(i0, j0, n)], duRing[idx_v(i1, j0, n)], tx);
+  let b = mix(duRing[idx_v(i0, j1, n)], duRing[idx_v(i1, j1, n)], tx);
+  return mix(a, b, ty) * slipScale * ambDecay;
+}
+
+fn backtrace_mid_rk2(pos: vec2<f32>, uSlotBase: u32, vSlotBase: u32, h: f32) -> vec2<f32> {
+  let v0 = vec2<f32>(
+    sample_u_and_grad(uSlotBase, pos.x, pos.y).x,
+    sample_v_and_grad(vSlotBase, pos.x, pos.y).x,
+  );
+  let mid = pos - 0.5 * h * v0;
+  let v1 = vec2<f32>(
+    sample_u_and_grad(uSlotBase, mid.x, mid.y).x,
+    sample_v_and_grad(vSlotBase, mid.x, mid.y).x,
+  );
+  return pos - h * v1;
+}
+
+// Compute 1-step midpoint-RK2 SL advected velocities along open outflow strips only (O(N) work).
+// Used by lfm_build_outflow_gauge to extract the exact discrete Weber gauge potential
+// p_out = -varphi on Dirichlet outflow faces so LFM matches physical p_phys = 0 outflow.
+// Layout of outField (4 * n floats):
+//   [0..n-1]     = u_SL[n, j]     (right outflow normal face)
+//   [n..2n-1]    = v_SL[n - 1, j] (right outflow tangential column)
+//   [2n..3n-1]   = v_SL[i, n]     (top outflow normal face)
+//   [3n..4n-1]   = u_SL[i, n - 1] (top outflow tangential row)
+// Bindings: 0 (params), 1 (uRing), 2 (vRing), 3 (ringMeta), 4 (srcA = u^k), 5 (duRing = v^k), 7 (solid), 8 (outField) (7 storage)
+@compute @workgroup_size(64)
+fn lfm_compute_outflow_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let n = params.n;
+  let k = gid.x;
+  if (k >= n) { return; }
+
+  let nf = f32(n);
+  let slot = min(max(ringMeta.activeLen, 1u) - 1u, BASE_SLOT - 1u);
+  let dt = get_dt(slot);
+  let h = dt * nf;
+  let damp = exp(-max(params.damping, 0.0) * dt);
+  let uSlotBase = slot * params.uStride;
+  let vSlotBase = slot * params.vStride;
+
+  if (params.bcX == 2u) {
+    let j = k;
+    if (solid[idx_cell(n - 1u, j, n)] > 0.5) {
+      outField[j] = 0.0;
+    } else {
+      let prev = backtrace_mid_rk2(vec2<f32>(nf, f32(j) + 0.5), uSlotBase, vSlotBase, h);
+      outField[j] = sample_u_plain(prev.x, prev.y) * damp;
+    }
+
+    var vVal = 0.0;
+    if (j == 0u) {
+      if (params.bcY == 0u) {
+        if (solid[idx_cell(n - 1u, n - 1u, n)] < 0.5 && solid[idx_cell(n - 1u, 0u, n)] < 0.5) {
+          let prev = backtrace_mid_rk2(vec2<f32>(nf - 0.5, 0.0), uSlotBase, vSlotBase, h);
+          vVal = sample_v_plain(prev.x, prev.y) * damp;
+        }
+      } else if (params.bcY == 2u) {
+        vVal = select(0.0, params.inflowSpeed, solid[idx_cell(n - 1u, 0u, n)] < 0.5);
+      }
+    } else {
+      if (solid[idx_cell(n - 1u, j - 1u, n)] < 0.5 && solid[idx_cell(n - 1u, j, n)] < 0.5) {
+        let prev = backtrace_mid_rk2(vec2<f32>(nf - 0.5, f32(j)), uSlotBase, vSlotBase, h);
+        vVal = sample_v_plain(prev.x, prev.y) * damp;
+      }
+    }
+    outField[n + j] = vVal;
+  } else {
+    outField[k] = 0.0;
+    outField[n + k] = 0.0;
+  }
+
+  if (params.bcY == 2u) {
+    let i = k;
+    if (solid[idx_cell(i, n - 1u, n)] > 0.5) {
+      outField[2u * n + i] = 0.0;
+    } else {
+      let prev = backtrace_mid_rk2(vec2<f32>(f32(i) + 0.5, nf), uSlotBase, vSlotBase, h);
+      outField[2u * n + i] = sample_v_plain(prev.x, prev.y) * damp;
+    }
+
+    var uVal = 0.0;
+    if (i == 0u) {
+      if (params.bcX == 0u) {
+        if (solid[idx_cell(n - 1u, n - 1u, n)] < 0.5 && solid[idx_cell(0u, n - 1u, n)] < 0.5) {
+          let prev = backtrace_mid_rk2(vec2<f32>(0.0, nf - 0.5), uSlotBase, vSlotBase, h);
+          uVal = sample_u_plain(prev.x, prev.y) * damp;
+        }
+      } else if (params.bcX == 2u) {
+        uVal = select(0.0, params.inflowSpeed, solid[idx_cell(0u, n - 1u, n)] < 0.5);
+      }
+    } else {
+      if (solid[idx_cell(i - 1u, n - 1u, n)] < 0.5 && solid[idx_cell(i, n - 1u, n)] < 0.5) {
+        let prev = backtrace_mid_rk2(vec2<f32>(f32(i), nf - 0.5), uSlotBase, vSlotBase, h);
+        uVal = sample_u_plain(prev.x, prev.y) * damp;
+      }
+    }
+    outField[3u * n + i] = uVal;
+  } else {
+    outField[2u * n + k] = 0.0;
+    outField[3u * n + k] = 0.0;
+  }
+}
+
+// Dong, Karniadakis & Chryssostomidis (JCP 2014, Eq. 16) energy-stable outflow pressure:
+// p_DK_phys = -0.5 * |u|^2 * Theta_0(u_n) (full beta = 1.0 energy cancellation), scaled to
+// discrete MAC grid pressure units (N * dt) with 5-point binomial filtering along the outflow
+// edge to annihilate high-k Nyquist ringing without attenuating vortex-scale stabilization.
+fn dong_karniadakis_p_raw(un: f32, vt: f32, n: u32) -> f32 {
+  let uRef = clamp(abs(params.inflowSpeed), 0.25, 1e4);
+  let u0Delta = uRef * 0.15;
+  if (un >= u0Delta * 12.0) { return 0.0; }
+  let arg = clamp(un / u0Delta, -20.0, 20.0);
+  let theta0 = 0.5 * (1.0 - tanh(arg));
+  let uMax = 3.0 * max(uRef, 1.0);
+  let unC = clamp(un, -uMax, uMax);
+  let vtC = clamp(vt, -uMax, uMax);
+  let spd2 = min(unC * unC + vtC * vtC, uMax * uMax);
+  return -0.5 * (f32(n) * params.stepDt) * spd2 * theta0;
+}
+
+fn right_outflow_vt(j: u32, n: u32) -> f32 {
+  let vBot = srcA[n + j];
+  var vTop = 0.0;
+  if (j + 1u < n) {
+    vTop = srcA[n + j + 1u];
+  } else if (params.bcY == 0u) {
+    vTop = srcA[n];
+  } else if (params.bcY == 2u) {
+    vTop = srcA[2u * n + (n - 1u)];
+  }
+  return 0.5 * (vBot + vTop);
+}
+
+fn top_outflow_ut(i: u32, n: u32) -> f32 {
+  let uLeft = srcA[3u * n + i];
+  var uRight = 0.0;
+  if (i + 1u < n) {
+    uRight = srcA[3u * n + i + 1u];
+  } else if (params.bcX == 0u) {
+    uRight = srcA[3u * n];
+  } else if (params.bcX == 2u) {
+    uRight = srcA[n - 1u];
+  }
+  return 0.5 * (uLeft + uRight);
+}
+
+// 5-point binomial filter [1, 4, 6, 4, 1]/16 over fluid neighbors kills Nyquist ringing (0 at k=pi)
+// while preserving >92% of full beta=1.0 Dong-Karniadakis energy cancellation at vortex scales (lambda >= 16 cells).
+fn dong_karniadakis_p_right(j: u32, n: u32) -> f32 {
+  let ji = i32(j);
+  let perY = params.bcY == 0u;
+  let c = dong_karniadakis_p_raw(srcA[j], right_outflow_vt(j, n), n);
+  let j_m2 = resolve_i(ji - 2, n, perY);
+  let j_m1 = resolve_i(ji - 1, n, perY);
+  let j_p1 = resolve_i(ji + 1, n, perY);
+  let j_p2 = resolve_i(ji + 2, n, perY);
+  let openM1 = solid[idx_cell(n - 1u, j_m1, n)] < 0.5;
+  let openP1 = solid[idx_cell(n - 1u, j_p1, n)] < 0.5;
+  let v_m1 = select(c, dong_karniadakis_p_raw(srcA[j_m1], right_outflow_vt(j_m1, n), n), openM1);
+  let v_p1 = select(c, dong_karniadakis_p_raw(srcA[j_p1], right_outflow_vt(j_p1, n), n), openP1);
+  let v_m2 = select(v_m1, dong_karniadakis_p_raw(srcA[j_m2], right_outflow_vt(j_m2, n), n), openM1 && solid[idx_cell(n - 1u, j_m2, n)] < 0.5);
+  let v_p2 = select(v_p1, dong_karniadakis_p_raw(srcA[j_p2], right_outflow_vt(j_p2, n), n), openP1 && solid[idx_cell(n - 1u, j_p2, n)] < 0.5);
+  return (v_m2 + 4.0 * v_m1 + 6.0 * c + 4.0 * v_p1 + v_p2) * 0.0625;
+}
+
+fn dong_karniadakis_p_top(i: u32, n: u32) -> f32 {
+  let ii = i32(i);
+  let perX = params.bcX == 0u;
+  let c = dong_karniadakis_p_raw(srcA[2u * n + i], top_outflow_ut(i, n), n);
+  let i_m2 = resolve_i(ii - 2, n, perX);
+  let i_m1 = resolve_i(ii - 1, n, perX);
+  let i_p1 = resolve_i(ii + 1, n, perX);
+  let i_p2 = resolve_i(ii + 2, n, perX);
+  let openM1 = solid[idx_cell(i_m1, n - 1u, n)] < 0.5;
+  let openP1 = solid[idx_cell(i_p1, n - 1u, n)] < 0.5;
+  let v_m1 = select(c, dong_karniadakis_p_raw(srcA[2u * n + i_m1], top_outflow_ut(i_m1, n), n), openM1);
+  let v_p1 = select(c, dong_karniadakis_p_raw(srcA[2u * n + i_p1], top_outflow_ut(i_p1, n), n), openP1);
+  let v_m2 = select(v_m1, dong_karniadakis_p_raw(srcA[2u * n + i_m2], top_outflow_ut(i_m2, n), n), openM1 && solid[idx_cell(i_m2, n - 1u, n)] < 0.5);
+  let v_p2 = select(v_p1, dong_karniadakis_p_raw(srcA[2u * n + i_p2], top_outflow_ut(i_p2, n), n), openP1 && solid[idx_cell(i_p2, n - 1u, n)] < 0.5);
+  return (v_m2 + 4.0 * v_m1 + 6.0 * c + 4.0 * v_p1 + v_p2) * 0.0625;
+}
+
+// Integrate tangential gauge differences along open outflow edges to form the exact discrete
+// Dirichlet boundary potential p_out = -varphi + C + p_DK, and write gauge-free u_SL / v_SL onto
+// the outflow normal faces (i == n for bcX == 2, j == n for bcY == 2).
+// Bindings: 0 (params), 4 (srcA = outflowSl), 7 (solid), 8 (outField = pOut [2*n]), 10 (uRw), 11 (vRw) (5 storage)
+@compute @workgroup_size(1)
+fn lfm_build_outflow_gauge() {
+  let n = params.n;
+  let hasOutX = params.bcX == 2u;
+  let hasOutY = params.bcY == 2u;
+
+  if (hasOutX && hasOutY) {
+    // Double outflow: integrate both edges backward from shared corner (n - 1, n - 1) so
+    // pOutX[n - 1] == pOutY[n - 1] holds identically and shares a single additive constant C.
+    outField[n - 1u] = 0.0;
+    var accX = 0.0;
+    var sumP = 0.0;
+    var fluidCount = 0.0;
+    if (solid[idx_cell(n - 1u, n - 1u, n)] < 0.5) {
+      fluidCount += 1.0;
+    }
+    var j = n - 1u;
+    while (j > 0u) {
+      if (solid[idx_cell(n - 1u, j - 1u, n)] < 0.5 && solid[idx_cell(n - 1u, j, n)] < 0.5) {
+        accX -= vRw[idx_v(n - 1u, j, n)] - srcA[n + j];
+      }
+      j -= 1u;
+      outField[j] = accX;
+      if (solid[idx_cell(n - 1u, j, n)] < 0.5) {
+        sumP += accX;
+        fluidCount += 1.0;
+      }
+    }
+
+    outField[n + n - 1u] = 0.0;
+    var accY = 0.0;
+    var i = n - 1u;
+    while (i > 0u) {
+      if (solid[idx_cell(i - 1u, n - 1u, n)] < 0.5 && solid[idx_cell(i, n - 1u, n)] < 0.5) {
+        accY -= uRw[idx_u(i, n - 1u, n)] - srcA[3u * n + i];
+      }
+      i -= 1u;
+      outField[n + i] = accY;
+      if (solid[idx_cell(i, n - 1u, n)] < 0.5) {
+        sumP += accY;
+        fluidCount += 1.0;
+      }
+    }
+
+    let meanP = select(0.0, sumP / fluidCount, fluidCount > 0.0);
+    for (var k = 0u; k < n; k++) {
+      if (solid[idx_cell(n - 1u, k, n)] < 0.5) {
+        outField[k] = (outField[k] - meanP) + dong_karniadakis_p_right(k, n);
+        uRw[idx_u(n, k, n)] = srcA[k];
+      } else {
+        outField[k] = 0.0;
+        uRw[idx_u(n, k, n)] = 0.0;
+      }
+
+      if (solid[idx_cell(k, n - 1u, n)] < 0.5) {
+        outField[n + k] = (outField[n + k] - meanP) + dong_karniadakis_p_top(k, n);
+        vRw[idx_v(k, n, n)] = srcA[2u * n + k];
+      } else {
+        outField[n + k] = 0.0;
+        vRw[idx_v(k, n, n)] = 0.0;
+      }
+    }
+    return;
+  }
+
+  if (hasOutX) {
+    var meanDv = 0.0;
+    var startJ = 0u;
+    if (params.bcY == 0u) {
+      var sumDv = 0.0;
+      var openFaces = 0u;
+      var foundSolid = false;
+      for (var j = 0u; j < n; j++) {
+        if (!foundSolid && solid[idx_cell(n - 1u, j, n)] >= 0.5) {
+          startJ = j;
+          foundSolid = true;
+        }
+        let jm = select(j - 1u, n - 1u, j == 0u);
+        if (solid[idx_cell(n - 1u, jm, n)] < 0.5 && solid[idx_cell(n - 1u, j, n)] < 0.5) {
+          sumDv += vRw[idx_v(n - 1u, j, n)] - srcA[n + j];
+          openFaces += 1u;
+        }
+      }
+      // Subtract loop-closure residual ONLY on an unobstructed closed periodic circle (openFaces == n).
+      // When an obstacle cuts S^1 into an open arc, integrate cyclically from startJ across the seam.
+      if (openFaces == n) {
+        meanDv = sumDv / f32(n);
+      }
+    }
+
+    outField[startJ] = 0.0;
+    var acc = 0.0;
+    var sumP = 0.0;
+    var fluidCount = select(0.0, 1.0, solid[idx_cell(n - 1u, startJ, n)] < 0.5);
+    for (var step = 1u; step < n; step++) {
+      let j = (startJ + step) % n;
+      let jm = select(j - 1u, n - 1u, j == 0u);
+      if (solid[idx_cell(n - 1u, jm, n)] < 0.5 && solid[idx_cell(n - 1u, j, n)] < 0.5) {
+        acc += (vRw[idx_v(n - 1u, j, n)] - srcA[n + j]) - meanDv;
+      }
+      outField[j] = acc;
+      if (solid[idx_cell(n - 1u, j, n)] < 0.5) {
+        sumP += acc;
+        fluidCount += 1.0;
+      }
+    }
+    let meanP = select(0.0, sumP / fluidCount, fluidCount > 0.0);
+    for (var j = 0u; j < n; j++) {
+      if (solid[idx_cell(n - 1u, j, n)] < 0.5) {
+        outField[j] = (outField[j] - meanP) + dong_karniadakis_p_right(j, n);
+        uRw[idx_u(n, j, n)] = srcA[j];
+      } else {
+        outField[j] = 0.0;
+        uRw[idx_u(n, j, n)] = 0.0;
+      }
+      outField[n + j] = 0.0;
+    }
+    return;
+  }
+
+  if (hasOutY) {
+    var meanDu = 0.0;
+    var startI = 0u;
+    if (params.bcX == 0u) {
+      var sumDu = 0.0;
+      var openFaces = 0u;
+      var foundSolid = false;
+      for (var i = 0u; i < n; i++) {
+        if (!foundSolid && solid[idx_cell(i, n - 1u, n)] >= 0.5) {
+          startI = i;
+          foundSolid = true;
+        }
+        let im = select(i - 1u, n - 1u, i == 0u);
+        if (solid[idx_cell(im, n - 1u, n)] < 0.5 && solid[idx_cell(i, n - 1u, n)] < 0.5) {
+          sumDu += uRw[idx_u(i, n - 1u, n)] - srcA[3u * n + i];
+          openFaces += 1u;
+        }
+      }
+      if (openFaces == n) {
+        meanDu = sumDu / f32(n);
+      }
+    }
+
+    outField[n + startI] = 0.0;
+    var acc = 0.0;
+    var sumP = 0.0;
+    var fluidCount = select(0.0, 1.0, solid[idx_cell(startI, n - 1u, n)] < 0.5);
+    for (var step = 1u; step < n; step++) {
+      let i = (startI + step) % n;
+      let im = select(i - 1u, n - 1u, i == 0u);
+      if (solid[idx_cell(im, n - 1u, n)] < 0.5 && solid[idx_cell(i, n - 1u, n)] < 0.5) {
+        acc += (uRw[idx_u(i, n - 1u, n)] - srcA[3u * n + i]) - meanDu;
+      }
+      outField[n + i] = acc;
+      if (solid[idx_cell(i, n - 1u, n)] < 0.5) {
+        sumP += acc;
+        fluidCount += 1.0;
+      }
+    }
+    let meanP = select(0.0, sumP / fluidCount, fluidCount > 0.0);
+    for (var i = 0u; i < n; i++) {
+      outField[i] = 0.0;
+      if (solid[idx_cell(i, n - 1u, n)] < 0.5) {
+        outField[n + i] = (outField[n + i] - meanP) + dong_karniadakis_p_top(i, n);
+        vRw[idx_v(i, n, n)] = srcA[2u * n + i];
+      } else {
+        outField[n + i] = 0.0;
+        vRw[idx_v(i, n, n)] = 0.0;
+      }
+    }
+    return;
+  }
+
+  for (var k = 0u; k < n; k++) {
+    outField[k] = 0.0;
+    outField[n + k] = 0.0;
+  }
+}
+

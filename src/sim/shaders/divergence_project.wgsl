@@ -16,6 +16,7 @@ struct SimParams {
 @group(0) @binding(4) var<storage, read> solid: array<f32>;
 @group(0) @binding(5) var<storage, read_write> div_out: array<f32>;
 @group(0) @binding(6) var<storage, read_write> rhs_or_vort: array<f32>;
+@group(0) @binding(7) var<storage, read> p_out: array<f32>;
 
 fn idx_cell(i: u32, j: u32, n: u32) -> u32 {
   return j * n + i;
@@ -29,7 +30,7 @@ fn idx_v(i: u32, j: u32, n: u32) -> u32 {
   return j * n + i;
 }
 
-// Compute cell divergence (stored physically as d*N in div_out) and Poisson RHS (-d_cell in rhs_or_vort).
+// Compute cell divergence (stored physically as d*N in div_out) and Poisson RHS (-d_cell + p_out in rhs_or_vort).
 @compute @workgroup_size(8, 8)
 fn compute_div_rhs(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n = params.n;
@@ -52,7 +53,14 @@ fn compute_div_rhs(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let d_cell = (uR - uL) + (vT - vB);
   div_out[cid] = d_cell * f32(n);
-  rhs_or_vort[cid] = -d_cell;
+  var rhs = -d_cell;
+  if (params.bcX == 2u && i + 1u == n) {
+    rhs += p_out[j];
+  }
+  if (params.bcY == 2u && j + 1u == n) {
+    rhs += p_out[n + i];
+  }
+  rhs_or_vort[cid] = rhs;
 }
 
 // Subtract pressure gradient from u faces: u[i, j] -= p[i, j] - p[i - 1, j]
@@ -94,11 +102,11 @@ fn project_u(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (params.bcX == 1u) {
       u[uid] = 0.0;
     } else {
-      // Outflow Dirichlet p_out = 0
+      // Outflow Dirichlet p_out[j] (0 for SL/post-viscosity; exact Weber gauge -varphi for LFM)
       if (solid[idx_cell(n - 1u, j, n)] > 0.5) {
         u[uid] = 0.0;
       } else {
-        u[uid] -= 0.0 - p[idx_cell(n - 1u, j, n)];
+        u[uid] -= p_out[j] - p[idx_cell(n - 1u, j, n)];
       }
     }
     return;
@@ -152,7 +160,7 @@ fn project_v(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (solid[idx_cell(i, n - 1u, n)] > 0.5) {
         v[vid] = 0.0;
       } else {
-        v[vid] -= 0.0 - p[idx_cell(i, n - 1u, n)];
+        v[vid] -= p_out[n + i] - p[idx_cell(i, n - 1u, n)];
       }
     }
     return;

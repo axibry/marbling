@@ -208,3 +208,213 @@ export function propagateLocalReinitTiles(
   }
   return dirty;
 }
+
+export type OutflowBcMode = 'periodic' | 'walled' | 'inflow';
+
+/**
+ * Dong, Karniadakis & Chryssostomidis (JCP 2014, Eq. 16) energy-stable outflow pressure
+ * in discrete MAC grid units (`p_grid = N * dt * p_phys`):
+ *   p_DK = -0.5 * (N * dt) * |u|^2 * Theta_0(u_n)
+ * Vanishes smoothly on normal outflow (`u_n > 0`) and cancels incoming kinetic energy flux
+ * `0.5 * |u|^2 * |u_n|` on backflow (`u_n < 0`).
+ */
+export function dongKarniadakisOutflowPressure(
+  un: number,
+  vt: number,
+  n: number,
+  dt: number,
+  inflowSpeed: number,
+): number {
+  const uRef = Math.min(1e4, Math.max(Math.abs(inflowSpeed), 0.25));
+  const u0Delta = uRef * 0.15;
+  if (un >= u0Delta * 12) return 0;
+  const arg = Math.max(-20, Math.min(20, un / u0Delta));
+  const theta0 = 0.5 * (1 - Math.tanh(arg));
+  const uMax = 3 * Math.max(uRef, 1);
+  const unC = Math.max(-uMax, Math.min(uMax, un));
+  const vtC = Math.max(-uMax, Math.min(uMax, vt));
+  const spd2 = Math.min(unC * unC + vtC * vtC, uMax * uMax);
+  return -0.5 * (n * dt) * spd2 * theta0;
+}
+
+/**
+ * 5-point binomial filter `[1, 4, 6, 4, 1] / 16` along a 1D outflow edge over open fluid cells.
+ * Matches `dong_karniadakis_p_right` / `dong_karniadakis_p_top` in `lfm_velocity.wgsl`,
+ * annihilating alternating Nyquist modes `(-1)^k` while retaining >92% response at vortex scales (λ >= 16 cells).
+ */
+export function filterOutflowPressure5Pt(
+  raw: Float32Array,
+  open: Uint8Array,
+  periodic: boolean,
+): Float32Array {
+  const n = raw.length;
+  const out = new Float32Array(n);
+  const idxAt = (k: number) => resolveIndex(k, n, periodic);
+  for (let k = 0; k < n; k++) {
+    const c = raw[k];
+    const m2 = idxAt(k - 2);
+    const m1 = idxAt(k - 1);
+    const p1 = idxAt(k + 1);
+    const p2 = idxAt(k + 2);
+    const openM1 = open[m1] !== 0;
+    const openP1 = open[p1] !== 0;
+    const vm1 = openM1 ? raw[m1] : c;
+    const vp1 = openP1 ? raw[p1] : c;
+    const vm2 = openM1 && open[m2] !== 0 ? raw[m2] : vm1;
+    const vp2 = openP1 && open[p2] !== 0 ? raw[p2] : vp1;
+    out[k] = (vm2 + 4 * vm1 + 6 * c + 4 * vp1 + vp2) * 0.0625;
+  }
+  return out;
+}
+
+/**
+ * CPU reference matching `lfm_build_outflow_gauge` in `lfm_velocity.wgsl`:
+ * integrates tangential Weber gauge increments `m_t - v_SL` along open outflow edges to recover
+ * `p_out = -varphi + C` up to a single global constant `C` (shared across the `(n-1, n-1)` corner
+ * for double outflow, loop-closed on unobstructed periodic circles, and integrated cyclically from
+ * a solid cell across the seam when an obstacle touches a periodic outflow edge).
+ */
+export function buildOutflowWeberGauge(
+  n: number,
+  bcX: OutflowBcMode,
+  bcY: OutflowBcMode,
+  mU: Float32Array,
+  mV: Float32Array,
+  uSlTop: Float32Array,
+  vSlRight: Float32Array,
+  solid: Float32Array,
+): { pOutX: Float32Array; pOutY: Float32Array } {
+  const pOutX = new Float32Array(n);
+  const pOutY = new Float32Array(n);
+  const hasOutX = bcX === 'inflow';
+  const hasOutY = bcY === 'inflow';
+  const isOpen = (i: number, j: number) => solid[j * n + i] < 0.5;
+
+  if (hasOutX && hasOutY) {
+    pOutX[n - 1] = 0;
+    let accX = 0;
+    let sumP = 0;
+    let fluidCount = isOpen(n - 1, n - 1) ? 1 : 0;
+    for (let j = n - 1; j > 0; j--) {
+      if (isOpen(n - 1, j - 1) && isOpen(n - 1, j)) {
+        accX -= mV[j * n + (n - 1)] - vSlRight[j];
+      }
+      pOutX[j - 1] = accX;
+      if (isOpen(n - 1, j - 1)) {
+        sumP += accX;
+        fluidCount++;
+      }
+    }
+    pOutY[n - 1] = 0;
+    let accY = 0;
+    for (let i = n - 1; i > 0; i--) {
+      if (isOpen(i - 1, n - 1) && isOpen(i, n - 1)) {
+        accY -= mU[(n - 1) * (n + 1) + i] - uSlTop[i];
+      }
+      pOutY[i - 1] = accY;
+      if (isOpen(i - 1, n - 1)) {
+        sumP += accY;
+        fluidCount++;
+      }
+    }
+    const meanP = fluidCount > 0 ? sumP / fluidCount : 0;
+    for (let k = 0; k < n; k++) {
+      pOutX[k] = isOpen(n - 1, k) ? pOutX[k] - meanP : 0;
+      pOutY[k] = isOpen(k, n - 1) ? pOutY[k] - meanP : 0;
+    }
+    return { pOutX, pOutY };
+  }
+
+  if (hasOutX) {
+    let meanDv = 0;
+    let startJ = 0;
+    if (bcY === 'periodic') {
+      let sumDv = 0;
+      let openFaces = 0;
+      let foundSolid = false;
+      for (let j = 0; j < n; j++) {
+        if (!foundSolid && !isOpen(n - 1, j)) {
+          startJ = j;
+          foundSolid = true;
+        }
+        const jm = j === 0 ? n - 1 : j - 1;
+        if (isOpen(n - 1, jm) && isOpen(n - 1, j)) {
+          sumDv += mV[j * n + (n - 1)] - vSlRight[j];
+          openFaces++;
+        }
+      }
+      if (openFaces === n) {
+        meanDv = sumDv / n;
+      }
+    }
+    pOutX[startJ] = 0;
+    let acc = 0;
+    let sumP = 0;
+    let fluidCount = isOpen(n - 1, startJ) ? 1 : 0;
+    for (let step = 1; step < n; step++) {
+      const j = (startJ + step) % n;
+      const jm = j === 0 ? n - 1 : j - 1;
+      if (isOpen(n - 1, jm) && isOpen(n - 1, j)) {
+        acc += mV[j * n + (n - 1)] - vSlRight[j] - meanDv;
+      }
+      pOutX[j] = acc;
+      if (isOpen(n - 1, j)) {
+        sumP += acc;
+        fluidCount++;
+      }
+    }
+    const meanP = fluidCount > 0 ? sumP / fluidCount : 0;
+    for (let j = 0; j < n; j++) {
+      pOutX[j] = isOpen(n - 1, j) ? pOutX[j] - meanP : 0;
+    }
+    return { pOutX, pOutY };
+  }
+
+  if (hasOutY) {
+    let meanDu = 0;
+    let startI = 0;
+    if (bcX === 'periodic') {
+      let sumDu = 0;
+      let openFaces = 0;
+      let foundSolid = false;
+      for (let i = 0; i < n; i++) {
+        if (!foundSolid && !isOpen(i, n - 1)) {
+          startI = i;
+          foundSolid = true;
+        }
+        const im = i === 0 ? n - 1 : i - 1;
+        if (isOpen(im, n - 1) && isOpen(i, n - 1)) {
+          sumDu += mU[(n - 1) * (n + 1) + i] - uSlTop[i];
+          openFaces++;
+        }
+      }
+      if (openFaces === n) {
+        meanDu = sumDu / n;
+      }
+    }
+    pOutY[startI] = 0;
+    let acc = 0;
+    let sumP = 0;
+    let fluidCount = isOpen(startI, n - 1) ? 1 : 0;
+    for (let step = 1; step < n; step++) {
+      const i = (startI + step) % n;
+      const im = i === 0 ? n - 1 : i - 1;
+      if (isOpen(im, n - 1) && isOpen(i, n - 1)) {
+        acc += mU[(n - 1) * (n + 1) + i] - uSlTop[i] - meanDu;
+      }
+      pOutY[i] = acc;
+      if (isOpen(i, n - 1)) {
+        sumP += acc;
+        fluidCount++;
+      }
+    }
+    const meanP = fluidCount > 0 ? sumP / fluidCount : 0;
+    for (let i = 0; i < n; i++) {
+      pOutY[i] = isOpen(i, n - 1) ? pOutY[i] - meanP : 0;
+    }
+    return { pOutX, pOutY };
+  }
+
+  return { pOutX, pOutY };
+}
+

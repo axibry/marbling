@@ -426,7 +426,7 @@ describe('parametric analytical obstacles & domain topology invariant', () => {
     ];
     expect(findObstacleAtPoint(tiePair, 0.5, 0.5, 'walled', 'walled', 0.03)).toBe(1);
 
-    // 4. diagnoseDomainTopology distinguishes ok, empty, sealed-edge, and disconnected
+    // 4. diagnoseDomainTopology distinguishes ok, empty, sealed-edge, split-outflow, and disconnected
     const n = 32;
     const solid = new Float32Array(n * n);
     expect(diagnoseDomainTopology(solid, n, 'inflow', 'walled')).toBe('ok');
@@ -438,5 +438,69 @@ describe('parametric analytical obstacles & domain topology invariant', () => {
     solid.fill(0);
     for (let j = 0; j < n; j++) solid[j * n + 16] = 1; // vertical wall splitting tray into 2 pockets
     expect(diagnoseDomainTopology(solid, n, 'walled', 'walled')).toBe('disconnected');
+  });
+
+  it('enforces a single connected open outflow arc across walled, periodic, and double-outflow domains', () => {
+    const n = 32;
+    const solid = new Float32Array(n * n);
+
+    // inflow/walled: middle obstacle splits right outflow into 2 arcs -> rejected
+    rasterizeObstacles([{ shape: 'circle', x: 0.99, y: 0.5, radius: 0.08 }], solid, n, 'inflow', 'walled');
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'walled')).toBe('split-outflow');
+    expect(isDomainConnectedAndUnsealed(solid, n, 'inflow', 'walled')).toBe(false);
+
+    // walled/inflow: middle obstacle splits top outflow into 2 arcs -> rejected
+    rasterizeObstacles([{ shape: 'circle', x: 0.5, y: 0.99, radius: 0.08 }], solid, n, 'walled', 'inflow');
+    expect(diagnoseDomainTopology(solid, n, 'walled', 'inflow')).toBe('split-outflow');
+    expect(isDomainConnectedAndUnsealed(solid, n, 'walled', 'inflow')).toBe(false);
+
+    // inflow/walled: corner-touching obstacles leave 1 connected arc -> ok
+    rasterizeObstacles([{ shape: 'circle', x: 1.0, y: 0.0, radius: 0.08 }], solid, n, 'inflow', 'walled');
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'walled')).toBe('ok');
+    rasterizeObstacles([{ shape: 'circle', x: 1.0, y: 1.0, radius: 0.08 }], solid, n, 'inflow', 'walled');
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'walled')).toBe('ok');
+
+    // inflow/periodic: 1 obstacle (including seam-wrapping at y=0) leaves 1 arc -> ok
+    rasterizeObstacles([{ shape: 'circle', x: 0.99, y: 0.5, radius: 0.08 }], solid, n, 'inflow', 'periodic');
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'periodic')).toBe('ok');
+    rasterizeObstacles([{ shape: 'circle', x: 1.0, y: 0.0, radius: 0.08 }], solid, n, 'inflow', 'periodic');
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'periodic')).toBe('ok');
+
+    // inflow/periodic & periodic/inflow: 2 separate obstacles split S^1 -> split-outflow
+    rasterizeObstacles(
+      [
+        { shape: 'circle', x: 0.99, y: 0.25, radius: 0.06 },
+        { shape: 'circle', x: 0.99, y: 0.75, radius: 0.06 },
+      ],
+      solid,
+      n,
+      'inflow',
+      'periodic',
+    );
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'periodic')).toBe('split-outflow');
+
+    rasterizeObstacles(
+      [
+        { shape: 'circle', x: 0.25, y: 0.99, radius: 0.06 },
+        { shape: 'circle', x: 0.75, y: 0.99, radius: 0.06 },
+      ],
+      solid,
+      n,
+      'periodic',
+      'inflow',
+    );
+    expect(diagnoseDomainTopology(solid, n, 'periodic', 'inflow')).toBe('split-outflow');
+
+    // inflow/inflow: blocking shared corner (1,1) or splitting either exit splits L-chain -> split-outflow
+    rasterizeObstacles([{ shape: 'circle', x: 1.0, y: 1.0, radius: 0.08 }], solid, n, 'inflow', 'inflow');
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'inflow')).toBe('split-outflow');
+    rasterizeObstacles([{ shape: 'circle', x: 0.99, y: 0.5, radius: 0.08 }], solid, n, 'inflow', 'inflow');
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'inflow')).toBe('split-outflow');
+
+    // inflow/inflow: touching either free end of the L-chain (1,0) or (0,1) leaves 1 arc -> ok
+    rasterizeObstacles([{ shape: 'circle', x: 1.0, y: 0.0, radius: 0.08 }], solid, n, 'inflow', 'inflow');
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'inflow')).toBe('ok');
+    rasterizeObstacles([{ shape: 'circle', x: 0.0, y: 1.0, radius: 0.08 }], solid, n, 'inflow', 'inflow');
+    expect(diagnoseDomainTopology(solid, n, 'inflow', 'inflow')).toBe('ok');
   });
 });

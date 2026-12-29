@@ -1007,4 +1007,163 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
       defaultMaxDivergenceLimit(res.karman256.simRes, res.karman256.maxSpeed),
     );
   });
+
+  it('keeps von-karman-vortex-street bounded and unscrambled past vortex exits via Weber-gauge + Dong-Karniadakis outflow BC', async () => {
+    const res = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      // Exact 128^2 velocity/outflow solver with inkRes=64 for fast SwiftShader throughput;
+      // dt = 1/30 -> 84 steps = T = 2.8s (equivalent to 168 steps at 60Hz, well past the T ~ 2.15s vortex exit).
+      await m.setConfig({ simRes: 128, inkRes: 64 });
+      await m.applyWorkflow('von-karman-vortex-street', { seed: 42, overrides: { dt: 1 / 30 } });
+
+      // Check laminar no-slip exit profile before shedding arrives (t = 0.8s):
+      // without exact Weber gauge, wall exit u[n, 0] jumps anomalously from ~0.3 to >0.8.
+      await m.step(24);
+      const uEarly = await m.readField('u');
+      const wallExitU = uEarly[0 * 129 + 128];
+
+      // Advance past vortex exits to T = 2.8s
+      const mLate = await m.step(60);
+      const thick = await m.readField('thickness');
+      const vort = await m.readField('vort');
+      const solid = await m.readField('solid');
+      const n = mLate.simRes;
+      const inkM = mLate.inkRes;
+
+      let mixed = 0;
+      const totalInk = inkM * inkM;
+      for (let c = 0; c < totalInk; c++) {
+        if (thick[c * 8] > 0.15 && thick[c * 8 + 1] > 0.15) mixed++;
+      }
+
+      let wakeMinVort = 0;
+      let wakeMaxVort = 0;
+      for (let j = 0; j < n; j++) {
+        for (let i = Math.floor(n * 0.36); i < Math.floor(n * 0.9); i++) {
+          if (solid[j * n + i] > 0.5) continue;
+          const w = vort[j * n + i];
+          if (w < wakeMinVort) wakeMinVort = w;
+          if (w > wakeMaxVort) wakeMaxVort = w;
+        }
+      }
+
+      return {
+        wallExitU,
+        mLate,
+        mixedFraction: mixed / totalInk,
+        wakeMinVort,
+        wakeMaxVort,
+        errors: m.getErrors(),
+      };
+    });
+
+    expect(res.errors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+
+    // No spurious Weber-gauge wall acceleration at the laminar exit
+    expect(res.wallExitU).toBeLessThan(0.55);
+
+    // Bounded, divergence-free, unscrambled vortex street at T = 2.8s
+    expect(res.mLate.nanCount).toBe(0);
+    expect(res.mLate.maxDivergence).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(res.mLate.simRes, res.mLate.maxSpeed),
+    );
+    expect(res.mLate.maxSpeed).toBeLessThan(4.5);
+    expect(res.mLate.kineticEnergy).toBeLessThan(1.5);
+    expect(res.mLate.enstrophy).toBeLessThan(400);
+    expect(res.mixedFraction).toBeLessThan(0.55);
+    // Healthy alternating vortex shedding preserved (not over-damped)
+    expect(res.wakeMaxVort).toBeGreaterThan(5.0);
+    expect(res.wakeMinVort).toBeLessThan(-5.0);
+  });
+
+  it('preserves divergence bounds and stability across inviscid, inflow/periodic, walled/inflow, and double-outflow LFM boundaries', async () => {
+    const res = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.setConfig({ simRes: 64, inkRes: 64 });
+
+      // Inviscid (viscosity=0): exercises Step 4 useOutflowGauge + 2-iter polish past vortex exit (T = 2.5s)
+      await m.applyWorkflow('von-karman-vortex-street', {
+        seed: 42,
+        overrides: { viscosity: 0, dt: 1 / 30 },
+      });
+      const mInviscid = await m.step(75);
+
+      // Split-outflow rejection on inflow/walled
+      let splitOutflowErr = '';
+      try {
+        await m.applyOp({
+          type: 'set-obstacles',
+          obstacles: [{ shape: 'circle', x: 0.99, y: 0.5, radius: 0.08 }],
+        });
+      } catch (err) {
+        splitOutflowErr = err instanceof Error ? err.message : String(err);
+      }
+
+      // Inflow/periodic with obstacle touching the periodic outflow edge (cyclic arc integration, T = 2.17s)
+      await m.applyWorkflow('von-karman-vortex-street', {
+        seed: 42,
+        overrides: { bcX: 'inflow', bcY: 'periodic', dt: 1 / 30 },
+      });
+      await m.applyOp({
+        type: 'set-obstacles',
+        obstacles: [
+          { shape: 'circle', x: 0.25, y: 0.5, radius: 0.08 },
+          { shape: 'circle', x: 0.99, y: 0.5, radius: 0.05 },
+        ],
+      });
+      const mPer = await m.step(65);
+
+      // Walled/inflow covers hasOutY shader path
+      await m.applyWorkflow('von-karman-vortex-street', {
+        seed: 42,
+        overrides: { bcX: 'walled', bcY: 'inflow', inflowSpeed: 0.95, dt: 1 / 30 },
+      });
+      const mTopOut = await m.step(30);
+
+      // Double-outflow (inflow/inflow) with moderate diagonal inflow speed (diagonal U ~ 0.78, T = 2.0s)
+      await m.applyWorkflow('von-karman-vortex-street', {
+        seed: 42,
+        overrides: { bcX: 'inflow', bcY: 'inflow', inflowSpeed: 0.55, dt: 1 / 30 },
+      });
+      const mDouble = await m.step(60);
+
+      return { mInviscid, splitOutflowErr, mPer, mTopOut, mDouble, errors: m.getErrors() };
+    });
+
+    expect(res.errors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+
+    expect(res.splitOutflowErr).toMatch(/split an open outflow edge/i);
+
+    expect(res.mInviscid.nanCount).toBe(0);
+    expect(res.mInviscid.maxDivergence).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(res.mInviscid.simRes, res.mInviscid.maxSpeed),
+    );
+    expect(res.mInviscid.maxSpeed).toBeLessThan(4.5);
+    expect(res.mInviscid.kineticEnergy).toBeLessThan(1.5);
+    expect(res.mInviscid.enstrophy).toBeLessThan(400);
+
+    expect(res.mPer.nanCount).toBe(0);
+    expect(res.mPer.maxDivergence).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(res.mPer.simRes, res.mPer.maxSpeed),
+    );
+    expect(res.mPer.maxSpeed).toBeLessThan(4.5);
+    expect(res.mPer.kineticEnergy).toBeLessThan(1.5);
+
+    expect(res.mTopOut.nanCount).toBe(0);
+    expect(res.mTopOut.maxDivergence).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(res.mTopOut.simRes, res.mTopOut.maxSpeed),
+    );
+    expect(res.mTopOut.maxSpeed).toBeLessThan(4.5);
+
+    expect(res.mDouble.nanCount).toBe(0);
+    expect(res.mDouble.maxDivergence).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(res.mDouble.simRes, res.mDouble.maxSpeed),
+    );
+    expect(res.mDouble.maxSpeed).toBeLessThan(4.5);
+    expect(res.mDouble.kineticEnergy).toBeLessThan(1.5);
+  });
 });

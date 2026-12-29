@@ -267,15 +267,17 @@ export function rasterizeObstacles(
   return solidCount;
 }
 
-export type DomainTopologyStatus = 'ok' | 'empty' | 'sealed-edge' | 'disconnected';
+export type DomainTopologyStatus = 'ok' | 'empty' | 'sealed-edge' | 'split-outflow' | 'disconnected';
 
 /**
  * Diagnoses the domain topology invariant for parametric obstacles:
  *  - `'empty'`: zero open fluid cells remain.
  *  - `'sealed-edge'`: an active inflow edge (`i = 0` / `j = 0`) or opposing outflow edge
  *    (`i = n - 1` / `j = n - 1`) has zero open fluid cells.
+ *  - `'split-outflow'`: active open outflow cells break into two or more disconnected arcs
+ *    (which would introduce a jump across solid cells during 1D Weber-gauge boundary integration).
  *  - `'disconnected'`: fluid cells split into two or more 4-connected components (trapped pocket).
- *  - `'ok'`: single 4-connected fluid component with all active inflow/outflow edges open.
+ *  - `'ok'`: single 4-connected fluid component with open inflow/outflow edges and a single connected outflow arc.
  */
 export function diagnoseDomainTopology(
   solid: Float32Array,
@@ -313,6 +315,67 @@ export function diagnoseDomainTopology(
       if (solid[topOff + i] <= 0.5) openOut++;
     }
     if (openIn === 0 || openOut === 0) return 'sealed-edge';
+  }
+
+  // Verify open cells on active outflow edges form a single connected arc (exact 1D Weber gauge)
+  if (bcX === 'inflow' && bcY === 'inflow') {
+    const chainLen = 2 * n - 1;
+    let arcCount = 0;
+    let prevOpen = false;
+    for (let k = 0; k < chainLen; k++) {
+      const idx = k < n ? k * n + (n - 1) : (n - 1) * n + (2 * n - 2 - k);
+      const open = solid[idx] <= 0.5;
+      if (open && (k === 0 || !prevOpen)) {
+        arcCount++;
+        if (arcCount > 1) return 'split-outflow';
+      }
+      prevOpen = open;
+    }
+  } else if (bcX === 'inflow') {
+    if (bcY === 'periodic') {
+      let transitions = 0;
+      for (let j = 0; j < n; j++) {
+        const jm = (j + n - 1) % n;
+        if (solid[j * n + (n - 1)] <= 0.5 && solid[jm * n + (n - 1)] > 0.5) {
+          transitions++;
+          if (transitions > 1) return 'split-outflow';
+        }
+      }
+    } else {
+      let arcCount = 0;
+      let prevOpen = false;
+      for (let j = 0; j < n; j++) {
+        const open = solid[j * n + (n - 1)] <= 0.5;
+        if (open && (j === 0 || !prevOpen)) {
+          arcCount++;
+          if (arcCount > 1) return 'split-outflow';
+        }
+        prevOpen = open;
+      }
+    }
+  } else if (bcY === 'inflow') {
+    const topOff = (n - 1) * n;
+    if (bcX === 'periodic') {
+      let transitions = 0;
+      for (let i = 0; i < n; i++) {
+        const im = (i + n - 1) % n;
+        if (solid[topOff + i] <= 0.5 && solid[topOff + im] > 0.5) {
+          transitions++;
+          if (transitions > 1) return 'split-outflow';
+        }
+      }
+    } else {
+      let arcCount = 0;
+      let prevOpen = false;
+      for (let i = 0; i < n; i++) {
+        const open = solid[topOff + i] <= 0.5;
+        if (open && (i === 0 || !prevOpen)) {
+          arcCount++;
+          if (arcCount > 1) return 'split-outflow';
+        }
+        prevOpen = open;
+      }
+    }
   }
 
   // Fast path: empty tray is always 1-connected
@@ -360,6 +423,7 @@ export function diagnoseDomainTopology(
  * Verifies the domain topology invariant for parametric obstacles:
  *  1. All fluid cells form a single 4-connected component (respecting periodic seams).
  *  2. Every active inflow edge and its opposing outflow edge remain open.
+ *  3. Active open outflow cells form a single connected arc (ensuring exact 1D Weber-gauge integration).
  */
 export function isDomainConnectedAndUnsealed(
   solid: Float32Array,
