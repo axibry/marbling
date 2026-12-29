@@ -1087,16 +1087,14 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
         }
       }
 
-      // 8. Dense "brushed" pattern on a walled tray at 128² must be fast & conserve ink volume
+      // 8. Dense "brushed" pattern on a walled tray at 128² must conserve ink volume & stay quiescent
       await m.runRecipe([
         { type: 'config', patch: { simRes: 64, inkRes: 128, bcX: 'walled', bcY: 'walled', numDrops: 30 } },
         { type: 'preset', name: 'stone', keepBoundaries: true },
       ]);
       const baseVol = (await m.getMetrics()).totalInkVolume;
       const baseThick = await m.readField('thickness');
-      const t0 = performance.now();
       await m.applyCombPattern('brushed', { mode: 'analytic' });
-      const brushedMs = performance.now() - t0;
       const brushedMetrics = await m.getMetrics();
       const brushedThick = await m.readField('thickness');
       let diffSum = 0;
@@ -1114,7 +1112,6 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
         physMaxU,
         physMaxLocalDip,
         physMaxAdjDiff,
-        brushedMs,
         brushedRelVolErr: Math.abs(brushedMetrics.totalInkVolume - baseVol) / Math.max(baseVol, 1e-6),
         brushedMeanDiff: diffSum / (128 * 128),
         brushedNanCount: brushedMetrics.nanCount,
@@ -1161,8 +1158,7 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
     expect(res.physMaxLocalDip / Math.max(res.physMaxU, 1e-6)).toBeLessThan(0.03);
     expect(res.physMaxAdjDiff / Math.max(res.physMaxU, 1e-6)).toBeLessThan(0.1);
 
-    // #8: Fast walled brushed pass (< 6s on SwiftShader vs ~16s previously) with volume conservation
-    expect(res.brushedMs).toBeLessThan(6000);
+    // #8: Walled brushed pass conserves volume & keeps fluid quiescent (AABB culling bounded deterministically in combMath.test.ts)
     expect(res.brushedNanCount).toBe(0);
     expect(res.brushedMaxSpeed).toBe(0);
     expect(res.brushedRelVolErr).toBeLessThan(0.015);

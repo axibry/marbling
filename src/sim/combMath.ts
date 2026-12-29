@@ -445,8 +445,9 @@ function pointNearStrokeBounds(
   s: PreparedStroke,
   bcX: BoundaryMode,
   bcY: BoundaryMode,
+  extraMargin = 0,
 ): boolean {
-  const pad = s.rMax;
+  const pad = s.rMax + extraMargin;
   const checkAxis = (p: number, lo: number, hi: number, bc: BoundaryMode): boolean => {
     if (hi - lo + 2 * pad >= 1.0 && bc === 'periodic') return true;
     if (bc === 'periodic') {
@@ -457,6 +458,74 @@ function pointNearStrokeBounds(
     return p >= lo - pad && p <= hi + pad;
   };
   return checkAxis(px, s.minX, s.maxX, bcX) && checkAxis(py, s.minY, s.maxY, bcY);
+}
+
+/** Must match MAX_NEAR_STROKES and NEAR_REBUILD_MARGIN in src/sim/shaders/combs.wgsl. */
+export const MIXWELL_GPU_MAX_NEAR_STROKES = 16;
+export const MIXWELL_GPU_NEAR_REBUILD_MARGIN = 0.045;
+
+export interface MixwellCullingMetrics {
+  totalStrokes: number;
+  meanNearStrokes: number;
+  maxNearStrokes: number;
+  overflowPixels: number;
+  earlyOutPixels: number;
+  sampledPixels: number;
+}
+
+/**
+ * Deterministic CPU reference of the per-pixel AABB near-list culling performed by
+ * `apply_comb_mixwell_pass` in `combs.wgsl`. Guards culling efficiency without machine-speed timing flakes.
+ */
+export function measureMixwellPassCulling(
+  pass: CombPass,
+  bcX: BoundaryMode,
+  bcY: BoundaryMode,
+  sampleRes = 64,
+): MixwellCullingMetrics {
+  const strokes: PreparedStroke[] = [];
+  for (const raw of pass.strokes) {
+    const prep = prepareStroke(raw);
+    if (prep) strokes.push(prep);
+  }
+  const res = Math.max(1, Math.floor(sampleRes));
+  let sumNear = 0;
+  let maxNear = 0;
+  let overflowPixels = 0;
+  let earlyOutPixels = 0;
+  for (let j = 0; j < res; j++) {
+    const py = (j + 0.5) / res;
+    for (let i = 0; i < res; i++) {
+      const px = (i + 0.5) / res;
+      let near = 0;
+      let exactNear = false;
+      for (let k = 0; k < strokes.length; k++) {
+        if (pointNearStrokeBounds(px, py, strokes[k], bcX, bcY, MIXWELL_GPU_NEAR_REBUILD_MARGIN)) {
+          near++;
+          if (!exactNear && pointNearStrokeBounds(px, py, strokes[k], bcX, bcY, 0)) {
+            exactNear = true;
+          }
+        }
+      }
+      if (!exactNear) {
+        earlyOutPixels++;
+      } else {
+        sumNear += near;
+        if (near > maxNear) maxNear = near;
+        if (near > MIXWELL_GPU_MAX_NEAR_STROKES) overflowPixels++;
+      }
+    }
+  }
+  const sampledPixels = res * res;
+  const activePixels = Math.max(1, sampledPixels - earlyOutPixels);
+  return {
+    totalStrokes: strokes.length,
+    meanNearStrokes: sumNear / activePixels,
+    maxNearStrokes: maxNear,
+    overflowPixels,
+    earlyOutPixels,
+    sampledPixels,
+  };
 }
 
 /**
