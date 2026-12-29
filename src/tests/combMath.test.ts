@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildInteractiveCombPass,
   buildInteractiveCombPolylinePass,
+  computePhysicalCombSubsteps,
   evalCurlNoisePotential,
   evalCurlNoiseVelocity,
   evalMixwellBoundaryVel,
@@ -349,5 +350,25 @@ describe('Divergence-free 2D Curl Noise math', () => {
     const [, uyIp] = evalCurlNoiseVelocity(0.03, 0.5 + h, scale, strength, seed, 'inflow', 'walled');
     const [, uyIm] = evalCurlNoiseVelocity(0.03, 0.5 - h, scale, strength, seed, 'inflow', 'walled');
     expect(Math.abs((uxIp - uxIm) / (2 * h) + (uyIp - uyIm) / (2 * h))).toBeLessThan(1e-4);
+  });
+
+  it('scales physical comb substeps from tine radius and stroke length without capping at 10', () => {
+    const dt = 1 / 60;
+    const defaultStroke = computePhysicalCombSubsteps(0.8, 0.012, 128, dt);
+    // At r=0.012, simRes=128 (sigma=0.0168), substep jump 0.8/substeps must stay <= ~2*sigma (~0.034)
+    expect(defaultStroke.substeps).toBeGreaterThanOrEqual(24);
+    expect(0.8 / defaultStroke.substeps).toBeLessThanOrEqual(0.035);
+    expect(defaultStroke.subDt).toBeGreaterThan(0);
+    expect(defaultStroke.subDt).toBeLessThanOrEqual(dt);
+
+    // Strokes longer than one tray width get proportionally more substeps up to cap 64
+    const longStroke = computePhysicalCombSubsteps(1.6, 0.012, 128, dt);
+    expect(longStroke.substeps).toBeGreaterThan(defaultStroke.substeps);
+    expect(longStroke.substeps).toBeLessThanOrEqual(64);
+
+    // Very short strokes respect minimum substep floor of 4
+    const tinyStroke = computePhysicalCombSubsteps(0.04, 0.02, 64, dt);
+    expect(tinyStroke.substeps).toBe(4);
+    expect(tinyStroke.subDt).toBeGreaterThanOrEqual(0.2 * dt - 1e-12);
   });
 });

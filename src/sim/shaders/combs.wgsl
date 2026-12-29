@@ -20,13 +20,13 @@ struct CombParams {
   strokeCount: u32,
   axis: u32,      // 0 = X-axis infinite pass, 1 = Y-axis infinite pass
   strength: f32,  // wake strength (hybrid) or blend factor (physical)
-  pad0: u32,
+  rowOffset: u32, // vertical tile row offset for high-res banded dispatches
 };
 
 struct CombStrokeMeta {
   ptOffset: u32,
   ptCount: u32,
-  pad0: u32,
+  flags: u32, // bit 0: infinite periodic stroke (uniform hybrid wake across seam)
   pad1: u32,
   radius: f32,
   rMax: f32,
@@ -304,8 +304,10 @@ fn eval_mixwell_boundary_vel(
   if ((bcX == 1u && (b.x < 0.0 || b.x > 1.0)) || (bcY == 1u && (b.y < 0.0 || b.y > 1.0))) {
     return vec2<f32>(0.0);
   }
-  let nX = select(1u, 2u, bcX == 1u);
-  let nY = select(1u, 2u, bcY == 1u);
+  let needMirrorX = (bcX == 1u) && (p.x < rMax || p.x > 1.0 - rMax);
+  let needMirrorY = (bcY == 1u) && (p.y < rMax || p.y > 1.0 - rMax);
+  let nX = select(1u, 2u, needMirrorX);
+  let nY = select(1u, 2u, needMirrorY);
   let mirrorBx = select(2.0 - b.x, -b.x, b.x < 0.5);
   let mirrorBy = select(2.0 - b.y, -b.y, b.y < 0.5);
 
@@ -337,8 +339,12 @@ fn boundary_dist(p: vec2<f32>, b: vec2<f32>, bcX: u32, bcY: u32) -> f32 {
 }
 
 fn sample_stroke_pos(st: CombStrokeMeta, t: f32) -> vec2<f32> {
-  let targetDist = clamp(t, 0.0, 1.0) * st.totalLen;
+  let tc = clamp(t, 0.0, 1.0);
   let off = st.ptOffset;
+  if (st.ptCount == 2u) {
+    return mix(strokePts[off].xy, strokePts[off + 1u].xy, tc);
+  }
+  let targetDist = tc * st.totalLen;
   var lo = 0u;
   var hi = st.ptCount - 2u;
   for (var iter = 0u; iter < 20u; iter = iter + 1u) {
@@ -421,82 +427,242 @@ fn apply_comb_infinite_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Entry 2: General Simultaneous Multi-Tine Mixwell RDF Pass (Analytic / Hybrid)
 // ---------------------------------------------------------------------------
 
+const MAX_NEAR_STROKES: u32 = 16u;
+const NEAR_REBUILD_MARGIN: f32 = 0.045;
+const RK_EVAL_MARGIN: f32 = 0.025;
+
 @compute @workgroup_size(8, 8)
 fn apply_comb_mixwell_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = combParams.inkRes;
-  if (gid.x >= m || gid.y >= m) {
+  let gy = gid.y + combParams.rowOffset;
+  if (gid.x >= m || gy >= m) {
     return;
   }
-  let cid = idx_cell(gid.x, gid.y, m);
+  let cid = idx_cell(gid.x, gy, m);
   let count = combParams.strokeCount;
-  if (count == 0u || is_solid_ink_cell(gid.x, gid.y, m, combParams.simRes)) {
+  if (count == 0u || is_solid_ink_cell(gid.x, gy, m, combParams.simRes)) {
     write_ink_out(cid, read_ink_in(cid));
     return;
   }
 
   let mf = f32(m);
-  let p0 = vec2<f32>((f32(gid.x) + 0.5) / mf, (f32(gid.y) + 0.5) / mf);
+  let p0 = vec2<f32>((f32(gid.x) + 0.5) / mf, (f32(gy) + 0.5) / mf);
+  let bcX = combParams.bcX;
+  let bcY = combParams.bcY;
 
-  // Exact all-or-nothing initial early-out: if outside every stroke's padded AABB, u(p0, t) === 0
-  var anyNear = false;
+  // Build exact per-pixel nearby-stroke list within (rMax + NEAR_REBUILD_MARGIN) of pAnchor.
+  // Automatically rebuilds if p drifts >= 0.45 * NEAR_REBUILD_MARGIN from pAnchor, and falls back
+  // to scanning all strokes if > MAX_NEAR_STROKES overlap pAnchor (zero approximation).
+  var nearIdx: array<u32, 16>;
+  var nearB0: array<vec2<f32>, 16>;
+  var nearR: array<f32, 16>;
+  var actIdx: array<u32, 16>;
+  var actB0: array<vec2<f32>, 16>;
+  var actDb: array<vec2<f32>, 16>;
+
+  var nearCount: u32 = 0u;
+  var useNearList = true;
+  var pAnchor = p0;
+  var anyExactNear = false;
   for (var k = 0u; k < count; k = k + 1u) {
-    let st = strokeMeta[k];
-    if (
-      axis_near_bounds(p0.x, st.minX, st.maxX, st.rMax, combParams.bcX) &&
-      axis_near_bounds(p0.y, st.minY, st.maxY, st.rMax, combParams.bcY)
-    ) {
-      anyNear = true;
-      break;
+    let rMax = strokeMeta[k].rMax;
+    let minX = strokeMeta[k].minX;
+    let maxX = strokeMeta[k].maxX;
+    let minY = strokeMeta[k].minY;
+    let maxY = strokeMeta[k].maxY;
+    let pad = rMax + NEAR_REBUILD_MARGIN;
+    if (axis_near_bounds(p0.x, minX, maxX, pad, bcX) && axis_near_bounds(p0.y, minY, maxY, pad, bcY)) {
+      if (axis_near_bounds(p0.x, minX, maxX, rMax, bcX) && axis_near_bounds(p0.y, minY, maxY, rMax, bcY)) {
+        anyExactNear = true;
+      }
+      if (useNearList) {
+        if (nearCount < MAX_NEAR_STROKES) {
+          nearIdx[nearCount] = k;
+          nearCount = nearCount + 1u;
+        } else {
+          useNearList = false;
+        }
+      }
     }
   }
-  if (!anyNear) {
+  // Exact all-or-nothing initial early-out: if outside every stroke's padded AABB, u(p0, t) === 0
+  if (!anyExactNear) {
     write_ink_out(cid, read_ink_in(cid));
     return;
   }
 
   var p = p0;
   var t: f32 = 1.0;
-  let bcX = combParams.bcX;
-  let bcY = combParams.bcY;
 
   for (var iter = 0u; iter < MIXWELL_MAX_STEPS; iter = iter + 1u) {
     if (t <= 1e-6) {
       break;
     }
+
+    if (useNearList && boundary_dist(p, pAnchor, bcX, bcY) >= 0.45 * NEAR_REBUILD_MARGIN) {
+      pAnchor = p;
+      nearCount = 0u;
+      for (var k = 0u; k < count; k = k + 1u) {
+        let pad = strokeMeta[k].rMax + NEAR_REBUILD_MARGIN;
+        if (
+          axis_near_bounds(pAnchor.x, strokeMeta[k].minX, strokeMeta[k].maxX, pad, bcX) &&
+          axis_near_bounds(pAnchor.y, strokeMeta[k].minY, strokeMeta[k].maxY, pad, bcY)
+        ) {
+          if (nearCount < MAX_NEAR_STROKES) {
+            nearIdx[nearCount] = k;
+            nearCount = nearCount + 1u;
+          } else {
+            useNearList = false;
+            break;
+          }
+        }
+      }
+      if (useNearList && nearCount == 0u) {
+        break;
+      }
+    }
+
     var dt = t;
-    for (var k = 0u; k < count; k = k + 1u) {
+    var minGap = t;
+    let scanCount = select(count, nearCount, useNearList);
+    for (var j = 0u; j < scanCount; j = j + 1u) {
+      let k = select(j, nearIdx[j], useNearList);
+      let rMax = strokeMeta[k].rMax;
+      if (
+        !axis_near_bounds(p.x, strokeMeta[k].minX, strokeMeta[k].maxX, rMax, bcX) ||
+        !axis_near_bounds(p.y, strokeMeta[k].minY, strokeMeta[k].maxY, rMax, bcY)
+      ) {
+        if (useNearList) {
+          nearR[j] = -1.0; // outside tight AABB; check RK_EVAL_MARGIN only if step is active
+        }
+        continue;
+      }
       let st = strokeMeta[k];
       let b0 = sample_stroke_pos(st, t);
       let R = boundary_dist(p, b0, bcX, bcY);
-      let dtStroke = (MIXWELL_ADAPTIVE_STEP_FACTOR * max(st.radius, R)) / max(st.totalLen, 1e-6);
+      if (useNearList) {
+        nearB0[j] = b0;
+        nearR[j] = R;
+      }
+      let invLen = 1.0 / max(st.totalLen, 1e-6);
+      minGap = min(minGap, (R - rMax) * invLen);
+      let dtStroke = MIXWELL_ADAPTIVE_STEP_FACTOR * max(st.radius, R) * invLen;
       dt = min(dt, dtStroke);
     }
     let minFloor = t / f32(MIXWELL_MAX_STEPS - iter);
+    // Exact zero-velocity skip: because |db/dt| <= totalLen (arc-length parameterized) and
+    // walled mirror images are always >= real-tine distance for p, b in [0, 1]^2, u(p, t') === 0
+    // identically across [t - minGap, t] whenever every stroke has R - rMax > 0.
+    if (minGap >= t) {
+      break;
+    }
+    if (minGap > max(1e-4, 0.5 * minFloor)) {
+      t = max(0.0, t - minGap * 0.98);
+      continue;
+    }
+
     dt = min(t, max(minFloor, dt));
     let tNext = max(0.0, t - dt);
+
+    var actCount: u32 = 0u;
+    if (useNearList) {
+      for (var j = 0u; j < nearCount; j = j + 1u) {
+        let k = nearIdx[j];
+        let rMax = strokeMeta[k].rMax;
+        let maxReach = rMax + strokeMeta[k].totalLen * dt + RK_EVAL_MARGIN;
+        var R = nearR[j];
+        var b0 = nearB0[j];
+        if (R < 0.0) {
+          let pad = rMax + RK_EVAL_MARGIN;
+          if (
+            !axis_near_bounds(p.x, strokeMeta[k].minX, strokeMeta[k].maxX, pad, bcX) ||
+            !axis_near_bounds(p.y, strokeMeta[k].minY, strokeMeta[k].maxY, pad, bcY)
+          ) {
+            continue;
+          }
+          let st = strokeMeta[k];
+          b0 = sample_stroke_pos(st, t);
+          R = boundary_dist(p, b0, bcX, bcY);
+        }
+        if (R > maxReach) {
+          continue;
+        }
+        let st = strokeMeta[k];
+        let b1 = sample_stroke_pos(st, tNext);
+        actIdx[actCount] = k;
+        actB0[actCount] = b0;
+        actDb[actCount] = b1 - b0;
+        actCount = actCount + 1u;
+      }
+    }
 
     // Compact 2-stage RK2 midpoint loop (single call site to eval_mixwell_boundary_vel for SwiftShader)
     var pEval = p;
     var disp = vec2<f32>(0.0);
+    var stageUseFast = useNearList;
     for (var stage = 0u; stage < 2u; stage = stage + 1u) {
       var uSum = vec2<f32>(0.0);
       let halfShift = select(0.5, 0.0, stage == 0u);
-      for (var k = 0u; k < count; k = k + 1u) {
-        let st = strokeMeta[k];
-        let b0 = sample_stroke_pos(st, t);
-        let b1 = sample_stroke_pos(st, tNext);
-        let db = b1 - b0;
+      let rkCount = select(count, actCount, stageUseFast);
+      for (var j = 0u; j < rkCount; j = j + 1u) {
+        var k: u32;
+        var b0: vec2<f32>;
+        var db: vec2<f32>;
+        var stRadius: f32;
+        var stRMax: f32;
+        if (stageUseFast) {
+          k = actIdx[j];
+          b0 = actB0[j];
+          db = actDb[j];
+          stRadius = strokeMeta[k].radius;
+          stRMax = strokeMeta[k].rMax;
+        } else {
+          k = j;
+          stRMax = strokeMeta[k].rMax;
+          if (
+            !axis_near_bounds(pEval.x, strokeMeta[k].minX, strokeMeta[k].maxX, stRMax, bcX) ||
+            !axis_near_bounds(pEval.y, strokeMeta[k].minY, strokeMeta[k].maxY, stRMax, bcY)
+          ) {
+            continue;
+          }
+          let st = strokeMeta[k];
+          b0 = sample_stroke_pos(st, t);
+          let b1 = sample_stroke_pos(st, tNext);
+          db = b1 - b0;
+          stRadius = st.radius;
+        }
         let bEval = b0 + halfShift * db;
-        uSum = uSum + eval_mixwell_boundary_vel(pEval, bEval, db, st.radius, st.rMax, bcX, bcY);
+        uSum = uSum + eval_mixwell_boundary_vel(pEval, bEval, db, stRadius, stRMax, bcX, bcY);
       }
       if (stage == 0u) {
         pEval = p + 0.5 * uSum;
+        if (bcX == 1u) {
+          pEval.x = clamp(pEval.x, 0.0, 1.0);
+        }
+        if (bcY == 1u) {
+          pEval.y = clamp(pEval.y, 0.0, 1.0);
+        }
+        // Preserve zero-approximation exactness when overlapping/large-radius strokes carry pEval
+        // beyond RK_EVAL_MARGIN from p or NEAR_REBUILD_MARGIN from pAnchor.
+        if (
+          stageUseFast &&
+          (boundary_dist(pEval, p, bcX, bcY) > RK_EVAL_MARGIN ||
+            boundary_dist(pEval, pAnchor, bcX, bcY) >= NEAR_REBUILD_MARGIN)
+        ) {
+          stageUseFast = false;
+        }
       } else {
         disp = uSum;
       }
     }
 
     p = p + disp;
+    if (bcX == 1u) {
+      p.x = clamp(p.x, 0.0, 1.0);
+    }
+    if (bcY == 1u) {
+      p.y = clamp(p.y, 0.0, 1.0);
+    }
     t = tNext;
   }
 
@@ -571,8 +737,8 @@ fn compute_comb_wake_vel(pos: vec2<f32>) -> vec2<f32> {
     }
 
     if (bestD2 < pad * pad) {
-      // Weight wake toward trailing end of stroke (0.35 -> 1.0)
-      let trail = 0.35 + 0.65 * bestFrac;
+      // Weight wake toward trailing end of finite strokes (0.35 -> 1.0), keeping infinite strokes seamless
+      let trail = select(0.35 + 0.65 * bestFrac, 0.75, (st.flags & 1u) != 0u);
       let w = exp(-bestD2 / (2.0 * sigma * sigma));
       acc = acc + bestDir * (wakeStrength * st.speed * trail * w);
     }
@@ -638,7 +804,8 @@ fn inject_comb_wake_v(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------------------
 // Entries 5 & 6: Physical Mode Immersed-Boundary Moving Cylindrical Tines
-// strokePts[k] stores vec4(bx, by, vx, vy) for substep k; strokeMeta[k].radius stores tine radius.
+// strokePts[2*k] stores vec4(x0, y0, x1, y1) (swept capsule segment for current substep);
+// strokePts[2*k + 1] stores vec4(vx, vy, 0.0, 0.0); strokeMeta[k].radius stores tine radius.
 // ---------------------------------------------------------------------------
 
 fn eval_moving_tines_target(pos: vec2<f32>) -> vec3<f32> {
@@ -650,22 +817,46 @@ fn eval_moving_tines_target(pos: vec2<f32>) -> vec3<f32> {
   var vSum = vec2<f32>(0.0);
   var wSum: f32 = 0.0;
   for (var k = 0u; k < count; k = k + 1u) {
-    let tine = strokePts[k];
-    if ((bcX == 1u && (tine.x < 0.0 || tine.x > 1.0)) || (bcY == 1u && (tine.y < 0.0 || tine.y > 1.0))) {
-      continue;
-    }
+    let segEnd = strokePts[k * 2u];
+    let velRec = strokePts[k * 2u + 1u];
+    let p0 = segEnd.xy;
+    let p1 = segEnd.zw;
+    let seg = p1 - p0;
+    let segL2 = dot(seg, seg);
+    let mid = 0.5 * (p0 + p1);
+
     let sigma = max(1.4 * strokeMeta[k].radius, 1.2 * invN);
-    let dx = select(pos.x - tine.x, wrap_delta(pos.x - tine.x), bcX == 0u);
-    if (abs(dx) >= 3.2 * sigma) {
+    let pad = 3.2 * sigma;
+
+    var pm = pos - mid;
+    if (bcX == 0u) {
+      pm.x = wrap_delta(pm.x);
+    }
+    if (bcY == 0u) {
+      pm.y = wrap_delta(pm.y);
+    }
+    if (abs(pm.x) >= 0.5 * abs(seg.x) + pad || abs(pm.y) >= 0.5 * abs(seg.y) + pad) {
       continue;
     }
-    let dy = select(pos.y - tine.y, wrap_delta(pos.y - tine.y), bcY == 0u);
-    let d2 = dx * dx + dy * dy;
-    if (d2 >= 10.24 * sigma * sigma) {
+
+    var h: f32 = 0.5;
+    var diff = pm;
+    if (segL2 > 1e-10) {
+      let pa = pm + 0.5 * seg;
+      h = clamp(dot(pa, seg) / segL2, 0.0, 1.0);
+      diff = pa - h * seg;
+    }
+    let closest = p0 + h * seg;
+    if ((bcX == 1u && (closest.x < 0.0 || closest.x > 1.0)) || (bcY == 1u && (closest.y < 0.0 || closest.y > 1.0))) {
+      continue;
+    }
+
+    let d2 = dot(diff, diff);
+    if (d2 >= pad * pad) {
       continue;
     }
     let w = exp(-d2 / (sigma * sigma));
-    vSum = vSum + tine.zw * w;
+    vSum = vSum + velRec.xy * w;
     wSum = wSum + w;
   }
   if (wSum <= 1e-6) {

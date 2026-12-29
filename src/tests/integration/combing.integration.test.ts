@@ -993,4 +993,501 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  it('PR #5 regressions: seamless 2x2 PNG export, continuous physical strokes, uniform infinite hybrid wakes, and fast walled brushed', async () => {
+    const res = await page.evaluate(async () => {
+      const m = window.__marbling!;
+
+      // 1. Blank tray 2x2 PNG export must have zero preview seam lines
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128, bcX: 'walled', bcY: 'walled' } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+      ]);
+      const blankTiledPng = await m.capturePNG({ size: 256, tiled: true });
+
+      // 6. Hybrid wake on an infinite full-width periodic stroke must be seamless across x = 0 / 1
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 128,
+            bcX: 'periodic',
+            bcY: 'periodic',
+            combWakeStrength: 1.5,
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      await m.applyCombPass(
+        {
+          strokes: [{ points: [[0, 0.5], [1, 0.5]], radius: 0.016, infinite: true }],
+          speed: 1.0,
+        },
+        'hybrid',
+      );
+      const uInf = await m.readField('u');
+      const nInf = 64;
+      const rowInf = Math.floor(0.5 * nInf);
+      let infMinU = Infinity;
+      let infMaxU = -Infinity;
+      for (let i = 0; i <= nInf; i++) {
+        const val = uInf[rowInf * (nInf + 1) + i];
+        if (val < infMinU) infMinU = val;
+        if (val > infMaxU) infMaxU = val;
+      }
+      const infSeamJump = Math.abs(uInf[rowInf * (nInf + 1)] - uInf[rowInf * (nInf + 1) + nInf / 2]);
+
+      // 2. Physical mode stroke (0.1 -> 0.9, r = 0.012, simRes = 128) must be continuous with no puff valleys
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 128,
+            inkRes: 128,
+            bcX: 'periodic',
+            bcY: 'periodic',
+            damping: 0.02,
+            viscosity: 0,
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      await m.applyCombPass(
+        {
+          strokes: [{ points: [[0.1, 0.5], [0.9, 0.5]], radius: 0.012 }],
+          speed: 1.0,
+        },
+        'physical',
+      );
+      const physMetrics = await m.getMetrics();
+      const uPhys = await m.readField('u');
+      const nPhys = 128;
+      const rowPhys = Math.floor(0.5 * nPhys);
+      const iStart = Math.round(0.2 * nPhys);
+      const iEnd = Math.round(0.8 * nPhys);
+      const physProf: number[] = [];
+      for (let i = iStart; i <= iEnd; i++) {
+        physProf.push(uPhys[rowPhys * (nPhys + 1) + i]);
+      }
+      let physMinU = Infinity;
+      let physMaxU = -Infinity;
+      let physMaxLocalDip = 0;
+      let physMaxAdjDiff = 0;
+      for (let k = 0; k < physProf.length; k++) {
+        const val = physProf[k];
+        if (val < physMinU) physMinU = val;
+        if (val > physMaxU) physMaxU = val;
+        if (k > 0) {
+          physMaxAdjDiff = Math.max(physMaxAdjDiff, Math.abs(val - physProf[k - 1]));
+        }
+        if (k > 0 && k < physProf.length - 1 && val < physProf[k - 1] && val < physProf[k + 1]) {
+          physMaxLocalDip = Math.max(physMaxLocalDip, 0.5 * (physProf[k - 1] + physProf[k + 1]) - val);
+        }
+      }
+
+      // 8. Dense "brushed" pattern on a walled tray at 128² must be fast & conserve ink volume
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128, bcX: 'walled', bcY: 'walled', numDrops: 30 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      const baseVol = (await m.getMetrics()).totalInkVolume;
+      const baseThick = await m.readField('thickness');
+      const t0 = performance.now();
+      await m.applyCombPattern('brushed', { mode: 'analytic' });
+      const brushedMs = performance.now() - t0;
+      const brushedMetrics = await m.getMetrics();
+      const brushedThick = await m.readField('thickness');
+      let diffSum = 0;
+      for (let i = 0; i < brushedThick.length; i++) {
+        diffSum += Math.abs(brushedThick[i] - baseThick[i]);
+      }
+
+      return {
+        blankTiledPng,
+        infMinU,
+        infMaxU,
+        infSeamJump,
+        physMetrics,
+        physMinU,
+        physMaxU,
+        physMaxLocalDip,
+        physMaxAdjDiff,
+        brushedMs,
+        brushedRelVolErr: Math.abs(brushedMetrics.totalInkVolume - baseVol) / Math.max(baseVol, 1e-6),
+        brushedMeanDiff: diffSum / (128 * 128),
+        brushedNanCount: brushedMetrics.nanCount,
+        brushedMaxSpeed: brushedMetrics.maxSpeed,
+        gpuErrors: m.getErrors().length,
+      };
+    });
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(res.gpuErrors).toBe(0);
+
+    // #1: Zero tile seam lines anywhere in exported 2x2 PNG on blank paper
+    const decoded = decodePngRgba(res.blankTiledPng);
+    expect(decoded.width).toBe(256);
+    expect(decoded.height).toBe(256);
+    const refIdx = (64 * 256 + 64) * 4;
+    const refR = decoded.rgba[refIdx];
+    const refG = decoded.rgba[refIdx + 1];
+    const refB = decoded.rgba[refIdx + 2];
+    let maxBlankDiff = 0;
+    for (let i = 0; i < decoded.rgba.length; i += 4) {
+      maxBlankDiff = Math.max(
+        maxBlankDiff,
+        Math.abs(decoded.rgba[i] - refR),
+        Math.abs(decoded.rgba[i + 1] - refG),
+        Math.abs(decoded.rgba[i + 2] - refB),
+      );
+    }
+    expect(maxBlankDiff).toBeLessThanOrEqual(1);
+
+    // #6: Uniform hybrid wake across periodic seam for infinite stroke
+    expect(res.infMaxU).toBeGreaterThan(0.3);
+    expect(res.infSeamJump / res.infMaxU).toBeLessThan(0.05);
+    expect((res.infMaxU - res.infMinU) / res.infMaxU).toBeLessThan(0.05);
+
+    // #2: Continuous physical stroke along (0.1 -> 0.9) with no puff valleys or oscillation
+    expect(res.physMetrics.nanCount).toBe(0);
+    expect(res.physMetrics.maxDivergence).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(128, res.physMetrics.maxSpeed),
+    );
+    expect(res.physMinU).toBeGreaterThan(0.12);
+    expect(res.physMaxU).toBeGreaterThan(0.8);
+    expect(res.physMaxLocalDip / Math.max(res.physMaxU, 1e-6)).toBeLessThan(0.03);
+    expect(res.physMaxAdjDiff / Math.max(res.physMaxU, 1e-6)).toBeLessThan(0.1);
+
+    // #8: Fast walled brushed pass (< 6s on SwiftShader vs ~16s previously) with volume conservation
+    expect(res.brushedMs).toBeLessThan(6000);
+    expect(res.brushedNanCount).toBe(0);
+    expect(res.brushedMaxSpeed).toBe(0);
+    expect(res.brushedRelVolErr).toBeLessThan(0.015);
+    expect(res.brushedMeanDiff).toBeGreaterThan(0.015);
+  });
+
+  it('PR #5 regressions: key repeat guard, SVG pre-validation, scoped undo, and atomic rollback on failed recipe import', async () => {
+    const res = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 128,
+            numDrops: 25,
+            bcX: 'walled',
+            bcY: 'walled',
+            combTines: 8,
+            viscosity: 0,
+            paperColor: '#f4efe6',
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      m.pause();
+
+      // #7: Rejected SVG (> 512 strokes in one group) must NOT push an empty undo snapshot
+      const lines = Array.from(
+        { length: 600 },
+        (_, i) => `<line x1="5" y1="${(i % 90) + 5}" x2="95" y2="${(i % 90) + 5}" />`,
+      ).join('');
+      const oversizedSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g>${lines}</g></svg>`;
+      let svgRejected = false;
+      try {
+        await m.importSvgPattern(oversizedSvg);
+      } catch {
+        svgRejected = true;
+      }
+      const depthAfterRejectedSvg = m.getUndoDepth();
+
+      // Baseline Stone before comb
+      const thickBaseline = await m.readField('thickness');
+
+      // Apply bouquet (pushes 1 'canvas' undo snapshot)
+      await m.applyCombPattern('bouquet', { mode: 'analytic' });
+      const thickAfterBouquet = await m.readField('thickness');
+      const recipeAfterBouquet = JSON.stringify(m.exportRecipe());
+
+      // #3: Holding D or R (repeat: true) must NOT fire actions or overwrite undo history
+      for (let i = 0; i < 20; i++) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', repeat: true, bubbles: true }));
+      }
+      for (let i = 0; i < 5; i++) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', repeat: true, bubbles: true }));
+      }
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const metricsAfterRepeats = await m.getMetrics();
+      const thickAfterRepeats = await m.readField('thickness');
+      const depthAfterRepeats = m.getUndoDepth();
+      const recipeAfterRepeats = JSON.stringify(m.exportRecipe());
+      let repeatDiff = 0;
+      for (let i = 0; i < thickAfterBouquet.length; i++) {
+        repeatDiff = Math.max(repeatDiff, Math.abs(thickAfterRepeats[i] - thickAfterBouquet[i]));
+      }
+
+      // #5: Change unrelated settings after bouquet, then undo -> ink reverts, settings stay intact!
+      await m.setConfig({ combTines: 14, viscosity: 0.0025, paperColor: '#1a2b3c' });
+      const undoneCanvas = await m.undo();
+      const cfgAfterCanvasUndo = m.getConfig();
+      const thickAfterCanvasUndo = await m.readField('thickness');
+      let canvasUndoDiff = 0;
+      for (let i = 0; i < thickBaseline.length; i++) {
+        canvasUndoDiff = Math.max(canvasUndoDiff, Math.abs(thickAfterCanvasUndo[i] - thickBaseline[i]));
+      }
+      const keptRecipeJson = JSON.stringify(m.exportRecipe());
+
+      // Replaying keptRecipeJson must retain those post-undo settings
+      await m.importRecipeJson(keptRecipeJson);
+      const cfgAfterKeptReplay = m.getConfig();
+
+      // Palette undo DOES revert paperColor/pigments while keeping combTines
+      const colorBeforeRefresh = m.getConfig().pigments[0].color;
+      await m.refreshColors('marbling');
+      const undonePalette = await m.undo();
+      const cfgAfterPaletteUndo = m.getConfig();
+
+      // Preset undo DOES revert preset/BCs/paperColor while keeping combTines
+      await m.setConfig({ preset: 'vortex-pair' });
+      await m.setConfig({ combTines: 16 });
+      const undonePreset = await m.undo();
+      const cfgAfterPresetUndo = m.getConfig();
+
+      // #4: Failed recipe import (clear-ink + 9 obstacles, AND mid-recipe simRes resize + 9 obstacles)
+      // must roll back artwork, obstacles, resolution, recipe log, and undo history atomically!
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128, bcX: 'walled', bcY: 'walled', numDrops: 25 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'add-obstacle', obstacle: { shape: 'circle', x: 0.5, y: 0.5, radius: 0.08 } },
+      ]);
+      const thickBeforeComb = await m.readField('thickness');
+      await m.applyCombPattern('dovetail', { mode: 'analytic' });
+      const thickBeforeBadImport = await m.readField('thickness');
+      const obstaclesBeforeBadImport = m.getObstacles();
+      const recipeBeforeBadImport = JSON.stringify(m.exportRecipe());
+      const depthBeforeBadImport = m.getUndoDepth();
+
+      const nineObstacles = Array.from({ length: 9 }, (_, i) => ({
+        type: 'add-obstacle' as const,
+        obstacle: {
+          shape: 'circle' as const,
+          x: 0.15 + (i % 3) * 0.3,
+          y: 0.2 + Math.floor(i / 3) * 0.3,
+          radius: 0.04,
+        },
+      }));
+
+      let errSameRes = '';
+      try {
+        await m.importRecipeJson(JSON.stringify([{ type: 'clear-ink' }, ...nineObstacles]));
+      } catch (e) {
+        errSameRes = e instanceof Error ? e.message : String(e);
+      }
+      const thickAfterBadSameRes = await m.readField('thickness');
+      const depthAfterBadSameRes = m.getUndoDepth();
+      const obstaclesAfterBadSameRes = m.getObstacles();
+      const recipeAfterBadSameRes = JSON.stringify(m.exportRecipe());
+      let sameResDiff = 0;
+      for (let i = 0; i < thickBeforeBadImport.length; i++) {
+        sameResDiff = Math.max(sameResDiff, Math.abs(thickAfterBadSameRes[i] - thickBeforeBadImport[i]));
+      }
+
+      let errResize = '';
+      try {
+        await m.importRecipeJson(
+          JSON.stringify([
+            { type: 'config', patch: { simRes: 128 } },
+            { type: 'clear-ink' },
+            ...nineObstacles,
+          ]),
+        );
+      } catch (e) {
+        errResize = e instanceof Error ? e.message : String(e);
+      }
+      const cfgAfterBadResize = m.getConfig();
+      const thickAfterBadResize = await m.readField('thickness');
+      const depthAfterBadResize = m.getUndoDepth();
+      let resizeDiff = 0;
+      for (let i = 0; i < thickBeforeBadImport.length; i++) {
+        resizeDiff = Math.max(resizeDiff, Math.abs(thickAfterBadResize[i] - thickBeforeBadImport[i]));
+      }
+
+      // Prior undo stack must still work cleanly after both failed imports!
+      const undoStillWorks = await m.undo();
+      const thickAfterSurvivingUndo = await m.readField('thickness');
+      let survivingUndoDiff = 0;
+      for (let i = 0; i < thickBeforeComb.length; i++) {
+        survivingUndoDiff = Math.max(
+          survivingUndoDiff,
+          Math.abs(thickAfterSurvivingUndo[i] - thickBeforeComb[i]),
+        );
+      }
+
+      // Scoped undo with kept inflowSpeed change on inflow domain must reproject cleanly (no inlet divergence spike)
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128 } },
+        { type: 'preset', name: 'channel-obstacle' },
+      ]);
+      await m.applyOp({ type: 'splat-dye', x: 0.3, y: 0.5, radius: 0.05, pigment: 0, thickness: 1.0 });
+      const viscPigments = m.getConfig().pigments;
+      viscPigments[0].viscosity = 1.75;
+      await m.setConfig({ inflowSpeed: 2.0, pigments: viscPigments });
+      await m.undo();
+      const inflowUndoMetrics = await m.getMetrics();
+      const uAfterInflowUndo = await m.readField('u');
+      const inflowUndoRecipe = JSON.stringify(m.exportRecipe());
+      await m.importRecipeJson(inflowUndoRecipe);
+      const cfgAfterInflowReplay = m.getConfig();
+      const uAfterInflowReplay = await m.readField('u');
+      let maxInflowReplayUDiff = 0;
+      for (let i = 0; i < uAfterInflowUndo.length; i++) {
+        maxInflowReplayUDiff = Math.max(
+          maxInflowReplayUDiff,
+          Math.abs(uAfterInflowReplay[i] - uAfterInflowUndo[i]),
+        );
+      }
+
+      // Large-radius overlapping strokes (> RK_EVAL_MARGIN Stage-1 half-step) must stay accurate & conserve volume
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128, bcX: 'walled', bcY: 'walled', numDrops: 25 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      const overlapBaseVol = (await m.getMetrics()).totalInkVolume;
+      const overlapPass: CombPass = {
+        strokes: [
+          ...Array.from({ length: 14 }, (_, k) => ({
+            points: [
+              [0.1, 0.35 + k * 0.02],
+              [0.9, 0.35 + k * 0.02],
+            ] as [number, number][],
+            radius: 0.2,
+          })),
+          {
+            points: [
+              [0.32, 0.1],
+              [0.32, 0.9],
+            ],
+            radius: 0.015,
+          },
+        ],
+      };
+      await m.applyCombPass(overlapPass, 'analytic');
+      const overlapMetrics = await m.getMetrics();
+
+      return {
+        svgRejected,
+        depthAfterRejectedSvg,
+        depthAfterRepeats,
+        repeatMaxSpeed: metricsAfterRepeats.maxSpeed,
+        repeatDiff,
+        recipeUnchangedOnRepeat: recipeAfterRepeats === recipeAfterBouquet,
+        undoneCanvas,
+        canvasUndoDiff,
+        cfgAfterCanvasUndo: {
+          combTines: cfgAfterCanvasUndo.combTines,
+          viscosity: cfgAfterCanvasUndo.viscosity,
+          paperColor: cfgAfterCanvasUndo.paperColor,
+        },
+        cfgAfterKeptReplay: {
+          combTines: cfgAfterKeptReplay.combTines,
+          viscosity: cfgAfterKeptReplay.viscosity,
+          paperColor: cfgAfterKeptReplay.paperColor,
+        },
+        undonePalette,
+        paletteRestoredColor: cfgAfterPaletteUndo.pigments[0].color === colorBeforeRefresh,
+        paletteKeptTines: cfgAfterPaletteUndo.combTines,
+        undonePreset,
+        presetAfterUndo: cfgAfterPresetUndo.preset,
+        bcAfterPresetUndo: `${cfgAfterPresetUndo.bcX}/${cfgAfterPresetUndo.bcY}`,
+        presetKeptTines: cfgAfterPresetUndo.combTines,
+        errSameRes,
+        sameResDiff,
+        depthBeforeBadImport,
+        depthAfterBadSameRes,
+        obstaclesSameCount: obstaclesAfterBadSameRes.length === obstaclesBeforeBadImport.length,
+        recipeSameAfterBadImport: recipeAfterBadSameRes === recipeBeforeBadImport,
+        errResize,
+        simResAfterBadResize: cfgAfterBadResize.simRes,
+        inkResAfterBadResize: cfgAfterBadResize.inkRes,
+        resizeDiff,
+        depthAfterBadResize,
+        undoStillWorks,
+        survivingUndoDiff,
+        inflowUndoMaxDiv: inflowUndoMetrics.maxDivergence,
+        inflowUndoMaxSpeed: inflowUndoMetrics.maxSpeed,
+        inflowUndoNanCount: inflowUndoMetrics.nanCount,
+        maxInflowReplayUDiff,
+        replayedPigmentViscosity: cfgAfterInflowReplay.pigments[0].viscosity,
+        replayedInflowSpeed: cfgAfterInflowReplay.inflowSpeed,
+        overlapRelVolErr:
+          Math.abs(overlapMetrics.totalInkVolume - overlapBaseVol) / Math.max(overlapBaseVol, 1e-6),
+        overlapNanCount: overlapMetrics.nanCount,
+        gpuErrors: m.getErrors().length,
+      };
+    });
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(res.gpuErrors).toBe(0);
+
+    // #7: Rejected SVG leaves undo depth untouched
+    expect(res.svgRejected).toBe(true);
+    expect(res.depthAfterRejectedSvg).toBe(0);
+
+    // #3: Key repeat on D/R ignored completely
+    expect(res.depthAfterRepeats).toBe(1);
+    expect(res.repeatMaxSpeed).toBe(0);
+    expect(res.repeatDiff).toBe(0);
+    expect(res.recipeUnchangedOnRepeat).toBe(true);
+
+    // #5: Scoped undo preserves unrelated settings across canvas/palette/preset undos
+    expect(res.undoneCanvas).toBe(true);
+    expect(res.canvasUndoDiff).toBe(0);
+    expect(res.cfgAfterCanvasUndo).toEqual({
+      combTines: 14,
+      viscosity: 0.0025,
+      paperColor: '#1a2b3c',
+    });
+    expect(res.cfgAfterKeptReplay).toEqual({
+      combTines: 14,
+      viscosity: 0.0025,
+      paperColor: '#1a2b3c',
+    });
+    expect(res.undonePalette).toBe(true);
+    expect(res.paletteRestoredColor).toBe(true);
+    expect(res.paletteKeptTines).toBe(14);
+    expect(res.undonePreset).toBe(true);
+    expect(res.presetAfterUndo).toBe('stone');
+    expect(res.bcAfterPresetUndo).toBe('walled/walled');
+    expect(res.presetKeptTines).toBe(16);
+
+    // #4: Atomic rollback on failed recipe import (same-res & mid-recipe resize) preserves artwork & undo
+    expect(res.errSameRes).toMatch(/Too many obstacles/i);
+    expect(res.sameResDiff).toBe(0);
+    expect(res.depthBeforeBadImport).toBe(1);
+    expect(res.depthAfterBadSameRes).toBe(1);
+    expect(res.obstaclesSameCount).toBe(true);
+    expect(res.recipeSameAfterBadImport).toBe(true);
+    expect(res.errResize).toMatch(/Too many obstacles/i);
+    expect(res.simResAfterBadResize).toBe(64);
+    expect(res.inkResAfterBadResize).toBe(128);
+    expect(res.resizeDiff).toBe(0);
+    expect(res.depthAfterBadResize).toBe(1);
+    expect(res.undoStillWorks).toBe(true);
+    expect(res.survivingUndoDiff).toBe(0);
+
+    // Subagent-found regressions: inflowSpeed scoped undo reprojection, pigment viscosity diff, & Stage-1 exactness
+    expect(res.inflowUndoNanCount).toBe(0);
+    expect(res.inflowUndoMaxDiv).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(64, res.inflowUndoMaxSpeed),
+    );
+    expect(res.maxInflowReplayUDiff).toBeLessThan(1e-5);
+    expect(res.replayedInflowSpeed).toBe(2.0);
+    expect(res.replayedPigmentViscosity).toBe(1.75);
+    expect(res.overlapNanCount).toBe(0);
+    expect(res.overlapRelVolErr).toBeLessThan(0.015);
+  });
 });

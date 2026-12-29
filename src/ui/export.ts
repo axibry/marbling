@@ -16,6 +16,21 @@ function downloadBlob(blob: Blob, filename: string): void {
 }
 
 /**
+ * Computes default PNG export pixel dimension: preserves full `inkRes` per tile (doubling
+ * when `tiled` is true so 2×2 exports keep full per-tile detail), clamped safely to GPU limits.
+ */
+export function computeExportPngSize(
+  inkRes: number,
+  tiled: boolean,
+  maxTextureDimension2D = 4096,
+): number {
+  const base = Math.max(1024, Math.floor(inkRes));
+  const target = tiled ? base * 2 : base;
+  const maxDim = Math.max(1024, Math.min(Math.floor(maxTextureDimension2D) || 4096, 4096));
+  return Math.min(maxDim, target);
+}
+
+/**
  * Exports the current marbling canvas (single or 2×2 tiled) as a High-DPI PNG with embedded
  * `pHYs` DPI metadata.
  */
@@ -26,7 +41,8 @@ export async function exportPngFile(
   const cfg = engine.getConfig();
   const dpi = opts.dpi ?? cfg.exportDpi;
   const tiled = opts.tiled ?? false;
-  const size = opts.size ?? Math.max(1024, cfg.inkRes);
+  const maxTexDim = engine.gpu.device.limits.maxTextureDimension2D || 4096;
+  const size = opts.size ?? computeExportPngSize(cfg.inkRes, tiled, maxTexDim);
   const dataUrl = await engine.capturePNG({
     viewMode: opts.viewMode ?? cfg.viewMode,
     tiled,

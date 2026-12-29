@@ -11,7 +11,7 @@ struct RenderParams {
   bcY: u32,
   gain: f32,
   inkRes: u32,
-  pad1: u32,
+  showTileLines: u32,
 };
 
 struct PaletteUniform {
@@ -298,8 +298,10 @@ fn prepare_fragment(uvIn: vec2<f32>) -> FragCtx {
   var tileLine = 0.0;
   if (params.tiled != 0u) {
     let f = fract(uv * 2.0);
-    let edgeDist = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
-    tileLine = select(0.0, 1.0, edgeDist < 0.0025);
+    if (params.showTileLines != 0u) {
+      let edgeDist = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+      tileLine = select(0.0, 1.0, edgeDist < 0.0025);
+    }
     uv = f;
   }
   let n = params.n;

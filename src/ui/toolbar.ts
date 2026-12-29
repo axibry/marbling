@@ -160,7 +160,12 @@ export function createToolbar(
     if (e.target instanceof HTMLElement && e.target.tagName === 'SELECT') return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-    switch (e.key.toLowerCase()) {
+    const key = e.key.toLowerCase();
+    // Ignore auto-repeat on mutating/toggle shortcuts (especially D & R) so holding a key cannot
+    // flood snapshots and overwrite undo history, while allowing '.' single-step hold.
+    if (e.repeat && key !== '.') return;
+
+    switch (key) {
       case '1':
         selectTool('stir');
         break;

@@ -918,3 +918,29 @@ export function evalCurlNoiseVelocity(
   const [, dpsiDx, dpsiDy] = evalCurlNoisePotentialAndGrad(x, y, scale, seed, bcX, bcY);
   return [strength * dpsiDy, -strength * dpsiDx];
 }
+
+export const MIN_PHYSICAL_SUBSTEPS = 4;
+export const MAX_PHYSICAL_SUBSTEPS = 64;
+export const PHYSICAL_TINE_CHAR_SPEED = 1.6;
+
+/**
+ * Computes radius- and grid-aware substep count and kinematic `subDt` for Physical combing mode
+ * so moving tines sweep overlapping capsules (`stepDist <= ~1.8 * sigma`) without leaving gaps
+ * or puff oscillations, even for narrow tines or strokes longer than one tray width.
+ */
+export function computePhysicalCombSubsteps(
+  maxLen: number,
+  minRadius: number,
+  simRes: number,
+  baseDt: number,
+): { substeps: number; subDt: number } {
+  const sigma = Math.max(1.4 * Math.max(minRadius, 1e-4), 1.2 / Math.max(simRes, 1));
+  const stepDist = Math.max(1.8 * sigma, 0.015);
+  const substeps = Math.max(
+    MIN_PHYSICAL_SUBSTEPS,
+    Math.min(MAX_PHYSICAL_SUBSTEPS, Math.ceil(Math.max(maxLen, 1e-6) / stepDist)),
+  );
+  const targetDuration = Math.max(maxLen, 0.05) / PHYSICAL_TINE_CHAR_SPEED;
+  const subDt = Math.max(0.2 * baseDt, Math.min(baseDt, targetDuration / substeps));
+  return { substeps, subDt };
+}

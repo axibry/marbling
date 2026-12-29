@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   UndoHistory,
+  applyScopedUndoConfig,
   computeUndoCapacity,
+  diffUndoKeptRecipeConfig,
   extractUndoConfigSnapshot,
   type UndoMetadata,
+  type UndoRestoreScope,
 } from '../sim/history';
 import { DEFAULT_SIM_CONFIG, clonePigments } from '../sim/types';
 import { parseRecipeJson } from '../sim/validation';
@@ -86,7 +89,12 @@ function createFakeGpuAndState(simRes: number, inkRes: number) {
   };
 }
 
-function makeMeta(stepCount: number, color0: string, bcX: 'periodic' | 'walled' = 'periodic'): UndoMetadata {
+function makeMeta(
+  stepCount: number,
+  color0: string,
+  bcX: 'periodic' | 'walled' = 'periodic',
+  scope: UndoRestoreScope = 'canvas',
+): UndoMetadata {
   const cfg = {
     ...DEFAULT_SIM_CONFIG,
     bcX,
@@ -94,6 +102,7 @@ function makeMeta(stepCount: number, color0: string, bcX: 'periodic' | 'walled' 
   };
   cfg.pigments[0].color = color0;
   return {
+    scope,
     config: extractUndoConfigSnapshot(cfg),
     obstacles: [{ shape: 'circle', x: 0.3, y: 0.5, radius: 0.08 }],
     stepCount,
@@ -139,6 +148,105 @@ describe('UndoHistory GPU snapshot stack (Milestone 4)', () => {
 
     cfg.pigments[0].color = '#000000';
     expect(snap.pigments![0].color).not.toBe('#000000');
+  });
+
+  it('scopes undo config restoration to canvas, palette, or preset fields and diffs kept settings accurately', () => {
+    const snapBase = {
+      ...DEFAULT_SIM_CONFIG,
+      preset: 'stone' as const,
+      bcX: 'walled' as const,
+      bcY: 'walled' as const,
+      combTines: 8,
+      viscosity: 0,
+      paperColor: '#f4efe6',
+      pigments: clonePigments(DEFAULT_SIM_CONFIG.pigments),
+    };
+    const snap = extractUndoConfigSnapshot(snapBase);
+
+    // 1. Canvas scope preserves post-snapshot user edits (combTines, viscosity, paperColor)
+    const liveCanvas = {
+      ...snapBase,
+      combTines: 14,
+      viscosity: 0.002,
+      paperColor: '#123456',
+      pigments: clonePigments(snapBase.pigments),
+    };
+    applyScopedUndoConfig(liveCanvas, snap, 'canvas', false);
+    expect(liveCanvas.combTines).toBe(14);
+    expect(liveCanvas.viscosity).toBe(0.002);
+    expect(liveCanvas.paperColor).toBe('#123456');
+    const keptCanvas = diffUndoKeptRecipeConfig(snap, liveCanvas);
+    expect(keptCanvas).toEqual({
+      combTines: 14,
+      viscosity: 0.002,
+      paperColor: '#123456',
+    });
+
+    // 2. Canvas scope with forceRestoreBcs=true restores bcX/bcY for obstacle safety while keeping other settings
+    const liveTopology = {
+      ...liveCanvas,
+      bcX: 'inflow' as const,
+      pigments: clonePigments(snapBase.pigments),
+    };
+    applyScopedUndoConfig(liveTopology, snap, 'canvas', true);
+    expect(liveTopology.bcX).toBe('walled');
+    expect(liveTopology.combTines).toBe(14);
+
+    // 3. Palette scope reverts pigments/paperColor/numColors only, leaving combTines and viscosity untouched
+    const livePalette = {
+      ...snapBase,
+      combTines: 16,
+      viscosity: 0.003,
+      paperColor: '#000000',
+      numColors: 3,
+      pigments: clonePigments(snapBase.pigments),
+    };
+    livePalette.pigments[0].color = '#ffffff';
+    applyScopedUndoConfig(livePalette, snap, 'palette', false);
+    expect(livePalette.paperColor).toBe('#f4efe6');
+    expect(livePalette.numColors).toBe(snapBase.numColors);
+    expect(livePalette.pigments[0].color).toBe(snapBase.pigments[0].color);
+    expect(livePalette.combTines).toBe(16);
+    expect(livePalette.viscosity).toBe(0.003);
+    expect(diffUndoKeptRecipeConfig(snap, livePalette)).toEqual({
+      combTines: 16,
+      viscosity: 0.003,
+    });
+
+    // 4. Preset scope reverts preset/BCs/buoyancy/palette while preserving unrelated combTines/viscosity
+    const livePreset = {
+      ...snapBase,
+      preset: 'vortex-pair' as const,
+      bcX: 'periodic' as const,
+      bcY: 'periodic' as const,
+      buoyancy: 2.0,
+      paperColor: '#0c1018',
+      combTines: 12,
+      viscosity: 0.001,
+      pigments: clonePigments(snapBase.pigments),
+    };
+    applyScopedUndoConfig(livePreset, snap, 'preset', false);
+    expect(livePreset.preset).toBe('stone');
+    expect(livePreset.bcX).toBe('walled');
+    expect(livePreset.bcY).toBe('walled');
+    expect(livePreset.buoyancy).toBe(snapBase.buoyancy);
+    expect(livePreset.paperColor).toBe('#f4efe6');
+    expect(livePreset.combTines).toBe(12);
+    expect(livePreset.viscosity).toBe(0.001);
+    expect(diffUndoKeptRecipeConfig(snap, livePreset)).toEqual({
+      combTines: 12,
+      viscosity: 0.001,
+    });
+
+    // 5. Unchanged config produces empty diff; editing only pigments[i].viscosity IS detected
+    const unchanged = { ...snapBase, pigments: clonePigments(snapBase.pigments) };
+    expect(diffUndoKeptRecipeConfig(snap, unchanged)).toEqual({});
+
+    const viscEdited = { ...snapBase, pigments: clonePigments(snapBase.pigments) };
+    viscEdited.pigments[0].viscosity = 1.75;
+    const viscDiff = diffUndoKeptRecipeConfig(snap, viscEdited);
+    expect(viscDiff.pigments).toBeDefined();
+    expect(viscDiff.pigments![0].viscosity).toBe(1.75);
   });
 
   it('pushes, restores bit-identical GPU buffers & deep-cloned metadata, and never schedules GPU destroy before release()', async () => {

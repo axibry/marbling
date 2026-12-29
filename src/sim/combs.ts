@@ -2,6 +2,7 @@ import type { GpuContext } from '../gpu/context';
 import { StorageBuffer, UniformBuffer } from '../gpu/bufferPool';
 import { ComputeKernel } from '../gpu/compute';
 import {
+  computePhysicalCombSubsteps,
   isInfinitePeriodicLinePass,
   mixwellSupportRadius,
   type CombPass,
@@ -15,8 +16,6 @@ const COMB_PARAMS_BYTES = 32;
 const CURL_PARAMS_BYTES = 32;
 const STROKE_META_FLOATS = 12; // 48 bytes = 3 × vec4
 const STROKE_META_BYTES = STROKE_META_FLOATS * 4;
-const MAX_PHYSICAL_SUBSTEPS = 10;
-const MIN_PHYSICAL_SUBSTEPS = 4;
 
 interface PreparedGpuStroke {
   points: [number, number][];
@@ -25,6 +24,7 @@ interface PreparedGpuStroke {
   radius: number;
   rMax: number;
   speed: number;
+  infinite: boolean;
   minX: number;
   maxX: number;
   minY: number;
@@ -77,6 +77,7 @@ function prepareGpuStrokes(pass: CombPass, maxSegLen = Infinity): PreparedGpuStr
       radius,
       rMax: mixwellSupportRadius(radius),
       speed: s.speed ?? passSpeed,
+      infinite: Boolean(s.infinite),
       minX,
       maxX,
       minY,
@@ -210,7 +211,7 @@ export class CombSystem {
       const base = i * STROKE_META_FLOATS;
       metaU32[base] = ptCursor;
       metaU32[base + 1] = s.points.length;
-      metaU32[base + 2] = 0;
+      metaU32[base + 2] = s.infinite ? 1 : 0;
       metaU32[base + 3] = 0;
       metaF32[base + 4] = s.radius;
       metaF32[base + 5] = s.rMax;
@@ -274,21 +275,34 @@ export class CombSystem {
     this.combU32[5] = inf?.axis === 'y' ? 1 : 0;
     this.combF32[6] = 0;
     this.combU32[7] = 0;
-    this.combUniform.write(new Uint8Array(this.combData));
 
-    const encoder = this.gpu.device.createCommandEncoder({
-      label: inf ? 'combs:analytic-infinite' : 'combs:analytic-mixwell',
-    });
-    flowMap.bakeInkBeforeSplat(encoder);
-    const cp = encoder.beginComputePass({ label: 'combs:analytic' });
     if (inf) {
+      this.combUniform.write(new Uint8Array(this.combData));
+      const encoder = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-infinite' });
+      flowMap.bakeInkBeforeSplat(encoder);
+      const cp = encoder.beginComputePass({ label: 'combs:analytic' });
       this.kernels.apply_comb_infinite_pass.dispatch2D(
         cp,
         [this.combUniform, flowMap.dye.read, flowMap.dye.write, grid.solid, this.strokeMetaBuf],
         m,
         m,
       );
-    } else {
+      cp.end();
+      flowMap.dye.swap();
+      flowMap.syncDyeInitFromRead(encoder);
+      flowMap.encodeRefreshInkStats(encoder, cfg);
+      this.gpu.device.queue.submit([encoder.finish()]);
+      return;
+    }
+
+    // Band dense high-res general Mixwell passes into 256-row submissions so 1024²/2048² dispatches
+    // never risk triggering a GPU watchdog/TDR timeout while keeping <=512² in a single submit.
+    const bandRows = m >= 1024 && strokes.length >= 8 ? 256 : m;
+    if (bandRows >= m) {
+      this.combUniform.write(new Uint8Array(this.combData));
+      const encoder = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-mixwell' });
+      flowMap.bakeInkBeforeSplat(encoder);
+      const cp = encoder.beginComputePass({ label: 'combs:analytic' });
       this.kernels.apply_comb_mixwell_pass.dispatch2D(
         cp,
         [
@@ -302,12 +316,48 @@ export class CombSystem {
         m,
         m,
       );
+      cp.end();
+      flowMap.dye.swap();
+      flowMap.syncDyeInitFromRead(encoder);
+      flowMap.encodeRefreshInkStats(encoder, cfg);
+      this.gpu.device.queue.submit([encoder.finish()]);
+      return;
     }
-    cp.end();
+
+    {
+      const bakeEnc = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-mixwell-bake' });
+      flowMap.bakeInkBeforeSplat(bakeEnc);
+      this.gpu.device.queue.submit([bakeEnc.finish()]);
+    }
+    for (let rowOffset = 0; rowOffset < m; rowOffset += bandRows) {
+      const rows = Math.min(bandRows, m - rowOffset);
+      this.combU32[7] = rowOffset;
+      this.combUniform.write(new Uint8Array(this.combData));
+      const encoder = this.gpu.device.createCommandEncoder({
+        label: `combs:analytic-mixwell:band:${rowOffset}`,
+      });
+      const cp = encoder.beginComputePass({ label: 'combs:analytic-band' });
+      this.kernels.apply_comb_mixwell_pass.dispatch2D(
+        cp,
+        [
+          this.combUniform,
+          flowMap.dye.read,
+          flowMap.dye.write,
+          grid.solid,
+          this.strokeMetaBuf,
+          this.strokePtsBuf,
+        ],
+        m,
+        rows,
+      );
+      cp.end();
+      this.gpu.device.queue.submit([encoder.finish()]);
+    }
     flowMap.dye.swap();
-    flowMap.syncDyeInitFromRead(encoder);
-    flowMap.encodeRefreshInkStats(encoder, cfg);
-    this.gpu.device.queue.submit([encoder.finish()]);
+    const postEnc = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-mixwell-post' });
+    flowMap.syncDyeInitFromRead(postEnc);
+    flowMap.encodeRefreshInkStats(postEnc, cfg);
+    this.gpu.device.queue.submit([postEnc.finish()]);
   }
 
   /**
@@ -356,8 +406,8 @@ export class CombSystem {
   }
 
   /**
-   * Executes a Physical mode comb pass by moving cylindrical tines incrementally through the
-   * fluid solver across substeps, shedding real vortices and advecting ink via the MAC solver.
+   * Executes a Physical mode comb pass by sweeping cylindrical tine capsules incrementally through
+   * the fluid solver across radius-aware substeps, shedding real vortices continuously without gaps.
    */
   async runPhysicalCombPass(
     pass: CombPass,
@@ -370,18 +420,16 @@ export class CombSystem {
     if (strokes.length === 0) return;
 
     let maxLen = 0;
+    let minRadius = Infinity;
     for (const s of strokes) {
       if (s.totalLen > maxLen) maxLen = s.totalLen;
+      if (s.radius < minRadius) minRadius = s.radius;
     }
-    const substeps = Math.max(
-      MIN_PHYSICAL_SUBSTEPS,
-      Math.min(MAX_PHYSICAL_SUBSTEPS, Math.ceil(maxLen / 0.1)),
-    );
-    const subDt = cfg.dt;
+    const { substeps, subDt } = computePhysicalCombSubsteps(maxLen, minRadius, grid.n, cfg.dt);
     const maxSpeed = 3.5;
 
-    // Upload static tine metadata once (radius per stroke)
-    this.ensureStrokeCapacity(strokes.length, strokes.length);
+    // Upload static tine metadata once (radius per stroke) and reserve 2 vec4s per tine for swept capsules
+    this.ensureStrokeCapacity(strokes.length, strokes.length * 2);
     const metaBuf = new ArrayBuffer(strokes.length * STROKE_META_BYTES);
     const metaF32 = new Float32Array(metaBuf);
     for (let i = 0; i < strokes.length; i++) {
@@ -400,28 +448,30 @@ export class CombSystem {
     this.combU32[7] = 0;
     this.combUniform.write(new Uint8Array(this.combData));
 
-    const tineData = new Float32Array(strokes.length * 4);
+    // Layout per tine k: [x0, y0, x1, y1, vx, vy, 0, 0]
+    const tineData = new Float32Array(strokes.length * 8);
 
     for (let sIdx = 0; sIdx < substeps; sIdx++) {
       const t0 = sIdx / substeps;
       const t1 = (sIdx + 1) / substeps;
-      const tMid = 0.5 * (t0 + t1);
 
       for (let i = 0; i < strokes.length; i++) {
         const st = strokes[i];
         const [x0, y0] = samplePreparedPos(st, t0);
         const [x1, y1] = samplePreparedPos(st, t1);
-        const [xm, ym] = samplePreparedPos(st, tMid);
-        // Scale physical tine velocity so fluid moves cleanly without CFL blowup
-        const rawVx = ((x1 - x0) / Math.max(subDt, 1e-4)) * st.speed * 0.35;
-        const rawVy = ((y1 - y0) / Math.max(subDt, 1e-4)) * st.speed * 0.35;
+        const rawVx = ((x1 - x0) / Math.max(subDt, 1e-4)) * st.speed;
+        const rawVy = ((y1 - y0) / Math.max(subDt, 1e-4)) * st.speed;
         const spd = Math.hypot(rawVx, rawVy);
         const clampScale = spd > maxSpeed ? maxSpeed / spd : 1.0;
-        const off = i * 4;
-        tineData[off] = xm;
-        tineData[off + 1] = ym;
-        tineData[off + 2] = rawVx * clampScale;
-        tineData[off + 3] = rawVy * clampScale;
+        const off = i * 8;
+        tineData[off] = x0;
+        tineData[off + 1] = y0;
+        tineData[off + 2] = x1;
+        tineData[off + 3] = y1;
+        tineData[off + 4] = rawVx * clampScale;
+        tineData[off + 5] = rawVy * clampScale;
+        tineData[off + 6] = 0;
+        tineData[off + 7] = 0;
       }
       this.strokePtsBuf.write(tineData);
 

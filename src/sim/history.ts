@@ -25,7 +25,27 @@ export type UndoConfigSnapshot = {
   bcY: BoundaryMode;
 } & Partial<Omit<SimConfig, 'simRes' | 'inkRes' | 'preset' | 'bcX' | 'bcY'>>;
 
+/**
+ * Declares which config settings a snapshot owns and should revert on `undo()`:
+ * - `'canvas'`: ink/velocity/obstacle ops — keeps user setting tweaks made after the snapshot.
+ * - `'palette'`: palette mutations (`set-palette` / `refreshColors`) — reverts palette fields only.
+ * - `'preset'`: preset switches (`loadPreset` / `setConfig({ preset })`) — reverts preset-owned fields only.
+ */
+export type UndoRestoreScope = 'canvas' | 'palette' | 'preset';
+
+export const PALETTE_UNDO_KEYS = ['pigments', 'paperColor', 'numColors'] as const;
+export const PRESET_UNDO_KEYS = [
+  'preset',
+  'bcX',
+  'bcY',
+  'buoyancy',
+  'pigments',
+  'paperColor',
+  'numColors',
+] as const;
+
 export interface UndoMetadata {
+  scope: UndoRestoreScope;
   config: UndoConfigSnapshot;
   obstacles: ParametricObstacle[];
   stepCount: number;
@@ -63,7 +83,7 @@ interface UndoSnapshot {
 
 /**
  * Extracts all non-resolution recipe & physics config fields from a live `SimConfig`
- * (deep-cloning `pigments`) so `undo()` restores boundaries, preset, buoyancy, and palette atomically.
+ * (deep-cloning `pigments`) so `undo()` can restore scoped fields and diff preserved settings.
  */
 export function extractUndoConfigSnapshot(cfg: SimConfig): UndoConfigSnapshot {
   const snap: UndoConfigSnapshot = {
@@ -78,6 +98,72 @@ export function extractUndoConfigSnapshot(cfg: SimConfig): UndoConfigSnapshot {
       key === 'pigments' ? clonePigments(val as PigmentSpec[]) : val;
   }
   return snap;
+}
+
+function pigmentsEqual(a: readonly PigmentSpec[] | undefined, b: readonly PigmentSpec[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].color !== b[i].color ||
+      a[i].opacity !== b[i].opacity ||
+      a[i].density !== b[i].density ||
+      a[i].surfactant !== b[i].surfactant ||
+      a[i].viscosity !== b[i].viscosity
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Applies only the config fields owned by `scope` from `snapCfg` onto `liveCfg`
+ * (plus `bcX`/`bcY` when `forceRestoreBcs` is set for obstacle/domain topology safety),
+ * leaving unrelated user settings modified after the snapshot untouched.
+ */
+export function applyScopedUndoConfig(
+  liveCfg: SimConfig,
+  snapCfg: UndoConfigSnapshot,
+  scope: UndoRestoreScope,
+  forceRestoreBcs = false,
+): void {
+  const keys: readonly (keyof UndoConfigSnapshot)[] =
+    scope === 'preset' ? PRESET_UNDO_KEYS : scope === 'palette' ? PALETTE_UNDO_KEYS : [];
+
+  for (const key of keys) {
+    const val = snapCfg[key];
+    if (val === undefined) continue;
+    (liveCfg as unknown as Record<string, unknown>)[key] =
+      key === 'pigments' ? clonePigments(val as PigmentSpec[]) : val;
+  }
+  if (forceRestoreBcs) {
+    liveCfg.bcX = snapCfg.bcX;
+    liveCfg.bcY = snapCfg.bcY;
+  }
+}
+
+/**
+ * Computes the minimal recipe-state config patch for settings kept across a scoped undo
+ * (i.e. fields that differ between the snapshot's original config and the post-undo live config).
+ */
+export function diffUndoKeptRecipeConfig(
+  snapCfg: UndoConfigSnapshot,
+  postUndoCfg: SimConfig,
+): Partial<SimConfig> {
+  const diff: Partial<SimConfig> = {};
+  if (postUndoCfg.bcX !== snapCfg.bcX) diff.bcX = postUndoCfg.bcX;
+  if (postUndoCfg.bcY !== snapCfg.bcY) diff.bcY = postUndoCfg.bcY;
+  for (const key of RECIPE_STATE_KEYS) {
+    if (key === 'simRes' || key === 'inkRes') continue;
+    if (key === 'pigments') {
+      if (!pigmentsEqual(snapCfg.pigments, postUndoCfg.pigments)) {
+        diff.pigments = clonePigments(postUndoCfg.pigments);
+      }
+    } else if (postUndoCfg[key] !== snapCfg[key]) {
+      (diff as Record<string, unknown>)[key] = postUndoCfg[key];
+    }
+  }
+  return diff;
 }
 
 function cloneUndoConfigSnapshot(cfg: UndoConfigSnapshot): UndoConfigSnapshot {
@@ -110,6 +196,7 @@ export function computeUndoCapacity(
 
 function cloneUndoMetadata(meta: UndoMetadata): UndoMetadata {
   return {
+    scope: meta.scope,
     config: cloneUndoConfigSnapshot(meta.config),
     obstacles: cloneObstacles(meta.obstacles),
     stepCount: meta.stepCount,
