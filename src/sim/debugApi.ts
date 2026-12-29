@@ -12,6 +12,7 @@ import type {
   SimConfig,
   SimMetrics,
   ViewMode,
+  WorkflowName,
 } from './types';
 
 export interface MarblingDebugApi {
@@ -27,6 +28,7 @@ export interface MarblingDebugApi {
   setConfig(patch: Partial<SimConfig>): Promise<void>;
   getObstacles(): ParametricObstacle[];
   loadPreset(name: PresetName): Promise<void>;
+  applyWorkflow(name: WorkflowName, opts?: { seed?: number }): Promise<void>;
   applyOp(op: RecipeOp): Promise<void>;
   runRecipe(ops: RecipeOp[]): Promise<SimMetrics>;
   importRecipeJson(jsonText: string): Promise<SimMetrics>;
@@ -119,6 +121,11 @@ export function attachDebugApi(
     },
     async loadPreset(name: PresetName) {
       await engine.loadPreset(name, true);
+      engine.render();
+      onUiSync();
+    },
+    async applyWorkflow(name: WorkflowName, opts?: { seed?: number }) {
+      await engine.applyWorkflow(name, opts);
       engine.render();
       onUiSync();
     },

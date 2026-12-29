@@ -70,12 +70,52 @@ async function bootstrap(): Promise<void> {
   gpu.onError(() => showErrorBanner(gpu.getErrors()));
 
   const urlState = parseUrlState(window.location.search);
-  const initialConfig = {
-    ...urlState.configPatch,
-    ...(urlState.bcOverride.bcX ? { bcX: urlState.bcOverride.bcX } : {}),
-    ...(urlState.bcOverride.bcY ? { bcY: urlState.bcOverride.bcY } : {}),
-  };
-  const engine = await SimulationEngine.create(gpu, initialConfig);
+  let engine: SimulationEngine;
+  if (urlState.workflow) {
+    const bootPatch = {
+      ...(urlState.configPatch.simRes !== undefined ? { simRes: urlState.configPatch.simRes } : {}),
+      ...(urlState.configPatch.inkRes !== undefined ? { inkRes: urlState.configPatch.inkRes } : {}),
+      ...(urlState.configPatch.seed !== undefined ? { seed: urlState.configPatch.seed } : {}),
+      ...(urlState.configPatch.dt !== undefined ? { dt: urlState.configPatch.dt } : {}),
+      ...(urlState.configPatch.mgpcgIters !== undefined
+        ? { mgpcgIters: urlState.configPatch.mgpcgIters }
+        : {}),
+      ...(urlState.configPatch.localReinit !== undefined
+        ? { localReinit: urlState.configPatch.localReinit }
+        : {}),
+      ...(urlState.configPatch.reinitThreshold !== undefined
+        ? { reinitThreshold: urlState.configPatch.reinitThreshold }
+        : {}),
+    };
+    engine = await SimulationEngine.create(gpu, bootPatch);
+    await engine.applyWorkflow(urlState.workflow, {
+      seed: urlState.configPatch.seed,
+      recordUndo: false,
+    });
+    const postPatch = {
+      ...urlState.configPatch,
+      ...(urlState.bcOverride.bcX ? { bcX: urlState.bcOverride.bcX } : {}),
+      ...(urlState.bcOverride.bcY ? { bcY: urlState.bcOverride.bcY } : {}),
+    };
+    delete postPatch.simRes;
+    delete postPatch.inkRes;
+    delete postPatch.seed;
+    delete postPatch.dt;
+    delete postPatch.mgpcgIters;
+    delete postPatch.localReinit;
+    delete postPatch.reinitThreshold;
+    delete postPatch.preset;
+    if (Object.keys(postPatch).length > 0) {
+      await engine.setConfig(postPatch, true);
+    }
+  } else {
+    const initialConfig = {
+      ...urlState.configPatch,
+      ...(urlState.bcOverride.bcX ? { bcX: urlState.bcOverride.bcX } : {}),
+      ...(urlState.bcOverride.bcY ? { bcY: urlState.bcOverride.bcY } : {}),
+    };
+    engine = await SimulationEngine.create(gpu, initialConfig);
+  }
 
   if (urlState.paused) {
     engine.pause();

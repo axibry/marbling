@@ -753,3 +753,148 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   write_out_ink(cid, Ink8(max(vec4<f32>(0.0), sampled.h0), max(vec4<f32>(0.0), sampled.h1)));
 }
+
+// High-order RK4 + clamped Catmull-Rom direct 8-channel ink advection at inkRes.
+// Used when controlled physical pigment diffusion (inkDiffusion > 0) is active in LFM mode so
+// numerical advection blur stays minimal and only physical D * laplacian(h_k) diffuses interfaces.
+// Bindings: 0, 1 (u_in), 2 (v_in), 3 (solid), 8 (dye_in), 9 (dye_out) (5 storage buffers)
+@compute @workgroup_size(8, 8)
+fn ink_advect_catmull(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let m = params.inkRes;
+  let i = gid.x;
+  let j = gid.y;
+  if (i >= m || j >= m) { return; }
+
+  let cid = idx_cell(i, j, m);
+  let selfInk = read_in_ink(cid);
+  let mf = f32(m);
+  let pos = vec2<f32>((f32(i) + 0.5) / mf, (f32(j) + 0.5) / mf);
+  if (is_solid_tray(pos.x, pos.y)) {
+    write_out_ink(cid, selfInk);
+    return;
+  }
+
+  let prev = trace_rk4_tray(pos, -params.dt);
+
+  let n = params.simRes;
+  let nf = f32(n);
+  let crossX = params.bcX == 2u && prev.x < 0.0;
+  let crossY = params.bcY == 2u && prev.y < 0.0;
+  let txCross = select(2.0, pos.x / max(pos.x - prev.x, 1e-6), crossX);
+  let tyCross = select(2.0, pos.y / max(pos.y - prev.y, 1e-6), crossY);
+
+  if (crossX && (!crossY || txCross <= tyCross)) {
+    let pyCross = mix(pos.y, prev.y, clamp(txCross, 0.0, 1.0));
+    let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
+    if (solid[idx_cell(0u, jRow, n)] < 0.5) {
+      write_out_ink(cid, inflow_band_ink(pyCross, params.bcY == 0u));
+      return;
+    }
+  }
+  if (crossY) {
+    let pxCross = mix(pos.x, prev.x, clamp(tyCross, 0.0, 1.0));
+    let iCol = inflow_edge_index(pxCross * nf, params.bcX, n);
+    if (solid[idx_cell(iCol, 0u, n)] < 0.5) {
+      write_out_ink(cid, inflow_band_ink(pxCross, params.bcX == 0u));
+      return;
+    }
+  }
+  if (crossX && crossY && tyCross < txCross) {
+    let pyCross = mix(pos.y, prev.y, clamp(txCross, 0.0, 1.0));
+    let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
+    if (solid[idx_cell(0u, jRow, n)] < 0.5) {
+      write_out_ink(cid, inflow_band_ink(pyCross, params.bcY == 0u));
+      return;
+    }
+  }
+
+  let perX = params.bcX == 0u;
+  let perY = params.bcY == 0u;
+  let fx = select(clamp(prev.x * mf - 0.5, 0.0, mf - 1.0), wrap_f(prev.x * mf - 0.5, mf), perX);
+  let fy = select(clamp(prev.y * mf - 0.5, 0.0, mf - 1.0), wrap_f(prev.y * mf - 0.5, mf), perY);
+  let i0 = i32(select(min(floor(fx), mf - 2.0), floor(fx), perX));
+  let j0 = i32(select(min(floor(fy), mf - 2.0), floor(fy), perY));
+  let tx = fx - f32(i0);
+  let ty = fy - f32(j0);
+
+  var ix: array<u32, 4>;
+  var iy: array<u32, 4>;
+  for (var a = 0; a < 4; a++) {
+    ix[a] = resolve_i(i0 + a - 1, m, perX);
+    iy[a] = resolve_i(j0 + a - 1, m, perY);
+  }
+
+  var canBicubic = true;
+  for (var b = 0; b < 4; b++) {
+    for (var a = 0; a < 4; a++) {
+      if (is_solid_ink_cell(ix[a], iy[b])) {
+        canBicubic = false;
+      }
+    }
+  }
+
+  let id00 = idx_cell(ix[1], iy[1], m);
+  let id10 = idx_cell(ix[2], iy[1], m);
+  let id01 = idx_cell(ix[1], iy[2], m);
+  let id11 = idx_cell(ix[2], iy[2], m);
+
+  var sampled = selfInk;
+  if (canBicubic) {
+    let wx = catmull_weights(tx);
+    let wy = catmull_weights(ty);
+    let c00 = read_in_ink(id00);
+    let c10 = read_in_ink(id10);
+    let c01 = read_in_ink(id01);
+    let c11 = read_in_ink(id11);
+    let min0 = min(min(c00.h0, c10.h0), min(c01.h0, c11.h0));
+    let max0 = max(max(c00.h0, c10.h0), max(c01.h0, c11.h0));
+    let min1 = min(min(c00.h1, c10.h1), min(c01.h1, c11.h1));
+    let max1 = max(max(c00.h1, c10.h1), max(c01.h1, c11.h1));
+
+    var val0 = vec4<f32>(0.0);
+    var val1 = vec4<f32>(0.0);
+    for (var b = 0; b < 4; b++) {
+      let k0 = read_in_ink(idx_cell(ix[0], iy[b], m));
+      let k1 = read_in_ink(idx_cell(ix[1], iy[b], m));
+      let k2 = read_in_ink(idx_cell(ix[2], iy[b], m));
+      let k3 = read_in_ink(idx_cell(ix[3], iy[b], m));
+      val0 += wy[b] * (wx.x * k0.h0 + wx.y * k1.h0 + wx.z * k2.h0 + wx.w * k3.h0);
+      val1 += wy[b] * (wx.x * k0.h1 + wx.y * k1.h1 + wx.z * k2.h1 + wx.w * k3.h1);
+    }
+    sampled = Ink8(clamp(val0, min0, max0), clamp(val1, min1, max1));
+  } else {
+    let w00 = select((1.0 - tx) * (1.0 - ty), 0.0, is_solid_ink_cell(ix[1], iy[1]));
+    let w10 = select(tx * (1.0 - ty), 0.0, is_solid_ink_cell(ix[2], iy[1]));
+    let w01 = select((1.0 - tx) * ty, 0.0, is_solid_ink_cell(ix[1], iy[2]));
+    let w11 = select(tx * ty, 0.0, is_solid_ink_cell(ix[2], iy[2]));
+    let wSum = w00 + w10 + w01 + w11;
+    if (wSum > 1e-6) {
+      let c00 = read_in_ink(id00);
+      let c10 = read_in_ink(id10);
+      let c01 = read_in_ink(id01);
+      let c11 = read_in_ink(id11);
+      let invW = 1.0 / wSum;
+      sampled = Ink8(
+        (c00.h0 * w00 + c10.h0 * w10 + c01.h0 * w01 + c11.h0 * w11) * invW,
+        (c00.h1 * w00 + c10.h1 * w10 + c01.h1 * w01 + c11.h1 * w11) * invW,
+      );
+    }
+  }
+
+  let halfCell = 0.5 / mf;
+  let nearX = params.bcX == 2u && prev.x >= 0.0 && prev.x < halfCell &&
+    solid[idx_cell(0u, inflow_edge_index(prev.y * nf, params.bcY, n), n)] < 0.5;
+  let nearY = params.bcY == 2u && prev.y >= 0.0 && prev.y < halfCell &&
+    solid[idx_cell(inflow_edge_index(prev.x * nf, params.bcX, n), 0u, n)] < 0.5;
+  if (nearX && (!nearY || prev.x <= prev.y)) {
+    let alpha = clamp(prev.x * mf * 2.0, 0.0, 1.0);
+    let inf = inflow_band_ink(prev.y, perY);
+    sampled = Ink8(mix(inf.h0, sampled.h0, alpha), mix(inf.h1, sampled.h1, alpha));
+  } else if (nearY) {
+    let alpha = clamp(prev.y * mf * 2.0, 0.0, 1.0);
+    let inf = inflow_band_ink(prev.x, perX);
+    sampled = Ink8(mix(inf.h0, sampled.h0, alpha), mix(inf.h1, sampled.h1, alpha));
+  }
+
+  write_out_ink(cid, Ink8(max(vec4<f32>(0.0), sampled.h0), max(vec4<f32>(0.0), sampled.h1)));
+}

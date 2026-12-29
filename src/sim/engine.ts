@@ -8,6 +8,8 @@ import { FluidRenderer } from './renderer';
 import { FlowMapSystem } from './flowMap';
 import { DropSystem } from './drops';
 import { CombSystem } from './combs';
+import { TurbulenceSystem } from './turbulence';
+import { buildWorkflowRecipe } from './workflows';
 import {
   UndoHistory,
   applyScopedUndoConfig,
@@ -66,11 +68,13 @@ import {
   MAX_PIGMENTS,
   VALID_PRESETS,
   VALID_VIEW_MODES,
+  VALID_WORKFLOWS,
   boundaryModeToInt,
   clonePigments,
   computeViscositySorParams,
   isValidPreset,
   isValidViewMode,
+  isValidWorkflow,
   type CombMode,
   type CombPass,
   type CombPatternName,
@@ -83,6 +87,7 @@ import {
   type SimConfig,
   type SimMetrics,
   type ViewMode,
+  type WorkflowName,
 } from './types';
 
 import macBcWgsl from './shaders/mac_bc.wgsl?raw';
@@ -101,6 +106,7 @@ export class SimulationEngine {
   private readonly flowMap: FlowMapSystem;
   private readonly dropSystem: DropSystem;
   private readonly combSystem: CombSystem;
+  private readonly turbulence: TurbulenceSystem;
   private readonly undoHistory: UndoHistory;
   private readonly rng: SeededRng;
 
@@ -149,11 +155,15 @@ export class SimulationEngine {
     | { kind: 'undo-checkpoint'; autoPigmentCursor?: number }
     | { kind: 'try-add-obstacle'; obstacle: ParametricObstacle }
     | { kind: 'remove-obstacle-at'; x: number; y: number }
+    | { kind: 'drag-obstacle-move'; index: number; x: number; y: number }
+    | { kind: 'drag-obstacle-end' }
   > = [];
   private interactiveFlushActive = false;
   private interactiveRenderDirty = false;
   private pendingVelWindowReset = false;
   private suspendUndoReset = false;
+  private dragObstacleActive = false;
+  private dragObstacleUndoPushed = false;
   private destroyed = false;
   private renderDirty = true;
   private diagnosticsVersion = 1;
@@ -180,6 +190,7 @@ export class SimulationEngine {
     flowMap: FlowMapSystem,
     dropSystem: DropSystem,
     combSystem: CombSystem,
+    turbulence: TurbulenceSystem,
     bcKernels: SimulationEngine['bcKernels'],
     advectKernels: SimulationEngine['advectKernels'],
     viscKernels: SimulationEngine['viscKernels'],
@@ -195,6 +206,7 @@ export class SimulationEngine {
     this.flowMap = flowMap;
     this.dropSystem = dropSystem;
     this.combSystem = combSystem;
+    this.turbulence = turbulence;
     this.undoHistory = new UndoHistory(gpu, grid.n, flowMap.inkRes);
     this.rng = new SeededRng(config.seed);
     this.solidCpu = new Float32Array(grid.n * grid.n);
@@ -232,6 +244,7 @@ export class SimulationEngine {
       flowMap,
       dropSystem,
       combSystem,
+      turbulence,
       bcKernels,
       advectKernels,
       viscKernels,
@@ -244,6 +257,7 @@ export class SimulationEngine {
       FlowMapSystem.create(gpu, config.simRes, config.inkRes),
       DropSystem.create(gpu, config.simRes),
       CombSystem.create(gpu),
+      TurbulenceSystem.create(gpu, config.simRes),
       ComputeKernel.createMany(gpu, 'mac_bc.wgsl', macBcWgsl, ['bc_u', 'bc_v'] as const),
       ComputeKernel.createMany(gpu, 'advect.wgsl', advectWgsl, ['advect_u', 'advect_v'] as const),
       ComputeKernel.createMany(gpu, 'viscosity.wgsl', viscosityWgsl, ['diffuse_u', 'diffuse_v'] as const),
@@ -273,6 +287,7 @@ export class SimulationEngine {
       flowMap,
       dropSystem,
       combSystem,
+      turbulence,
       bcKernels,
       advectKernels,
       viscKernels,
@@ -323,7 +338,8 @@ export class SimulationEngine {
         // discrete interactive ops (drop/suminagashi/comb-pass/etc.) checkpoint per op.
         await this.applyOpBatchUnlocked(toRun, true, true, 'discrete');
       };
-      for (const item of items) {
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
         if (item.kind === 'op') {
           if (item.autoPigmentCursor !== undefined) {
             await flushOpBatch();
@@ -344,6 +360,67 @@ export class SimulationEngine {
             this.pushUndoSnapshotUnlocked('canvas');
             await this.applyOpUnlocked({ type: 'add-obstacle', obstacle: item.obstacle }, true);
           }
+        } else if (item.kind === 'drag-obstacle-move') {
+          await flushOpBatch();
+          // Coalesce consecutive drag moves targeting the same obstacle so GPU reprojection never falls behind
+          let moveItem = item;
+          while (
+            idx + 1 < items.length &&
+            items[idx + 1].kind === 'drag-obstacle-move' &&
+            (items[idx + 1] as { kind: 'drag-obstacle-move'; index: number }).index === moveItem.index
+          ) {
+            idx++;
+            moveItem = items[idx] as typeof item;
+          }
+          const obsIdx = moveItem.index;
+          if (
+            Number.isInteger(obsIdx) &&
+            obsIdx >= 0 &&
+            obsIdx < this.obstacles.length &&
+            Number.isFinite(moveItem.x) &&
+            Number.isFinite(moveItem.y)
+          ) {
+            const nextList = cloneObstacles(this.obstacles);
+            nextList[obsIdx] = normalizeObstacle({
+              ...nextList[obsIdx],
+              x: moveItem.x,
+              y: moveItem.y,
+            });
+            const n = this.grid.n;
+            const cand = new Float32Array(n * n);
+            rasterizeObstacles(nextList, cand, n, this.config.bcX, this.config.bcY);
+            const status = diagnoseDomainTopology(cand, n, this.config.bcX, this.config.bcY);
+            if (status !== 'ok') {
+              const reason =
+                status === 'empty'
+                  ? 'Obstacle blocked: no open fluid would remain.'
+                  : status === 'sealed-edge'
+                    ? 'Obstacle blocked: would seal an inflow or outflow edge.'
+                    : 'Obstacle blocked: would trap a pocket of fluid.';
+              this.emitNotice(reason);
+            } else {
+              const pushUndo = !this.dragObstacleUndoPushed;
+              this.applyObstaclesUnlocked(nextList, pushUndo);
+              if (pushUndo) {
+                this.dragObstacleUndoPushed = true;
+              }
+              const logOp: Extract<RecipeOp, { type: 'set-obstacles' }> = {
+                type: 'set-obstacles',
+                obstacles: cloneObstacles(this.obstacles),
+              };
+              if (this.dragObstacleActive) {
+                this.recipeLog.replaceOrPushDragObstacles(logOp);
+              } else {
+                this.recipeLog.push(logOp);
+                this.dragObstacleActive = true;
+              }
+              this.markStateDirty();
+            }
+          }
+        } else if (item.kind === 'drag-obstacle-end') {
+          await flushOpBatch();
+          this.dragObstacleActive = false;
+          this.dragObstacleUndoPushed = false;
         } else {
           await flushOpBatch();
           const hitIdx = findObstacleAtPoint(
@@ -354,7 +431,7 @@ export class SimulationEngine {
             this.config.bcY,
           );
           if (hitIdx >= 0) {
-            const remaining = this.obstacles.filter((_, idx) => idx !== hitIdx);
+            const remaining = this.obstacles.filter((_, oIdx) => oIdx !== hitIdx);
             try {
               await this.applyOpUnlocked(
                 { type: 'set-obstacles', obstacles: remaining },
@@ -418,6 +495,31 @@ export class SimulationEngine {
   enqueueInteractiveAddObstacle(obstacle: ParametricObstacle): void {
     if (this.destroyed) return;
     this.pendingInteractiveOps.push({ kind: 'try-add-obstacle', obstacle: { ...obstacle } });
+    this.scheduleInteractiveFlush();
+  }
+
+  /**
+   * Queues an interactive obstacle drag update; consecutive moves are coalesced inside the lock,
+   * domain topology is validated before mutating, and the entire drag pushes a single undo checkpoint.
+   */
+  enqueueInteractiveDragObstacleMove(index: number, x: number, y: number): void {
+    if (
+      this.destroyed ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y)
+    ) {
+      return;
+    }
+    this.pendingInteractiveOps.push({ kind: 'drag-obstacle-move', index, x, y });
+    this.scheduleInteractiveFlush();
+  }
+
+  /** Ends an active interactive obstacle drag sequence so the next drag starts a fresh undo step. */
+  enqueueInteractiveDragObstacleEnd(): void {
+    if (this.destroyed) return;
+    this.pendingInteractiveOps.push({ kind: 'drag-obstacle-end' });
     this.scheduleInteractiveFlush();
   }
 
@@ -853,7 +955,7 @@ export class SimulationEngine {
       try {
         const n = this.grid.n;
         let forceRestoreBcs = false;
-        if (restored.scope !== 'preset' && restored.obstacles.length > 0) {
+        if (restored.scope !== 'preset' && restored.scope !== 'workflow' && restored.obstacles.length > 0) {
           const candSolid = new Float32Array(n * n);
           rasterizeObstacles(restored.obstacles, candSolid, n, this.config.bcX, this.config.bcY);
           if (!isDomainConnectedAndUnsealed(candSolid, n, this.config.bcX, this.config.bcY)) {
@@ -887,6 +989,8 @@ export class SimulationEngine {
 
         this.encodePostStateRestore(encoder, bcDiffersFromSnap || inflowDiffersFromSnap);
         this.pendingVelWindowReset = false;
+        this.dragObstacleActive = false;
+        this.dragObstacleUndoPushed = false;
         this.gpu.device.queue.submit([encoder.finish()]);
         submitted = true;
 
@@ -980,10 +1084,15 @@ export class SimulationEngine {
     const prevAdvection = this.config.advectionMode;
     const prevDamping = this.config.damping;
     const prevViscosity = this.config.viscosity;
+    const prevThicknessViscosity = this.config.thicknessViscosity;
+    const prevInkDiffusion = this.config.inkDiffusion;
     const prevBuoyancy = this.config.buoyancy;
+    const prevShearJetStrength = this.config.shearJetStrength;
+    const prevShearJetBands = this.config.shearJetBands;
     const prevWallSlip = this.config.wallSlip;
     const prevLfmWindow = this.config.lfmWindow;
     const prevDensities = this.config.pigments.map((p) => p.density);
+    const prevViscWeights = this.config.pigments.map((p) => p.viscosity);
 
     const nextSimRes = patch.simRes ?? prevRes;
     const nextInkRes = patch.inkRes ?? prevInkRes;
@@ -1044,15 +1153,23 @@ export class SimulationEngine {
         this.config.inflowSpeed !== prevInflowSpeed &&
         (this.config.bcX === 'inflow' || this.config.bcY === 'inflow');
       const advectionChanged = this.config.advectionMode !== prevAdvection;
+      const inkDiffusionToggled = (prevInkDiffusion > 1e-9) !== (this.config.inkDiffusion > 1e-9);
       const densityChanged =
         Math.abs(this.config.buoyancy) > 1e-9 &&
         this.config.pigments.some((p, idx) => p.density !== prevDensities[idx]);
+      const viscWeightsChanged =
+        this.config.thicknessViscosity > 1e-9 &&
+        this.config.pigments.some((p, idx) => p.viscosity !== prevViscWeights[idx]);
       const physicsChanged =
         this.config.damping !== prevDamping ||
         this.config.viscosity !== prevViscosity ||
+        this.config.thicknessViscosity !== prevThicknessViscosity ||
         this.config.buoyancy !== prevBuoyancy ||
+        this.config.shearJetStrength !== prevShearJetStrength ||
+        this.config.shearJetBands !== prevShearJetBands ||
         this.config.wallSlip !== prevWallSlip ||
-        densityChanged;
+        densityChanged ||
+        viscWeightsChanged;
       const windowShrunk = this.config.lfmWindow < prevLfmWindow;
 
       if (bcChanged || inflowChanged) {
@@ -1066,6 +1183,8 @@ export class SimulationEngine {
           );
           this.obstacles = pruned.obstacles;
           this.solidCount = pruned.solidCount;
+          this.dragObstacleActive = false;
+          this.dragObstacleUndoPushed = false;
           this.grid.solid.write(this.solidCpu);
           this.solver.markSolidDirty();
         }
@@ -1073,16 +1192,18 @@ export class SimulationEngine {
         this.encodeBoundaryAndProject(encoder, Math.max(this.config.mgpcgIters, 12), 2);
         this.flowMap.resetVelocityWindow(encoder, this.grid);
         this.pendingVelWindowReset = false;
-        if (bcChanged || advectionChanged) {
+        if (bcChanged || advectionChanged || inkDiffusionToggled) {
           this.flowMap.resetInkMaps(encoder, true, false);
         }
         this.gpu.device.queue.submit([encoder.finish()]);
         await this.gpu.device.queue.onSubmittedWorkDone();
-      } else if (advectionChanged || windowShrunk || physicsChanged) {
+      } else if (advectionChanged || windowShrunk || physicsChanged || inkDiffusionToggled) {
         const encoder = this.gpu.device.createCommandEncoder({ label: 'config:flowmap-reset' });
-        this.flowMap.resetVelocityWindow(encoder, this.grid);
-        this.pendingVelWindowReset = false;
-        if (advectionChanged) {
+        if (advectionChanged || windowShrunk || physicsChanged) {
+          this.flowMap.resetVelocityWindow(encoder, this.grid);
+          this.pendingVelWindowReset = false;
+        }
+        if (advectionChanged || inkDiffusionToggled) {
           this.flowMap.resetInkMaps(encoder, true, false);
         }
         this.gpu.device.queue.submit([encoder.finish()]);
@@ -1120,6 +1241,7 @@ export class SimulationEngine {
     this.metricsCollector = await MetricsCollector.create(this.gpu, this.grid);
     this.flowMap.reallocateSim(newRes);
     this.dropSystem.reallocateSim(newRes);
+    this.turbulence.reallocateSim(newRes);
     if (newInkRes !== this.flowMap.inkRes) {
       this.flowMap.reallocateInk(newInkRes);
     }
@@ -1160,6 +1282,7 @@ export class SimulationEngine {
     this.flowMap.clearBindCaches();
     this.dropSystem.clearBindCaches();
     this.combSystem.clearBindCaches();
+    this.turbulence.clearBindCaches();
   }
 
   private writeSimParams(dt: number): void {
@@ -1258,6 +1381,186 @@ export class SimulationEngine {
     });
   }
 
+  /**
+   * Loads one of the 5 curated Milestone 5 workflow presets (Traditional Marbling, Suminagashi Pond,
+   * Rayleigh-Taylor Plumes, Jovian Bands, von Karman Vortex Street) while preserving `simRes`/`inkRes`.
+   * Pushes a single `'workflow'` undo snapshot by default so the entire workflow switch undoes atomically.
+   */
+  async applyWorkflow(
+    name: WorkflowName,
+    opts: { seed?: number; record?: boolean; recordUndo?: boolean } = {},
+  ): Promise<void> {
+    if (!isValidWorkflow(name)) {
+      throw new Error(`Invalid workflow "${String(name)}". Expected one of: ${VALID_WORKFLOWS.join(', ')}`);
+    }
+    if (opts.seed !== undefined && (typeof opts.seed !== 'number' || !Number.isFinite(opts.seed))) {
+      throw new Error('workflow.seed must be a finite number.');
+    }
+    const record = opts.record !== false;
+    const pushUndo = opts.recordUndo !== undefined ? opts.recordUndo : record;
+    return this.runExclusive(async () => {
+      await this.applyWorkflowUnlocked(name, opts.seed, record, pushUndo);
+    });
+  }
+
+  private async applyWorkflowUnlocked(
+    name: WorkflowName,
+    seedOverride: number | undefined,
+    record: boolean,
+    pushUndo = false,
+  ): Promise<void> {
+    if (!isValidWorkflow(name)) {
+      throw new Error(`Invalid workflow "${String(name)}". Expected one of: ${VALID_WORKFLOWS.join(', ')}`);
+    }
+    if (
+      seedOverride !== undefined &&
+      (typeof seedOverride !== 'number' || !Number.isFinite(seedOverride))
+    ) {
+      throw new Error('workflow.seed must be a finite number.');
+    }
+    const wfSeed = (seedOverride ?? this.config.seed) >>> 0;
+    const ops = buildWorkflowRecipe(name, wfSeed);
+    for (const op of ops) {
+      validateRecipeOp(op);
+    }
+
+    const backupConfig = this.getConfig();
+    const backupObstacles = cloneObstacles(this.obstacles);
+    const backupRecipe = this.recipeLog.export();
+    const backupStepCount = this.stepCount;
+    const backupSimTime = this.simTime;
+    const backupAutoPigmentCursor = this.autoPigmentCursor;
+    const backupPaletteSeedCounter = this.paletteSeedCounter;
+    const backupStoneSeedCounter = this.stoneSeedCounter;
+    const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
+    const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
+    const backupPendingVelWindowReset = this.pendingVelWindowReset;
+
+    const backupN = this.grid.n;
+    const backupM = this.flowMap.inkRes;
+    const backupDye = new StorageBuffer(this.gpu, 'workflow:backup:dye', backupM * backupM * 2, 16);
+    const backupU = new StorageBuffer(this.gpu, 'workflow:backup:u', (backupN + 1) * backupN, 4);
+    const backupV = new StorageBuffer(this.gpu, 'workflow:backup:v', backupN * (backupN + 1), 4);
+    {
+      const capEnc = this.gpu.device.createCommandEncoder({ label: 'workflow:backup-capture' });
+      backupDye.copyFrom(capEnc, this.flowMap.dye.read);
+      backupU.copyFrom(capEnc, this.grid.u.read);
+      backupV.copyFrom(capEnc, this.grid.v.read);
+      this.gpu.device.queue.submit([capEnc.finish()]);
+    }
+
+    let backupSynced = false;
+    try {
+      let explicitBuoyancy = false;
+      let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
+      for (const op of ops) {
+        const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
+        const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
+        await this.applyOpUnlocked(op, false, preserveBuoyancy, preservePalette, false);
+        explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
+        explicitPalette = nextExplicitPalette(explicitPalette, op);
+      }
+
+      if (pushUndo) {
+        const snapEnc = this.gpu.device.createCommandEncoder({
+          label: 'history:push-workflow-snapshot',
+        });
+        this.undoHistory.pushSnapshot(snapEnc, backupDye, backupU, backupV, {
+          scope: 'workflow',
+          config: extractUndoConfigSnapshot(backupConfig),
+          obstacles: backupObstacles,
+          stepCount: backupStepCount,
+          simTime: backupSimTime,
+          recipeOps: backupRecipe,
+          autoPigmentCursor: backupAutoPigmentCursor,
+          paletteSeedCounter: backupPaletteSeedCounter,
+          stoneSeedCounter: backupStoneSeedCounter,
+          curlNoiseSeedCounter: backupCurlNoiseSeedCounter,
+          uiPreviewInkVolume: backupUiPreviewInkVolume,
+        });
+        this.gpu.device.queue.submit([snapEnc.finish()]);
+        this.emitUndoChange();
+      }
+
+      await this.gpu.device.queue.onSubmittedWorkDone();
+      backupSynced = true;
+      if (record) {
+        this.recipeLog.resetFromWorkflow(this.config, name, wfSeed);
+      }
+      this.emitNotice('');
+      this.emitConfig();
+    } catch (err) {
+      this.config = {
+        ...backupConfig,
+        pigments: clonePigments(backupConfig.pigments),
+      };
+      if (this.grid.n !== backupN) {
+        await this.reallocateGrid(backupConfig.simRes, backupConfig.inkRes, false);
+      } else if (this.flowMap.inkRes !== backupM) {
+        await this.gpu.device.queue.onSubmittedWorkDone();
+        this.flowMap.reallocateInk(backupConfig.inkRes);
+        this.renderer.clearCache();
+        this.clearKernelBindCaches();
+      }
+      this.rng.reseed(this.config.seed);
+      this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
+      this.writeSimParams(this.config.dt);
+      this.renderer.updatePalette(
+        this.config.pigments,
+        this.config.paperColor,
+        this.config.opticalMode,
+      );
+
+      this.obstacles = cloneObstacles(backupObstacles);
+      this.solidCount = rasterizeObstacles(
+        this.obstacles,
+        this.solidCpu,
+        this.grid.n,
+        this.config.bcX,
+        this.config.bcY,
+      );
+      this.grid.solid.write(this.solidCpu);
+      this.solver.markSolidDirty();
+
+      const restoreEnc = this.gpu.device.createCommandEncoder({ label: 'workflow:rollback-restore' });
+      this.flowMap.dye.read.copyFrom(restoreEnc, backupDye);
+      this.grid.u.read.copyFrom(restoreEnc, backupU);
+      this.grid.v.read.copyFrom(restoreEnc, backupV);
+      this.encodePostStateRestore(restoreEnc, false);
+      this.pendingVelWindowReset = backupPendingVelWindowReset;
+      this.gpu.device.queue.submit([restoreEnc.finish()]);
+
+      this.stepCount = backupStepCount;
+      this.simTime = backupSimTime;
+      this.recipeLog.replace(backupRecipe);
+      this.autoPigmentCursor = backupAutoPigmentCursor;
+      this.paletteSeedCounter = backupPaletteSeedCounter;
+      this.stoneSeedCounter = backupStoneSeedCounter;
+      this.curlNoiseSeedCounter = backupCurlNoiseSeedCounter;
+      this.uiPreviewInkVolume = backupUiPreviewInkVolume;
+
+      await this.gpu.device.queue.onSubmittedWorkDone();
+      backupSynced = true;
+      this.markStateDirty();
+      this.emitNotice('');
+      this.emitConfig();
+      throw err;
+    } finally {
+      this.dragObstacleActive = false;
+      this.dragObstacleUndoPushed = false;
+      const destroyBackups = () => {
+        backupDye.destroy();
+        backupU.destroy();
+        backupV.destroy();
+      };
+      if (backupSynced) {
+        destroyBackups();
+      } else {
+        void this.gpu.device.queue.onSubmittedWorkDone().then(destroyBackups, destroyBackups);
+      }
+    }
+  }
+
   private async loadPresetUnlocked(
     name: PresetName,
     record: boolean,
@@ -1271,6 +1574,8 @@ export class SimulationEngine {
 
     this.config.preset = name;
     this.pendingVelWindowReset = false;
+    this.dragObstacleActive = false;
+    this.dragObstacleUndoPushed = false;
     this.autoPigmentCursor = 0;
     this.paletteSeedCounter = 1;
     this.stoneSeedCounter = 1;
@@ -1615,40 +1920,72 @@ export class SimulationEngine {
     this.grid.v.swap();
   }
 
-  private encodeViscosity(encoder: GPUCommandEncoder): void {
-    if (this.config.viscosity <= 1e-9) return;
+  private encodeViscosity(encoder: GPUCommandEncoder, dt: number): void {
+    const hasBase = this.config.viscosity > 1e-9;
+    const hasThick = this.config.thicknessViscosity > 1e-9;
+    if (!hasBase && !hasThick) return;
     const n = this.grid.n;
-    // Save un-diffused velocity as RHS in the write slot
-    this.grid.u.write.copyFrom(encoder, this.grid.u.read);
-    this.grid.v.write.copyFrom(encoder, this.grid.v.read);
-    const pass = encoder.beginComputePass({ label: 'sim:viscosity' });
-    for (let it = 0; it < this.viscIters; it++) {
-      this.viscKernels.diffuse_u.dispatch2D(
-        pass,
-        [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid],
-        n + 1,
-        n,
-      );
-      this.viscKernels.diffuse_u.dispatch2D(
-        pass,
-        [this.viscParamsBlack, this.grid.u.write, this.grid.u.read, this.grid.solid],
-        n + 1,
-        n,
-      );
-      this.viscKernels.diffuse_v.dispatch2D(
-        pass,
-        [this.viscParamsRed, this.grid.v.write, this.grid.v.read, this.grid.solid],
-        n,
-        n + 1,
-      );
-      this.viscKernels.diffuse_v.dispatch2D(
-        pass,
-        [this.viscParamsBlack, this.grid.v.write, this.grid.v.read, this.grid.solid],
-        n,
-        n + 1,
-      );
+    if (hasThick) {
+      this.turbulence.encodeVariableViscosity(encoder, this.grid, this.flowMap, this.config, dt);
+    } else {
+      // Save un-diffused velocity as RHS in the write slot
+      this.grid.u.write.copyFrom(encoder, this.grid.u.read);
+      this.grid.v.write.copyFrom(encoder, this.grid.v.read);
+      const pass = encoder.beginComputePass({ label: 'sim:viscosity' });
+      for (let it = 0; it < this.viscIters; it++) {
+        this.viscKernels.diffuse_u.dispatch2D(
+          pass,
+          [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid],
+          n + 1,
+          n,
+        );
+        this.viscKernels.diffuse_u.dispatch2D(
+          pass,
+          [this.viscParamsBlack, this.grid.u.write, this.grid.u.read, this.grid.solid],
+          n + 1,
+          n,
+        );
+        this.viscKernels.diffuse_v.dispatch2D(
+          pass,
+          [this.viscParamsRed, this.grid.v.write, this.grid.v.read, this.grid.solid],
+          n,
+          n + 1,
+        );
+        this.viscKernels.diffuse_v.dispatch2D(
+          pass,
+          [this.viscParamsBlack, this.grid.v.write, this.grid.v.read, this.grid.solid],
+          n,
+          n + 1,
+        );
+      }
+      pass.end();
     }
-    pass.end();
+    if (this.config.bcX === 'periodic' || this.config.bcY === 'periodic') {
+      const bcPass = encoder.beginComputePass({ label: 'sim:viscosity-bc-sync' });
+      this.bcKernels.bc_u.dispatch2D(
+        bcPass,
+        [this.simParamsBuf, this.grid.u.read, null, this.grid.solid],
+        n + 1,
+        n,
+      );
+      this.bcKernels.bc_v.dispatch2D(
+        bcPass,
+        [this.simParamsBuf, null, this.grid.v.read, this.grid.solid],
+        n,
+        n + 1,
+      );
+      bcPass.end();
+    }
+  }
+
+  private encodeInkAdvance(encoder: GPUCommandEncoder, dt: number): void {
+    if (this.config.inkDiffusion > 1e-9) {
+      this.flowMap.encodeInkDirectAdvect(encoder, this.grid, this.config, dt);
+      this.turbulence.encodeInkDiffusion(encoder, this.grid, this.flowMap, this.config, dt);
+      this.flowMap.encodeInkSlStats(encoder, this.config);
+    } else {
+      this.flowMap.encodeInkStep(encoder, this.grid, this.config, dt);
+    }
   }
 
   /**
@@ -1663,16 +2000,20 @@ export class SimulationEngine {
     }
 
     const hasBuoyancy = Math.abs(this.config.buoyancy) > 1e-9;
-    const hasViscosity = this.config.viscosity > 1e-9;
+    const hasShearJet = this.config.shearJetStrength > 1e-9;
+    const hasViscosity = this.config.viscosity > 1e-9 || this.config.thicknessViscosity > 1e-9;
 
     if (this.config.advectionMode === 'lfm') {
       // Prepare shared full-step LFM uniform once for this command encoder
       this.flowMap.prepareLfmStepUniform(this.config, dt);
 
-      // 1. Midpoint velocity predictor u^k -> u^{k+1/2} (RK2 SL half-step + half buoyancy + MGPCG)
+      // 1. Midpoint velocity predictor u^k -> u^{k+1/2} (RK2 SL half-step + half buoyancy/shear + MGPCG)
       this.encodeSemiLagrangianVelAdvect(encoder, this.simParamsHalfBuf);
       if (hasBuoyancy) {
         this.flowMap.encodeBuoyancy(encoder, this.grid, this.config, dt * 0.5, true);
+      }
+      if (hasShearJet) {
+        this.turbulence.encodeZonalShear(encoder, this.grid, this.config, dt * 0.5, true);
       }
       this.encodeBoundaryAndProject(encoder, Math.min(this.config.mgpcgIters, 6), 0);
       this.flowMap.storeMidpointVelocity(encoder, this.grid);
@@ -1681,15 +2022,20 @@ export class SimulationEngine {
       this.flowMap.encodeLfmVelocityPullback(encoder, this.grid);
 
       // 3. Apply non-gradient external/viscous impulses and record Duhamel delta into ring buffer.
-      // When viscosity is active, project m = u + grad(q) to divergence-free u* BEFORE implicit
-      // diffusion so wall/obstacle Laplacian stencils never diffuse the multi-step Bernoulli potential grad(q).
-      if (hasViscosity) {
+      // When viscosity or zonal shear-jet forcing is active, project m = u + grad(q) to divergence-free u*
+      // first so neither Laplacian wall stencils nor zonal row-mean calculations see the Bernoulli potential grad(q).
+      if (hasViscosity || hasShearJet) {
         this.encodeBoundaryAndProject(encoder, this.config.mgpcgIters, 0);
         this.flowMap.encodeSnapshotPreDelta(encoder, this.grid);
         if (hasBuoyancy) {
           this.flowMap.encodeBuoyancy(encoder, this.grid, this.config, dt, false);
         }
-        this.encodeViscosity(encoder);
+        if (hasShearJet) {
+          this.turbulence.encodeZonalShear(encoder, this.grid, this.config, dt, false);
+        }
+        if (hasViscosity) {
+          this.encodeViscosity(encoder, dt);
+        }
         this.flowMap.encodeRecordDelta(encoder, this.grid);
       } else if (hasBuoyancy) {
         this.flowMap.encodeSnapshotPreDelta(encoder, this.grid);
@@ -1707,19 +2053,22 @@ export class SimulationEngine {
       // 5. GPU-resident adaptive velocity-window reset (when activeLen >= lfmWindow or peak ||J||_F^2 > threshold)
       this.flowMap.maybeResetWindowAfterStep(encoder, this.grid);
 
-      // 6. Decoupled inkRes bidirectional flow maps + clamped Catmull-Rom + adaptive tile/global reinit
-      this.flowMap.encodeInkStep(encoder, this.grid, this.config, dt);
+      // 6. Decoupled inkRes transport (bidirectional flow maps or direct RK4 Catmull-Rom + controlled diffusion)
+      this.encodeInkAdvance(encoder, dt);
     } else {
-      // Baseline Semi-Lagrangian path (with same Boussinesq buoyancy & decoupled inkRes for fair A/B)
+      // Baseline Semi-Lagrangian path (with same buoyancy, shear jets, variable viscosity & decoupled inkRes)
       this.encodeSemiLagrangianVelAdvect(encoder, this.simParamsBuf);
       if (hasBuoyancy) {
         this.flowMap.encodeBuoyancy(encoder, this.grid, this.config, dt, false);
       }
+      if (hasShearJet) {
+        this.turbulence.encodeZonalShear(encoder, this.grid, this.config, dt, false);
+      }
       if (hasViscosity) {
-        this.encodeViscosity(encoder);
+        this.encodeViscosity(encoder, dt);
       }
       this.encodeBoundaryAndProject(encoder);
-      this.flowMap.encodeInkStep(encoder, this.grid, this.config, dt);
+      this.encodeInkAdvance(encoder, dt);
     }
 
     this.stepCount++;
@@ -1986,11 +2335,12 @@ export class SimulationEngine {
       );
       if (hasMutating) {
         // Pre-validate obstacle ops before snapshotting so throwing batches never leave spurious no-op entries.
-        // Stop pre-validation if an earlier op changes preset, simRes, or BCs (whose effective domain is established on execution).
+        // Stop pre-validation if an earlier op changes preset, workflow, simRes, or BCs (whose effective domain is established on execution).
         let simObstacles = cloneObstacles(this.obstacles);
         for (const o of ops) {
           if (
             o.type === 'preset' ||
+            o.type === 'workflow' ||
             (o.type === 'config' &&
               (o.patch.preset !== undefined ||
                 o.patch.simRes !== undefined ||
@@ -2016,15 +2366,17 @@ export class SimulationEngine {
             }
           }
         }
-        const batchScope: UndoRestoreScope = ops.some(
-          (o) =>
-            o.type === 'preset' ||
-            (o.type === 'config' && o.patch.preset !== undefined && o.patch.preset !== this.config.preset),
-        )
-          ? 'preset'
-          : ops.some((o) => o.type === 'set-palette')
-            ? 'palette'
-            : 'canvas';
+        const batchScope: UndoRestoreScope = ops.some((o) => o.type === 'workflow')
+          ? 'workflow'
+          : ops.some(
+                (o) =>
+                  o.type === 'preset' ||
+                  (o.type === 'config' && o.patch.preset !== undefined && o.patch.preset !== this.config.preset),
+              )
+            ? 'preset'
+            : ops.some((o) => o.type === 'set-palette')
+              ? 'palette'
+              : 'canvas';
         this.pushUndoSnapshotUnlocked(batchScope);
       }
     }
@@ -2110,15 +2462,13 @@ export class SimulationEngine {
     pushUndo = false,
   ): Promise<void> {
     validateRecipeOp(op);
-    if (op.type === 'workflow') {
-      throw new Error(`Workflow op "${op.name}" is not yet wired to SimulationEngine.`);
-    }
 
-    // Push undo checkpoint before mutating ops (obstacle ops validate topology/non-empty first below)
+    // Push undo checkpoint before mutating ops (obstacle & workflow ops validate/handle undo below)
     if (
       pushUndo &&
       op.type !== 'step' &&
       op.type !== 'config' &&
+      op.type !== 'workflow' &&
       op.type !== 'add-obstacle' &&
       op.type !== 'set-obstacles' &&
       op.type !== 'clear-obstacles'
@@ -2408,6 +2758,7 @@ export class SimulationEngine {
 
       case 'set-palette': {
         const prevDensities = this.config.pigments.map((p) => p.density);
+        const prevViscWeights = this.config.pigments.map((p) => p.viscosity);
         this.config.pigments = clonePigments(op.pigments);
         if (op.paperColor !== undefined) {
           this.config.paperColor = op.paperColor;
@@ -2419,9 +2770,13 @@ export class SimulationEngine {
         const densityChanged =
           Math.abs(this.config.buoyancy) > 1e-9 &&
           this.config.pigments.some((p, idx) => p.density !== prevDensities[idx]);
-        if (densityChanged) {
-          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:palette-density-reset' });
+        const viscChanged =
+          this.config.thicknessViscosity > 1e-9 &&
+          this.config.pigments.some((p, idx) => p.viscosity !== prevViscWeights[idx]);
+        if (densityChanged || viscChanged) {
+          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:palette-physics-reset' });
           this.flowMap.resetVelocityWindow(encoder, this.grid);
+          this.pendingVelWindowReset = false;
           this.gpu.device.queue.submit([encoder.finish()]);
         }
         if (record) {
@@ -2445,6 +2800,8 @@ export class SimulationEngine {
       case 'add-obstacle': {
         const norm = normalizeObstacle(op.obstacle);
         this.applyObstaclesUnlocked([...this.obstacles, norm], pushUndo);
+        this.dragObstacleActive = false;
+        this.dragObstacleUndoPushed = false;
         loggedOverride = { type: 'add-obstacle', obstacle: norm };
         break;
       }
@@ -2452,12 +2809,16 @@ export class SimulationEngine {
       case 'set-obstacles': {
         const normList = cloneObstacles(op.obstacles);
         this.applyObstaclesUnlocked(normList, pushUndo);
+        this.dragObstacleActive = false;
+        this.dragObstacleUndoPushed = false;
         loggedOverride = { type: 'set-obstacles', obstacles: normList };
         break;
       }
 
       case 'clear-obstacles': {
         this.applyObstaclesUnlocked([], pushUndo && this.obstacles.length > 0);
+        this.dragObstacleActive = false;
+        this.dragObstacleUndoPushed = false;
         break;
       }
 
@@ -2489,6 +2850,11 @@ export class SimulationEngine {
           !keepBuoyancy,
           applyPaletteDefaults,
         );
+        return;
+      }
+
+      case 'workflow': {
+        await this.applyWorkflowUnlocked(op.name, op.seed, record, pushUndo);
         return;
       }
     }
@@ -2613,6 +2979,8 @@ export class SimulationEngine {
         throw err;
       } finally {
         this.suspendUndoReset = false;
+        this.dragObstacleActive = false;
+        this.dragObstacleUndoPushed = false;
         const destroyBackups = () => {
           backupDye.destroy();
           backupU.destroy();
@@ -2883,6 +3251,7 @@ export class SimulationEngine {
     this.solver.destroy();
     this.dropSystem.destroy();
     this.combSystem.destroy();
+    this.turbulence.destroy();
     this.flowMap.destroy();
     this.grid.destroy();
     this.renderer.destroy();
