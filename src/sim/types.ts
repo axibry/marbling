@@ -40,6 +40,7 @@ export const VALID_OBSTACLE_SHAPES = ['circle', 'ellipse', 'airfoil'] as const;
 export type ObstacleShape = (typeof VALID_OBSTACLE_SHAPES)[number];
 
 export const MAX_OBSTACLES = 8;
+export const MAX_LFM_WINDOW = 16;
 
 export interface ParametricObstacle {
   shape: ObstacleShape;

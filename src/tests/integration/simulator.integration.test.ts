@@ -202,6 +202,16 @@ describe('WebGPU Digital Marbling integration suite', () => {
     expect(captured.get('vorticity')).not.toBe(captured.get('pressure'));
     expect(captured.get('vorticity')).not.toBe(captured.get('divergence'));
     expect(captured.get('pressure')).not.toBe(captured.get('divergence'));
+    // Invalid viewMode passed to capturePNG throws a clear validation error
+    const badViewErr = await page.evaluate(async () => {
+      try {
+        await window.__marbling!.capturePNG({ viewMode: 'bogus' as ViewMode, size: 64 });
+        return null;
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+      }
+    });
+    expect(badViewErr).toMatch(/Invalid viewMode/);
     expect(await page.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
     expect(sharedConsoleErrors).toEqual([]);
     expect(sharedPageErrors).toEqual([]);

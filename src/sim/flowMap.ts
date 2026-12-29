@@ -2,13 +2,19 @@ import type { GpuContext } from '../gpu/context';
 import { PingPongBuffer, StorageBuffer, UniformBuffer } from '../gpu/bufferPool';
 import { ComputeKernel } from '../gpu/compute';
 import type { MacGrid } from './grid';
-import { boundaryModeToInt, type InkRes, type SimConfig, type SimRes } from './types';
+import {
+  MAX_LFM_WINDOW,
+  boundaryModeToInt,
+  type InkRes,
+  type SimConfig,
+  type SimRes,
+} from './types';
 
 import lfmVelocityWgsl from './shaders/lfm_velocity.wgsl?raw';
 import inkFlowMapWgsl from './shaders/ink_flow_map.wgsl?raw';
 import inkReinitWgsl from './shaders/ink_reinit.wgsl?raw';
 
-export const MAX_LFM_WINDOW = 16;
+export { MAX_LFM_WINDOW };
 export const VEL_STRETCH_THRESHOLD = 3.8;
 
 export interface InkMapStats {
