@@ -226,6 +226,7 @@ export class FluidRenderer {
     bcY: BoundaryMode,
     gain: number,
   ): boolean {
+    if (this.gpu.isLost) return false;
     if (this.gpu.presentMode === 'offscreen' || !this.gpu.context) {
       if (this.offscreenBlitInFlight || !this.gpu.context2d) return false;
       const w = Math.max(64, Math.min(this.gpu.canvas.width || 512, 1024));

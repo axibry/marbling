@@ -35,7 +35,9 @@ export class GpuContext {
   readonly adapterInfo: GpuAdapterSummary;
   readonly errors: GpuDiagnosticError[] = [];
 
+  private _isLost = false;
   private errorListeners = new Set<(err: GpuDiagnosticError) => void>();
+  private deviceLostListeners = new Set<(info: GPUDeviceLostInfo) => void>();
 
   private constructor(
     adapter: GPUAdapter,
@@ -66,6 +68,7 @@ export class GpuContext {
     });
 
     this.device.lost.then((info) => {
+      this._isLost = true;
       if (info.reason !== 'destroyed') {
         this.recordError({
           kind: 'internal',
@@ -73,8 +76,20 @@ export class GpuContext {
           message: `WebGPU device lost (${info.reason}): ${info.message}`,
           timestamp: Date.now(),
         });
+        for (const listener of this.deviceLostListeners) {
+          listener(info);
+        }
       }
     });
+  }
+
+  get isLost(): boolean {
+    return this._isLost;
+  }
+
+  onDeviceLost(listener: (info: GPUDeviceLostInfo) => void): () => void {
+    this.deviceLostListeners.add(listener);
+    return () => this.deviceLostListeners.delete(listener);
   }
 
   static async init(canvas: HTMLCanvasElement, opts: GpuInitOptions = {}): Promise<GpuContext> {

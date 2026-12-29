@@ -254,12 +254,12 @@ export class CombSystem {
    * Automatically routes full-span periodic straight passes to the closed-form 1D Maxwell kernel
    * and general/curved/finite passes to the simultaneous multi-tine adaptive RK2 kernel.
    */
-  submitAnalyticCombPass(
+  async submitAnalyticCombPass(
     pass: CombPass,
     grid: MacGrid,
     flowMap: FlowMapSystem,
     cfg: SimConfig,
-  ): void {
+  ): Promise<void> {
     const strokes = prepareGpuStrokes(pass);
     if (strokes.length === 0) return;
 
@@ -295,9 +295,9 @@ export class CombSystem {
       return;
     }
 
-    // Band dense high-res general Mixwell passes into 256-row submissions so 1024²/2048² dispatches
-    // never risk triggering a GPU watchdog/TDR timeout while keeping <=512² in a single submit.
-    const bandRows = m >= 1024 && strokes.length >= 8 ? 256 : m;
+    // Band dense high-res general Mixwell passes into 128/256-row submissions and drain periodically
+    // so 1024²/2048² dispatches never trigger a Vulkan/OS GPU watchdog (TDR) timeout.
+    const bandRows = m >= 2048 && strokes.length >= 6 ? 128 : m >= 1024 && strokes.length >= 8 ? 256 : m;
     if (bandRows >= m) {
       this.combUniform.write(new Uint8Array(this.combData));
       const encoder = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-mixwell' });
@@ -329,6 +329,7 @@ export class CombSystem {
       flowMap.bakeInkBeforeSplat(bakeEnc);
       this.gpu.device.queue.submit([bakeEnc.finish()]);
     }
+    let bandIndex = 0;
     for (let rowOffset = 0; rowOffset < m; rowOffset += bandRows) {
       const rows = Math.min(bandRows, m - rowOffset);
       this.combU32[7] = rowOffset;
@@ -352,6 +353,10 @@ export class CombSystem {
       );
       cp.end();
       this.gpu.device.queue.submit([encoder.finish()]);
+      bandIndex++;
+      if (bandIndex % 2 === 0 || rowOffset + rows >= m) {
+        await this.gpu.device.queue.onSubmittedWorkDone();
+      }
     }
     flowMap.dye.swap();
     const postEnc = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-mixwell-post' });

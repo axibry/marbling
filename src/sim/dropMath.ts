@@ -476,3 +476,34 @@ export function buildDiscreteDropRhs(
 
   return { source, rhs, cUniform, fluidCells, sigma };
 }
+
+/**
+ * Chooses row-band height for `apply_analytic_drops` so every individual `vkQueueSubmit` stays
+ * far below OS/driver GPU watchdog (TDR/hangcheck) timeouts across 1024²–2048² trays and weak
+ * laptop iGPUs, while keeping small grids or few-drop batches in a single submit.
+ */
+export function computeAnalyticDropBandRows(
+  inkRes: number,
+  dropCount: number,
+  hasWalledAxis: boolean,
+): number {
+  const m = Math.max(8, Math.floor(inkRes));
+  const count = Math.max(0, Math.floor(dropCount));
+  if (m <= 256 || count <= 2) return m;
+  if (m <= 512) {
+    return hasWalledAxis && count >= 16 ? 256 : m;
+  }
+  if (m <= 1024) {
+    if (hasWalledAxis) {
+      if (count >= 8) return 128;
+      if (count >= 4) return 256;
+      return m;
+    }
+    return count >= 16 ? 256 : m;
+  }
+  // 2048²+: keep every submission tight (64–256 rows)
+  if (hasWalledAxis) {
+    return count >= 4 ? 64 : 128;
+  }
+  return count >= 8 ? 128 : 256;
+}

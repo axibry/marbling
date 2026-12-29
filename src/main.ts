@@ -134,7 +134,7 @@ async function bootstrap(): Promise<void> {
   const statusToast = document.getElementById('status-toast');
   let toastTimer: number | null = null;
   const showNotice = (message: string) => {
-    if (!statusToast) return;
+    if (!statusToast || gpu.isLost) return;
     if (toastTimer !== null) {
       window.clearTimeout(toastTimer);
       toastTimer = null;
@@ -246,7 +246,27 @@ async function bootstrap(): Promise<void> {
   }
   refreshDiagnostics();
 
+  let deviceLost = false;
+  const handleDeviceLost = () => {
+    deviceLost = true;
+    engine.pause();
+    if (statusToast) {
+      if (toastTimer !== null) {
+        window.clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      statusToast.textContent = 'WebGPU device lost (GPU reset). Reload the page to recover.';
+      statusToast.hidden = false;
+    }
+    toolbar.sync();
+  };
+  gpu.onDeviceLost(handleDeviceLost);
+  if (gpu.isLost) {
+    handleDeviceLost();
+  }
+
   const frame = (now: number) => {
+    if (deviceLost || gpu.isLost) return;
     const elapsedSec = Math.min(0.05, Math.max(0, (now - lastFrameTime) / 1000));
     lastFrameTime = now;
 

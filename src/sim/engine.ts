@@ -1468,6 +1468,8 @@ export class SimulationEngine {
       } else {
         const skipPresetReload =
           op.type === 'config' && (nextOp?.type === 'preset' || nextOp?.type === 'workflow');
+        const skipStoneDrops =
+          op.type === 'preset' && op.name === 'stone' && nextOp?.type === 'clear-ink';
         const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
         const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
         const preserveTurbulence =
@@ -1481,6 +1483,7 @@ export class SimulationEngine {
           preserveTurbulence,
           skipPresetReload,
           true,
+          skipStoneDrops,
         );
         doneUnits++;
         opts.onProgress?.(doneUnits, totalUnits);
@@ -1944,65 +1947,67 @@ export class SimulationEngine {
     } else {
       this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
       this.writeSimParams(this.config.dt);
-      const bcChanged = this.config.bcX !== prevBcX || this.config.bcY !== prevBcY;
-      const inflowChanged =
-        this.config.inflowSpeed !== prevInflowSpeed &&
-        (this.config.bcX === 'inflow' || this.config.bcY === 'inflow');
-      const advectionChanged = this.config.advectionMode !== prevAdvection;
-      const inkDiffusionToggled = (prevInkDiffusion > 1e-9) !== (this.config.inkDiffusion > 1e-9);
-      const densityChanged =
-        Math.abs(this.config.buoyancy) > 1e-9 &&
-        this.config.pigments.some((p, idx) => p.density !== prevDensities[idx]);
-      const viscWeightsChanged =
-        this.config.thicknessViscosity > 1e-9 &&
-        this.config.pigments.some((p, idx) => p.viscosity !== prevViscWeights[idx]);
-      const physicsChanged =
-        this.config.damping !== prevDamping ||
-        this.config.viscosity !== prevViscosity ||
-        this.config.thicknessViscosity !== prevThicknessViscosity ||
-        this.config.buoyancy !== prevBuoyancy ||
-        this.config.shearJetStrength !== prevShearJetStrength ||
-        this.config.shearJetBands !== prevShearJetBands ||
-        this.config.wallSlip !== prevWallSlip ||
-        densityChanged ||
-        viscWeightsChanged;
-      const windowShrunk = this.config.lfmWindow < prevLfmWindow;
+      if (!skipPresetReload) {
+        const bcChanged = this.config.bcX !== prevBcX || this.config.bcY !== prevBcY;
+        const inflowChanged =
+          this.config.inflowSpeed !== prevInflowSpeed &&
+          (this.config.bcX === 'inflow' || this.config.bcY === 'inflow');
+        const advectionChanged = this.config.advectionMode !== prevAdvection;
+        const inkDiffusionToggled = (prevInkDiffusion > 1e-9) !== (this.config.inkDiffusion > 1e-9);
+        const densityChanged =
+          Math.abs(this.config.buoyancy) > 1e-9 &&
+          this.config.pigments.some((p, idx) => p.density !== prevDensities[idx]);
+        const viscWeightsChanged =
+          this.config.thicknessViscosity > 1e-9 &&
+          this.config.pigments.some((p, idx) => p.viscosity !== prevViscWeights[idx]);
+        const physicsChanged =
+          this.config.damping !== prevDamping ||
+          this.config.viscosity !== prevViscosity ||
+          this.config.thicknessViscosity !== prevThicknessViscosity ||
+          this.config.buoyancy !== prevBuoyancy ||
+          this.config.shearJetStrength !== prevShearJetStrength ||
+          this.config.shearJetBands !== prevShearJetBands ||
+          this.config.wallSlip !== prevWallSlip ||
+          densityChanged ||
+          viscWeightsChanged;
+        const windowShrunk = this.config.lfmWindow < prevLfmWindow;
 
-      if (bcChanged || inflowChanged) {
-        if (bcChanged && this.obstacles.length > 0) {
-          const pruned = pruneObstaclesForDomain(
-            this.obstacles,
-            this.solidCpu,
-            this.grid.n,
-            this.config.bcX,
-            this.config.bcY,
-          );
-          this.obstacles = pruned.obstacles;
-          this.solidCount = pruned.solidCount;
-          this.clearDragObstacleSession();
-          this.grid.solid.write(this.solidCpu);
-          this.solver.markSolidDirty();
-        }
-        const encoder = this.gpu.device.createCommandEncoder({ label: 'config:bc-reproject' });
-        this.encodeBoundaryAndProject(encoder, Math.max(this.config.mgpcgIters, 12), 2);
-        this.flowMap.resetVelocityWindow(encoder, this.grid);
-        this.pendingVelWindowReset = false;
-        if (bcChanged || advectionChanged || inkDiffusionToggled) {
-          this.flowMap.resetInkMaps(encoder, true, false);
-        }
-        this.gpu.device.queue.submit([encoder.finish()]);
-        await this.gpu.device.queue.onSubmittedWorkDone();
-      } else if (advectionChanged || windowShrunk || physicsChanged || inkDiffusionToggled) {
-        const encoder = this.gpu.device.createCommandEncoder({ label: 'config:flowmap-reset' });
-        if (advectionChanged || windowShrunk || physicsChanged) {
+        if (bcChanged || inflowChanged) {
+          if (bcChanged && this.obstacles.length > 0) {
+            const pruned = pruneObstaclesForDomain(
+              this.obstacles,
+              this.solidCpu,
+              this.grid.n,
+              this.config.bcX,
+              this.config.bcY,
+            );
+            this.obstacles = pruned.obstacles;
+            this.solidCount = pruned.solidCount;
+            this.clearDragObstacleSession();
+            this.grid.solid.write(this.solidCpu);
+            this.solver.markSolidDirty();
+          }
+          const encoder = this.gpu.device.createCommandEncoder({ label: 'config:bc-reproject' });
+          this.encodeBoundaryAndProject(encoder, Math.max(this.config.mgpcgIters, 12), 2);
           this.flowMap.resetVelocityWindow(encoder, this.grid);
           this.pendingVelWindowReset = false;
+          if (bcChanged || advectionChanged || inkDiffusionToggled) {
+            this.flowMap.resetInkMaps(encoder, true, false);
+          }
+          this.gpu.device.queue.submit([encoder.finish()]);
+          await this.gpu.device.queue.onSubmittedWorkDone();
+        } else if (advectionChanged || windowShrunk || physicsChanged || inkDiffusionToggled) {
+          const encoder = this.gpu.device.createCommandEncoder({ label: 'config:flowmap-reset' });
+          if (advectionChanged || windowShrunk || physicsChanged) {
+            this.flowMap.resetVelocityWindow(encoder, this.grid);
+            this.pendingVelWindowReset = false;
+          }
+          if (advectionChanged || inkDiffusionToggled) {
+            this.flowMap.resetInkMaps(encoder, true, false);
+          }
+          this.gpu.device.queue.submit([encoder.finish()]);
+          await this.gpu.device.queue.onSubmittedWorkDone();
         }
-        if (advectionChanged || inkDiffusionToggled) {
-          this.flowMap.resetInkMaps(encoder, true, false);
-        }
-        this.gpu.device.queue.submit([encoder.finish()]);
-        await this.gpu.device.queue.onSubmittedWorkDone();
       }
     }
 
@@ -2255,7 +2260,12 @@ export class SimulationEngine {
         let explicitBuoyancy = false;
         let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
         let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
-        for (const op of ops) {
+        for (let i = 0; i < ops.length; i++) {
+          const op = ops[i];
+          const nextOp = ops[i + 1];
+          const skipPresetReload = op.type === 'config' && nextOp?.type === 'preset';
+          const skipStoneDrops =
+            op.type === 'preset' && op.name === 'stone' && nextOp?.type === 'clear-ink';
           const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
           const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
           const preserveTurbulence = op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
@@ -2266,6 +2276,9 @@ export class SimulationEngine {
             preservePalette,
             false,
             preserveTurbulence,
+            skipPresetReload,
+            false,
+            skipStoneDrops,
           );
           explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
           explicitPalette = nextExplicitPalette(explicitPalette, op);
@@ -2318,7 +2331,12 @@ export class SimulationEngine {
       let explicitBuoyancy = false;
       let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
       let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
-      for (const op of ops) {
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        const nextOp = ops[i + 1];
+        const skipPresetReload = op.type === 'config' && nextOp?.type === 'preset';
+        const skipStoneDrops =
+          op.type === 'preset' && op.name === 'stone' && nextOp?.type === 'clear-ink';
         const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
         const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
         const preserveTurbulence = op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
@@ -2329,6 +2347,9 @@ export class SimulationEngine {
           preservePalette,
           false,
           preserveTurbulence,
+          skipPresetReload,
+          false,
+          skipStoneDrops,
         );
         explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
         explicitPalette = nextExplicitPalette(explicitPalette, op);
@@ -2450,6 +2471,7 @@ export class SimulationEngine {
     applyBuoyancyDefault = applyBoundaryDefaults,
     applyPaletteDefault: boolean | ExplicitPaletteFlags = applyBoundaryDefaults,
     applyTurbulenceDefault: boolean | ExplicitTurbulenceFlags = applyBoundaryDefaults,
+    skipStoneDrops = false,
   ): Promise<void> {
     if (!isValidPreset(name)) {
       throw new Error(`Invalid preset "${String(name)}". Expected one of: ${VALID_PRESETS.join(', ')}`);
@@ -2541,13 +2563,13 @@ export class SimulationEngine {
       this.encodeBoundaryAndProject(encoder);
       this.flowMap.resetVelocityWindow(encoder, this.grid);
       this.flowMap.resetInkMaps(encoder, true, true);
-      if (name !== 'stone') {
+      if (name !== 'stone' || skipStoneDrops) {
         this.flowMap.encodeRefreshInkStats(encoder, this.config);
       }
       this.gpu.device.queue.submit([encoder.finish()]);
     }
 
-    if (name === 'stone') {
+    if (name === 'stone' && !skipStoneDrops) {
       const stoneDrops = generateStoneDrops(
         this.config.seed,
         this.config.numDrops,
@@ -2562,7 +2584,7 @@ export class SimulationEngine {
         0,
       );
       if (stoneDrops.length > 0) {
-        this.dropSystem.submitAnalyticDrops(stoneDrops, this.grid, this.flowMap, this.config);
+        await this.dropSystem.submitAnalyticDrops(stoneDrops, this.grid, this.flowMap, this.config);
       } else {
         const encoder = this.gpu.device.createCommandEncoder({ label: 'preset:stone-empty-stats' });
         this.flowMap.encodeRefreshInkStats(encoder, this.config);
@@ -3486,6 +3508,7 @@ export class SimulationEngine {
     preserveTurbulenceOnPreset: ExplicitTurbulenceFlags = NO_EXPLICIT_TURBULENCE,
     skipPresetReload = false,
     skipWorkflowBackup = false,
+    skipStoneDrops = false,
   ): Promise<void> {
     validateRecipeOp(op);
     this.resetDragObstacleBurst();
@@ -3600,7 +3623,7 @@ export class SimulationEngine {
             pigment,
             surfactant,
           };
-          this.dropSystem.submitAnalyticDrops([planned], this.grid, this.flowMap, this.config);
+          await this.dropSystem.submitAnalyticDrops([planned], this.grid, this.flowMap, this.config);
           if (pigment >= 0) {
             this.uiPreviewInkVolume = meanH + eff.volume;
           }
@@ -3641,8 +3664,11 @@ export class SimulationEngine {
         );
 
         if (effectiveMode === 'physics') {
-          for (const d of nominalDrops) {
-            this.submitPhysicsDrop(d);
+          for (let dIdx = 0; dIdx < nominalDrops.length; dIdx++) {
+            this.submitPhysicsDrop(nominalDrops[dIdx]);
+            if ((dIdx + 1) % 4 === 0 && dIdx + 1 < nominalDrops.length) {
+              await this.gpu.device.queue.onSubmittedWorkDone();
+            }
           }
         } else {
           let runningH = await this.readLiveTotalInkVolume();
@@ -3667,7 +3693,7 @@ export class SimulationEngine {
               runningH += eff.volume;
             }
           }
-          this.dropSystem.submitAnalyticDrops(attenuated, this.grid, this.flowMap, this.config);
+          await this.dropSystem.submitAnalyticDrops(attenuated, this.grid, this.flowMap, this.config);
           this.uiPreviewInkVolume = runningH;
         }
         loggedOverride = {
@@ -3720,8 +3746,11 @@ export class SimulationEngine {
             this.config.bcY,
             0,
           );
-          for (const d of nominalStoneDrops) {
-            this.submitPhysicsDrop(d);
+          for (let dIdx = 0; dIdx < nominalStoneDrops.length; dIdx++) {
+            this.submitPhysicsDrop(nominalStoneDrops[dIdx]);
+            if ((dIdx + 1) % 4 === 0 && dIdx + 1 < nominalStoneDrops.length) {
+              await this.gpu.device.queue.onSubmittedWorkDone();
+            }
           }
         } else {
           const stoneDrops = generateStoneDrops(
@@ -3738,7 +3767,7 @@ export class SimulationEngine {
             initialMeanH,
           );
           if (stoneDrops.length > 0) {
-            this.dropSystem.submitAnalyticDrops(stoneDrops, this.grid, this.flowMap, this.config);
+            await this.dropSystem.submitAnalyticDrops(stoneDrops, this.grid, this.flowMap, this.config);
             let nextVol = initialMeanH;
             for (const d of stoneDrops) {
               if (d.pigment >= 0) {
@@ -3926,6 +3955,7 @@ export class SimulationEngine {
           !keepBuoyancy,
           applyPaletteDefaults,
           applyTurbulenceDefaults,
+          skipStoneDrops,
         );
         return;
       }
@@ -4001,7 +4031,12 @@ export class SimulationEngine {
         let explicitBuoyancy = false;
         let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
         let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
-        for (const op of ops) {
+        for (let i = 0; i < ops.length; i++) {
+          const op = ops[i];
+          const nextOp = ops[i + 1];
+          const skipPresetReload = op.type === 'config' && nextOp?.type === 'preset';
+          const skipStoneDrops =
+            op.type === 'preset' && op.name === 'stone' && nextOp?.type === 'clear-ink';
           const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
           const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
           const preserveTurbulence = op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
@@ -4012,6 +4047,9 @@ export class SimulationEngine {
             preservePalette,
             false,
             preserveTurbulence,
+            skipPresetReload,
+            false,
+            skipStoneDrops,
           );
           explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
           explicitPalette = nextExplicitPalette(explicitPalette, op);
@@ -4558,11 +4596,11 @@ export class SimulationEngine {
 
   private async executeCombPassUnlocked(pass: CombPass, mode: CombMode): Promise<void> {
     if (mode === 'analytic') {
-      this.combSystem.submitAnalyticCombPass(pass, this.grid, this.flowMap, this.config);
+      await this.combSystem.submitAnalyticCombPass(pass, this.grid, this.flowMap, this.config);
       return;
     }
     if (mode === 'hybrid') {
-      this.combSystem.submitAnalyticCombPass(pass, this.grid, this.flowMap, this.config);
+      await this.combSystem.submitAnalyticCombPass(pass, this.grid, this.flowMap, this.config);
       this.combSystem.submitHybridWakeImpulse(pass, this.grid, this.config, (encoder) => {
         // 2-iter residual polish eliminates the f32 cancellation / rho0*1e-12 stopping floor
         // caused by strong localized source/sink divergence at comb stroke endpoints.

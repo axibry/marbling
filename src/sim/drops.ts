@@ -4,7 +4,7 @@ import { ComputeKernel } from '../gpu/compute';
 import type { MacGrid } from './grid';
 import type { MultigridSolver } from './multigrid';
 import type { FlowMapSystem } from './flowMap';
-import type { PlannedDrop } from './dropMath';
+import { computeAnalyticDropBandRows, type PlannedDrop } from './dropMath';
 import { boundaryModeToInt, type SimConfig, type SimRes } from './types';
 import dropsWgsl from './shaders/drops.wgsl?raw';
 
@@ -111,28 +111,32 @@ export class DropSystem {
 
   /**
    * Executes an ordered sequence of analytic Jaffer drops in zero-blur batches of up to 64 drops.
-   * Each batch submits its own command encoder so `batchUniform` is never overwritten in flight.
+   * High-resolution multi-drop batches are row-banded via `rowOffset` and drained every 2 bands
+   * via `onSubmittedWorkDone()` so Vulkan laptop GPUs never hit TDR / `VK_ERROR_DEVICE_LOST`.
    */
-  submitAnalyticDrops(
+  async submitAnalyticDrops(
     drops: readonly PlannedDrop[],
     grid: MacGrid,
     flowMap: FlowMapSystem,
     cfg: SimConfig,
-  ): void {
+  ): Promise<void> {
     if (drops.length === 0) return;
 
     const m = flowMap.inkRes;
     const bcX = boundaryModeToInt(cfg.bcX);
     const bcY = boundaryModeToInt(cfg.bcY);
+    const hasWalledAxis = bcX !== 0 || bcY !== 0;
 
     for (let start = 0; start < drops.length; start += MAX_BATCH_DROPS) {
       const slice = drops.slice(start, start + MAX_BATCH_DROPS);
+      const isFirstBatch = start === 0;
+      const isLastBatch = start + MAX_BATCH_DROPS >= drops.length;
       this.batchU32[0] = m;
       this.batchU32[1] = grid.n;
       this.batchU32[2] = bcX;
       this.batchU32[3] = bcY;
       this.batchU32[4] = slice.length;
-      this.batchU32[5] = 0;
+      this.batchU32[5] = 0; // rowOffset
       this.batchU32[6] = 0;
       this.batchU32[7] = 0;
 
@@ -148,27 +152,70 @@ export class DropSystem {
         this.batchU32[off + 6] = 0;
         this.batchU32[off + 7] = 0;
       }
-      this.batchUniform.write(new Uint8Array(this.batchData));
 
-      const encoder = this.gpu.device.createCommandEncoder({ label: `drops:analytic:${slice.length}` });
-      if (start === 0) {
-        flowMap.bakeInkBeforeSplat(encoder);
+      const bandRows = computeAnalyticDropBandRows(m, slice.length, hasWalledAxis);
+      if (bandRows >= m) {
+        this.batchUniform.write(new Uint8Array(this.batchData));
+        const encoder = this.gpu.device.createCommandEncoder({
+          label: `drops:analytic:${slice.length}`,
+        });
+        if (isFirstBatch) {
+          flowMap.bakeInkBeforeSplat(encoder);
+        }
+        const pass = encoder.beginComputePass({ label: 'drops:analytic' });
+        this.kernels.apply_analytic_drops.dispatch2D(
+          pass,
+          [this.batchUniform, flowMap.dye.read, flowMap.dye.write, grid.solid],
+          m,
+          m,
+        );
+        pass.end();
+        flowMap.dye.swap();
+
+        if (isLastBatch) {
+          flowMap.syncDyeInitFromRead(encoder);
+          flowMap.encodeRefreshInkStats(encoder, cfg);
+        }
+        this.gpu.device.queue.submit([encoder.finish()]);
+        continue;
       }
-      const pass = encoder.beginComputePass({ label: 'drops:analytic' });
-      this.kernels.apply_analytic_drops.dispatch2D(
-        pass,
-        [this.batchUniform, flowMap.dye.read, flowMap.dye.write, grid.solid],
-        m,
-        m,
-      );
-      pass.end();
+
+      if (isFirstBatch) {
+        const bakeEnc = this.gpu.device.createCommandEncoder({ label: 'drops:analytic-bake' });
+        flowMap.bakeInkBeforeSplat(bakeEnc);
+        this.gpu.device.queue.submit([bakeEnc.finish()]);
+      }
+
+      let bandIndex = 0;
+      for (let rowOffset = 0; rowOffset < m; rowOffset += bandRows) {
+        const rows = Math.min(bandRows, m - rowOffset);
+        this.batchU32[5] = rowOffset;
+        this.batchUniform.write(new Uint8Array(this.batchData));
+        const encoder = this.gpu.device.createCommandEncoder({
+          label: `drops:analytic:${slice.length}:band:${rowOffset}`,
+        });
+        const pass = encoder.beginComputePass({ label: 'drops:analytic-band' });
+        this.kernels.apply_analytic_drops.dispatch2D(
+          pass,
+          [this.batchUniform, flowMap.dye.read, flowMap.dye.write, grid.solid],
+          m,
+          rows,
+        );
+        pass.end();
+        this.gpu.device.queue.submit([encoder.finish()]);
+        bandIndex++;
+        if (bandIndex % 2 === 0 || rowOffset + rows >= m) {
+          await this.gpu.device.queue.onSubmittedWorkDone();
+        }
+      }
+
       flowMap.dye.swap();
-
-      if (start + MAX_BATCH_DROPS >= drops.length) {
-        flowMap.syncDyeInitFromRead(encoder);
-        flowMap.encodeRefreshInkStats(encoder, cfg);
+      if (isLastBatch) {
+        const postEnc = this.gpu.device.createCommandEncoder({ label: 'drops:analytic-post' });
+        flowMap.syncDyeInitFromRead(postEnc);
+        flowMap.encodeRefreshInkStats(postEnc, cfg);
+        this.gpu.device.queue.submit([postEnc.finish()]);
       }
-      this.gpu.device.queue.submit([encoder.finish()]);
     }
   }
 

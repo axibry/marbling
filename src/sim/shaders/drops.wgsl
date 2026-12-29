@@ -6,6 +6,8 @@
 
 const PI: f32 = 3.14159265359;
 const TWO_PI: f32 = 6.28318530718;
+const E_2PI: f32 = 0.0018674427317079888;   // exp(-2 * pi)
+const E_4PI: f32 = 3.487342356229622e-6;    // exp(-4 * pi)
 const C1: f32 = 0.5235987756;   // pi / 6
 const C3: f32 = 0.3445141853;   // pi^3 / 90
 const C5: f32 = 0.3238303543;   // pi^5 / 945
@@ -28,7 +30,7 @@ struct AnalyticBatchParams {
   bcX: u32,
   bcY: u32,
   count: u32,
-  pad0: u32,
+  rowOffset: u32,
   pad1: u32,
   pad2: u32,
   drops: array<DropItem, 64>,
@@ -271,28 +273,19 @@ fn sample_ink_catmull(
 
 // ---------- Analytic Jaffer finite-tray source potentials ----------
 
-fn periodic_row_source_vel(dx: f32, dy: f32) -> vec2<f32> {
-  let t = TWO_PI * dy;
-  let s = TWO_PI * dx;
-  let at = abs(t);
-  let e1 = exp(-at);
-  let oneMinusE1 = select(
-    1.0 - e1,
-    at * (1.0 - at * (0.5 - at * (0.16666667 - at * 0.04166667))),
-    at < 0.05,
-  );
-  let sh = sin(0.5 * s);
-  let denom = max(oneMinusE1 * oneMinusE1 + 4.0 * e1 * sh * sh, 1e-12);
-  let sgn = select(1.0, -1.0, t < 0.0);
-  return vec2<f32>(
-    (e1 * sin(s)) / denom,
-    0.5 * sgn * (oneMinusE1 * (1.0 + e1)) / denom,
-  );
-}
-
-fn periodic_row_source_rem(dx: f32, dy: f32) -> vec2<f32> {
+// Evaluates the k = 0 periodic source row using precomputed trig/exp values:
+// sinS = sin(2*pi*dx), sh2_4 = 4*sin^2(pi*dx), ep = exp(2*pi*dy), em = exp(-2*pi*dy).
+fn periodic_row_k0(
+  dx: f32,
+  dy: f32,
+  sinS: f32,
+  sh2_4: f32,
+  ep: f32,
+  em: f32,
+  subtractSingular: bool,
+) -> vec2<f32> {
   let r2 = dx * dx + dy * dy;
-  if (r2 < 0.01) {
+  if (subtractSingular && r2 < 0.01) {
     let dx2 = dx * dx;
     let dy2 = dy * dy;
     let z2r = dx2 - dy2;
@@ -306,25 +299,58 @@ fn periodic_row_source_rem(dx: f32, dy: f32) -> vec2<f32> {
       C1 * dy + C3 * z3i + C5 * z5i,
     );
   }
-  let row0 = periodic_row_source_vel(dx, dy);
-  let inv = 1.0 / (TWO_PI * r2);
-  return vec2<f32>(row0.x - dx * inv, row0.y - dy * inv);
-}
-
-fn periodic_row_eval(dx: f32, dy: f32, subtractSingular: bool) -> vec2<f32> {
+  let t = TWO_PI * dy;
+  let at = abs(t);
+  let e1 = select(em, ep, t < 0.0);
+  let oneMinusE1 = select(
+    1.0 - e1,
+    at * (1.0 - at * (0.5 - at * (0.16666667 - at * 0.04166667))),
+    at < 0.05,
+  );
+  let denom = max(oneMinusE1 * oneMinusE1 + e1 * sh2_4, 1e-12);
+  let sgn = select(1.0, -1.0, t < 0.0);
+  var res = vec2<f32>(
+    (e1 * sinS) / denom,
+    0.5 * sgn * (oneMinusE1 * (1.0 + e1)) / denom,
+  );
   if (subtractSingular) {
-    return periodic_row_source_rem(dx, dy);
+    let inv = 1.0 / (TWO_PI * r2);
+    res -= vec2<f32>(dx * inv, dy * inv);
   }
-  return periodic_row_source_vel(dx, dy);
+  return res;
 }
 
-fn periodic_source_eval(dxIn: f32, dyIn: f32, subtractSingular: bool) -> vec2<f32> {
-  let dx = shortest_delta(dxIn, true);
-  let dy = shortest_delta(dyIn, true);
-  var vel = vec2<f32>(0.0);
-  for (var k = -2; k <= 2; k++) {
-    vel += periodic_row_eval(dx, dy - f32(k), subtractSingular && k == 0);
-  }
+// Evaluates unit-torus source potential for dx, dy in [-0.5, 0.5] using precomputed trig/exp
+// values (zero transcendentals inside; cancellation-free k = +-1 and k = +-2 pairs).
+fn periodic_source_precomp(
+  dx: f32,
+  dy: f32,
+  sinS: f32,
+  cosS: f32,
+  sh2_4: f32,
+  ep: f32,
+  em: f32,
+  subtractSingular: bool,
+) -> vec2<f32> {
+  var vel = periodic_row_k0(dx, dy, sinS, sh2_4, ep, em, subtractSingular);
+
+  // Exact k = -1 (sgn = +1) and k = +1 (sgn = -1) rows with +-0.5 analytically canceled:
+  // 0.5*(1 - e^2)/denom - 0.5 = e*(cos(2*pi*dx) - e)/denom
+  let eM1 = E_2PI * em;
+  let eP1 = E_2PI * ep;
+  let omM1 = 1.0 - eM1;
+  let omP1 = 1.0 - eP1;
+  let invDM1 = 1.0 / (omM1 * omM1 + eM1 * sh2_4);
+  let invDP1 = 1.0 / (omP1 * omP1 + eP1 * sh2_4);
+  vel.x += sinS * (eM1 * invDM1 + eP1 * invDP1);
+  vel.y += eM1 * (cosS - eM1) * invDM1 - eP1 * (cosS - eP1) * invDP1;
+
+  // k = -2, +2 rows (e <= 8.1e-5, O(e^2) <= 1.3e-8 < f32 eps)
+  let eM2 = E_4PI * em;
+  let eP2 = E_4PI * ep;
+  vel.x += sinS * (eM2 + eP2);
+  vel.y += cosS * (eM2 - eP2);
+
   return vec2<f32>(vel.x, vel.y - dy);
 }
 
@@ -332,18 +358,49 @@ fn finite_tray_source_rem(p: vec2<f32>, c: vec2<f32>, bcX: u32, bcY: u32) -> vec
   let perX = bcX == 0u;
   let perY = bcY == 0u;
   if (perX && perY) {
-    return periodic_source_eval(p.x - c.x, p.y - c.y, true);
+    let dx = shortest_delta(p.x - c.x, true);
+    let dy = shortest_delta(p.y - c.y, true);
+    let sh = sin(PI * dx);
+    let ch = cos(PI * dx);
+    let sinS = 2.0 * sh * ch;
+    let sh2_4 = 4.0 * sh * sh;
+    let cosS = 1.0 - 0.5 * sh2_4;
+    let ep = exp(TWO_PI * dy);
+    let em = 1.0 / ep;
+    return periodic_source_precomp(dx, dy, sinS, cosS, sh2_4, ep, em, true);
   }
   if (!perX && !perY) {
-    var sum = vec2<f32>(0.0);
-    for (var img = 0u; img < 4u; img++) {
-      let sx = select(p.x - c.x, p.x + c.x, (img & 1u) != 0u);
-      let sy = select(p.y - c.y, p.y + c.y, (img & 2u) != 0u);
-      sum += periodic_source_eval(0.5 * sx, 0.5 * sy, img == 0u);
-    }
+    // 4-fold mirror images share only 2 unique dx values and 2 unique dy values:
+    // 2 exp() + 2 sin/cos instead of 20 exp() + 40 sin()!
+    let dx0 = shortest_delta(0.5 * (p.x - c.x), true);
+    let dx1 = shortest_delta(0.5 * (p.x + c.x), true);
+    let dy0 = shortest_delta(0.5 * (p.y - c.y), true);
+    let dy1 = shortest_delta(0.5 * (p.y + c.y), true);
+
+    let sh0 = sin(PI * dx0);
+    let ch0 = cos(PI * dx0);
+    let sinS0 = 2.0 * sh0 * ch0;
+    let sh2_4_0 = 4.0 * sh0 * sh0;
+    let cosS0 = 1.0 - 0.5 * sh2_4_0;
+
+    let sh1 = sin(PI * dx1);
+    let ch1 = cos(PI * dx1);
+    let sinS1 = 2.0 * sh1 * ch1;
+    let sh2_4_1 = 4.0 * sh1 * sh1;
+    let cosS1 = 1.0 - 0.5 * sh2_4_1;
+
+    let ep0 = exp(TWO_PI * dy0);
+    let em0 = 1.0 / ep0;
+    let ep1 = exp(TWO_PI * dy1);
+    let em1 = 1.0 / ep1;
+
+    var sum = periodic_source_precomp(dx0, dy0, sinS0, cosS0, sh2_4_0, ep0, em0, true);
+    sum += periodic_source_precomp(dx1, dy0, sinS1, cosS1, sh2_4_1, ep0, em0, false);
+    sum += periodic_source_precomp(dx0, dy1, sinS0, cosS0, sh2_4_0, ep1, em1, false);
+    sum += periodic_source_precomp(dx1, dy1, sinS1, cosS1, sh2_4_1, ep1, em1, false);
     return 0.5 * sum;
   }
-  // Mixed periodic / walled channel: handle both orientations with one single loop
+  // Mixed periodic / walled channel: handle both orientations with shared trig & exp
   let swapAxes = !perX && perY;
   let a = select(p.x, p.y, swapAxes);
   let ca = select(c.x, c.y, swapAxes);
@@ -352,11 +409,40 @@ fn finite_tray_source_rem(p: vec2<f32>, c: vec2<f32>, bcX: u32, bcY: u32) -> vec
   let da = shortest_delta(a - ca, true);
   let db1 = shortest_delta(0.5 * (b - cb), true) * 2.0;
   let db2 = shortest_delta(0.5 * (b + cb), true) * 2.0;
-  var vel = vec2<f32>(0.0);
-  for (var k = -2; k <= 2; k++) {
-    vel += periodic_row_eval(da, db1 - 2.0 * f32(k), k == 0);
-    vel += periodic_row_eval(da, db2 - 2.0 * f32(k), false);
-  }
+
+  let sh = sin(PI * da);
+  let ch = cos(PI * da);
+  let sinS = 2.0 * sh * ch;
+  let sh2_4 = 4.0 * sh * sh;
+  let cosS = 1.0 - 0.5 * sh2_4;
+
+  let ep1 = exp(TWO_PI * db1);
+  let em1 = 1.0 / ep1;
+  let ep2 = exp(TWO_PI * db2);
+  let em2 = 1.0 / ep2;
+
+  var vel = periodic_row_k0(da, db1, sinS, sh2_4, ep1, em1, true);
+  vel += periodic_row_k0(da, db2, sinS, sh2_4, ep2, em2, false);
+
+  // Period-2 mirror rows k = +-1 (|db +- 2| >= 1 -> e <= exp(-2*pi) = 0.00187; k = +-2 is < 1e-8)
+  let eM1a = E_4PI * em1;
+  let eP1a = E_4PI * ep1;
+  let omM1a = 1.0 - eM1a;
+  let omP1a = 1.0 - eP1a;
+  let invDM1a = 1.0 / (omM1a * omM1a + eM1a * sh2_4);
+  let invDP1a = 1.0 / (omP1a * omP1a + eP1a * sh2_4);
+  vel.x += sinS * (eM1a * invDM1a + eP1a * invDP1a);
+  vel.y += eM1a * (cosS - eM1a) * invDM1a - eP1a * (cosS - eP1a) * invDP1a;
+
+  let eM1b = E_4PI * em2;
+  let eP1b = E_4PI * ep2;
+  let omM1b = 1.0 - eM1b;
+  let omP1b = 1.0 - eP1b;
+  let invDM1b = 1.0 / (omM1b * omM1b + eM1b * sh2_4);
+  let invDP1b = 1.0 / (omP1b * omP1b + eP1b * sh2_4);
+  vel.x += sinS * (eM1b * invDM1b + eP1b * invDP1b);
+  vel.y += eM1b * (cosS - eM1b) * invDM1b - eP1b * (cosS - eP1b) * invDP1b;
+
   let res = vec2<f32>(vel.x, vel.y - 0.5 * (db1 + db2));
   return select(res, vec2<f32>(res.y, res.x), swapAxes);
 }
@@ -386,7 +472,8 @@ fn step_reg_rk2(pIn: vec2<f32>, c: vec2<f32>, dt: f32, bcX: u32, bcY: u32) -> ve
   return clamp_or_wrap(pIn - dt * v, perX, perY);
 }
 
-// Kernel 1: Batched analytic Jaffer drops (up to 64 drops in ONE zero-blur shader pass!).
+// Kernel 1: Batched analytic Jaffer drops (up to 64 drops in ONE zero-blur shader pass, optionally
+// row-banded via batchParams.rowOffset so high-res Vulkan dispatches stay far below GPU TDR limits).
 // Composes backward Strang-split finite-tray pullbacks newest -> oldest with subpixel edge AA
 // and exact volume-conserving Jacobian thickness scaling (1 / (1 - A_k)).
 // Bindings: 0 (batchParams), 1 (ink_in), 2 (ink_out), 3 (solid) (3 storage buffers)
@@ -394,7 +481,7 @@ fn step_reg_rk2(pIn: vec2<f32>, c: vec2<f32>, dt: f32, bcX: u32, bcY: u32) -> ve
 fn apply_analytic_drops(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = batchParams.inkRes;
   let i = gid.x;
-  let j = gid.y;
+  let j = gid.y + batchParams.rowOffset;
   if (i >= m || j >= m) { return; }
 
   let cid = idx_cell(i, j, m);
