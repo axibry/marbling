@@ -21,6 +21,7 @@ import {
   normalizeScrubHeadIndex,
   toggleTimelineRange,
   type TimelineSnapshot,
+  type TimelineUiSnapshot,
 } from './timeline';
 import { buildWorkflowRecipe, sanitizeWorkflowOverrides } from './workflows';
 import {
@@ -70,6 +71,7 @@ import {
   NO_EXPLICIT_TURBULENCE,
   RECIPE_STATE_KEYS,
   RecipeLog,
+  TOOL_ONLY_CONFIG_KEYS,
   nextExplicitBuoyancy,
   nextExplicitPalette,
   nextExplicitTurbulence,
@@ -174,7 +176,10 @@ export class SimulationEngine {
   private configListeners = new Set<(cfg: SimConfig) => void>();
   private noticeListeners = new Set<(message: string) => void>();
   private undoListeners = new Set<() => void>();
-  private timelineListeners = new Set<() => void>();
+  private timelineListeners = new Set<(hint?: 'step-tick' | 'full') => void>();
+  private nextStrokeId = 1;
+  private nextScrubBatchSeq = 1;
+  private activeScrubBatchId = 0;
 
   private exclusiveChain: Promise<void> = Promise.resolve();
   private busyCount = 0;
@@ -515,9 +520,10 @@ export class SimulationEngine {
                 type: 'set-obstacles',
                 obstacles: cloneObstacles(this.obstacles),
               };
+              this.activeScrubBatchId = 0;
               this.truncateTimelineToHeadIfScrubbed();
               if (this.dragObstacleActive) {
-                this.recipeLog.replaceOrPushDragObstacles(logOp);
+                this.recipeLog.replaceOrPushDragObstacles(logOp, !this.isTrailingOpMuted());
               } else {
                 this.recipeLog.push(logOp);
                 this.dragObstacleActive = true;
@@ -769,16 +775,35 @@ export class SimulationEngine {
   }
 
   /** Subscribes to non-destructive timeline recipe/mute/scrub updates. */
-  onTimelineChange(listener: () => void): () => void {
+  onTimelineChange(listener: (hint?: 'step-tick' | 'full') => void): () => void {
     this.timelineListeners.add(listener);
     return () => this.timelineListeners.delete(listener);
   }
 
-  private emitTimelineChange(): void {
+  private emitTimelineChange(hint: 'step-tick' | 'full' = 'full'): void {
     if (this.suppressConfigEmit) return;
     for (const listener of this.timelineListeners) {
-      listener();
+      listener(hint);
     }
+  }
+
+  allocateStrokeId(): number {
+    return this.nextStrokeId++;
+  }
+
+  private bumpStrokeIdAbove(ops: readonly RecipeOp[]): void {
+    for (const op of ops) {
+      if (op.type === 'stir' || op.type === 'velocity-brush' || op.type === 'splat-dye') {
+        if (op.strokeId !== undefined && op.strokeId >= this.nextStrokeId) {
+          this.nextStrokeId = op.strokeId + 1;
+        }
+      }
+    }
+  }
+
+  private isTrailingOpMuted(): boolean {
+    const len = this.recipeLog.length;
+    return len > 0 && this.timelineDisabledIndices.has(len - 1);
   }
 
   private clearTimelinePlaybackState(): void {
@@ -790,11 +815,37 @@ export class SimulationEngine {
     if (this.timelineHeadIndex === null) return;
     const ops = this.recipeLog.export();
     const keepCount = Math.max(0, Math.min(ops.length, this.timelineHeadIndex + 1));
+    const removed = ops.length - keepCount;
     this.recipeLog.replace(ops.slice(0, keepCount));
     for (const idx of [...this.timelineDisabledIndices]) {
       if (idx >= keepCount) this.timelineDisabledIndices.delete(idx);
     }
     this.timelineHeadIndex = null;
+    if (removed > 0) {
+      this.emitNotice(
+        `Discarded ${removed} future timeline ${removed === 1 ? 'op' : 'ops'} after editing from scrubbed point.`,
+      );
+    }
+  }
+
+  getTrailingStepTick(): { index: number; count: number; dt: number | undefined } | null {
+    if (this.timelineHeadIndex !== null || this.isTrailingOpMuted()) return null;
+    return this.recipeLog.peekTrailingStepInfo();
+  }
+
+  getTimelineUiSnapshot(): TimelineUiSnapshot {
+    const ops = this.recipeLog.peekOps();
+    const disabledSorted = [...this.timelineDisabledIndices].sort((a, b) => a - b);
+    const rows = buildTimelineRows(ops, this.timelineDisabledIndices, this.timelineHeadIndex, {
+      stripVectors: true,
+    });
+    return {
+      rows,
+      disabledIndices: disabledSorted,
+      headIndex: this.timelineHeadIndex,
+      lockedPrefixLength: computeLockedPrefixLength(ops),
+      opCount: ops.length,
+    };
   }
 
   getTimeline(): TimelineSnapshot {
@@ -918,6 +969,7 @@ export class SimulationEngine {
     if (!this.paused) {
       this.paused = true;
       this.diagnosticsVersion++;
+      this.emitTimelineChange('full');
     }
   }
 
@@ -946,6 +998,7 @@ export class SimulationEngine {
     this.curlNoiseSeedCounter = 0;
     this.resetDragObstacleBurst();
     this.truncateTimelineToHeadIfScrubbed();
+    this.activeScrubBatchId = 0;
     this.recipeLog.push({ type: 'config', patch: { seed: this.config.seed } });
     this.emitTimelineChange();
     this.emitConfig();
@@ -1218,13 +1271,14 @@ export class SimulationEngine {
           }
         }
 
-        // Restore only config fields owned by this snapshot's scope (plus workflow override keys and BCs if needed for obstacle validity)
+        // Restore only config fields owned by this snapshot's scope (plus workflow override keys, postActionConfig for timeline scope, and BCs if needed for obstacle validity)
         applyScopedUndoConfig(
           this.config,
           restored.config,
           restored.scope,
           forceRestoreBcs,
           restored.extraUndoKeys,
+          restored.postActionConfig,
         );
         const bcDiffersFromSnap =
           this.config.bcX !== restored.config.bcX || this.config.bcY !== restored.config.bcY;
@@ -1258,7 +1312,9 @@ export class SimulationEngine {
         this.simTime = restored.simTime;
         this.timelineDisabledIndices = new Set(restored.timelineDisabledIndices ?? []);
         this.timelineHeadIndex = restored.timelineHeadIndex ?? null;
+        this.activeScrubBatchId = 0;
         this.recipeLog.replace(restored.recipeOps);
+        this.bumpStrokeIdAbove(restored.recipeOps);
         const keptPatch = diffUndoKeptRecipeConfig(restored.config, this.config);
         if (Object.keys(keptPatch).length > 0) {
           if (this.timelineHeadIndex !== null) {
@@ -1339,17 +1395,121 @@ export class SimulationEngine {
     );
   }
 
+  private async yieldToEventLoop(): Promise<void> {
+    if (typeof MessageChannel === 'function') {
+      await new Promise<void>((resolve) => {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          ch.port1.close();
+          ch.port2.close();
+          resolve();
+        };
+        ch.port2.postMessage(null);
+      });
+      return;
+    }
+    await Promise.resolve();
+  }
+
+  private async executeReplayOpsUnlocked(
+    ops: readonly RecipeOp[],
+    opts: {
+      signal?: AbortSignal;
+      abortMessage: string;
+      onProgress?: (done: number, total: number) => void;
+    },
+  ): Promise<void> {
+    const REPLAY_STEP_CHUNK = 8;
+    let totalUnits = 0;
+    for (const op of ops) {
+      totalUnits +=
+        op.type === 'step' ? Math.max(1, Math.ceil(Math.floor(op.count) / REPLAY_STEP_CHUNK)) : 1;
+    }
+    let doneUnits = 0;
+    let explicitBuoyancy = false;
+    let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
+    let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
+
+    for (let i = 0; i < ops.length; i++) {
+      if (opts.signal?.aborted) {
+        throw new Error(opts.abortMessage);
+      }
+      const op = ops[i];
+      const nextOp = ops[i + 1];
+      if (op.type === 'step') {
+        let remaining = Math.floor(op.count);
+        if (remaining <= 0) {
+          doneUnits++;
+          opts.onProgress?.(doneUnits, totalUnits);
+        } else {
+          while (remaining > 0) {
+            if (opts.signal?.aborted) {
+              throw new Error(opts.abortMessage);
+            }
+            const chunk = Math.min(remaining, REPLAY_STEP_CHUNK);
+            await this.applyOpUnlocked(
+              { type: 'step', count: chunk, ...(op.dt !== undefined ? { dt: op.dt } : {}) },
+              false,
+              false,
+              NO_EXPLICIT_PALETTE,
+              false,
+              NO_EXPLICIT_TURBULENCE,
+              false,
+              true,
+            );
+            remaining -= chunk;
+            doneUnits++;
+            opts.onProgress?.(doneUnits, totalUnits);
+            if (opts.signal) {
+              await this.yieldToEventLoop();
+            }
+          }
+        }
+      } else {
+        const skipPresetReload =
+          op.type === 'config' && (nextOp?.type === 'preset' || nextOp?.type === 'workflow');
+        const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
+        const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
+        const preserveTurbulence =
+          op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
+        await this.applyOpUnlocked(
+          op,
+          false,
+          preserveBuoyancy,
+          preservePalette,
+          false,
+          preserveTurbulence,
+          skipPresetReload,
+          true,
+        );
+        doneUnits++;
+        opts.onProgress?.(doneUnits, totalUnits);
+        if (opts.signal) {
+          await this.yieldToEventLoop();
+        }
+      }
+      explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
+      explicitPalette = nextExplicitPalette(explicitPalette, op);
+      explicitTurbulence = nextExplicitTurbulence(explicitTurbulence, op);
+    }
+  }
+
   /**
    * Replays `nextOps` filtered by `nextDisabled` and `nextHead` atomically, backing up live GPU
-   * state (`dye`, `u`, `v`, `p`, `mapStats`) so failures roll back cleanly and successful edits push
-   * a single `'timeline'` undo snapshot.
+   * state (`dye`, `u`, `v`, `p`, `mapStats`) so failures/cancellations roll back cleanly and
+   * successful edits push (or coalesce, for scrubs) a `'timeline'` undo snapshot.
    */
   private async replayTimelineUnlocked(
     nextOps: readonly RecipeOp[],
     nextDisabled: ReadonlySet<number>,
     nextHead: number | null,
     pushUndo = true,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+    scrubMeta?: { isScrub: boolean; coalescingScrub: boolean },
   ): Promise<void> {
+    if (opts?.signal?.aborted) {
+      throw new Error('Timeline replay cancelled.');
+    }
     const activeOps = buildActivePlaybackRecipe(nextOps, nextDisabled, nextHead);
     for (const op of activeOps) {
       validateRecipeOp(op);
@@ -1425,42 +1585,37 @@ export class SimulationEngine {
         this.simTime = 0;
         this.uiPreviewInkVolume = 0;
       }
-      let explicitBuoyancy = false;
-      let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
-      let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
-      for (let i = 0; i < activeOps.length; i++) {
-        const op = activeOps[i];
-        const nextOp = activeOps[i + 1];
-        const skipPresetReload =
-          op.type === 'config' && (nextOp?.type === 'preset' || nextOp?.type === 'workflow');
-        const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
-        const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
-        const preserveTurbulence =
-          op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
-        await this.applyOpUnlocked(
-          op,
-          false,
-          preserveBuoyancy,
-          preservePalette,
-          false,
-          preserveTurbulence,
-          skipPresetReload,
-          true,
-        );
-        explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
-        explicitPalette = nextExplicitPalette(explicitPalette, op);
-        explicitTurbulence = nextExplicitTurbulence(explicitTurbulence, op);
-      }
 
+      await this.executeReplayOpsUnlocked(activeOps, {
+        signal: opts?.signal,
+        abortMessage: 'Timeline replay cancelled.',
+        onProgress: opts?.onProgress,
+      });
+
+      const postActionConfig = extractUndoConfigSnapshot(this.config);
       if (this.grid.n !== backupN || this.flowMap.inkRes !== backupM) {
         this.undoHistory.resetDimensions(this.grid.n, this.flowMap.inkRes);
+        this.activeScrubBatchId = 0;
+      } else if (scrubMeta?.coalescingScrub) {
+        const topHead = this.undoHistory.peekTopMeta()?.timelineHeadIndex ?? null;
+        if (nextHead === topHead) {
+          this.undoHistory.discardTop();
+          this.activeScrubBatchId = 0;
+        } else {
+          this.undoHistory.updateTopPostActionConfig(postActionConfig);
+        }
       } else if (pushUndo) {
+        const isScrub = Boolean(scrubMeta?.isScrub);
+        const scrubBatchId = isScrub ? this.nextScrubBatchSeq++ : 0;
+        this.activeScrubBatchId = scrubBatchId;
         const snapEnc = this.gpu.device.createCommandEncoder({
           label: 'history:push-timeline-snapshot',
         });
         this.undoHistory.pushSnapshot(snapEnc, backupDye, backupU, backupV, {
           scope: 'timeline',
           config: extractUndoConfigSnapshot(backupConfig),
+          postActionConfig,
+          ...(isScrub ? { isScrub: true, scrubBatchId } : {}),
           obstacles: backupObstacles,
           stepCount: backupStepCount,
           simTime: backupSimTime,
@@ -1480,6 +1635,7 @@ export class SimulationEngine {
       backupSynced = true;
 
       this.recipeLog.replace(nextOps);
+      this.bumpStrokeIdAbove(nextOps);
       this.timelineDisabledIndices = new Set(nextDisabled);
       this.timelineHeadIndex = nextHead;
 
@@ -1572,6 +1728,7 @@ export class SimulationEngine {
     endIndex: number,
     fieldKey: string,
     value: string | number | boolean,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
   ): Promise<void> {
     return this.runExclusive(async () => {
       const nextOps = applyTimelineRowEdit(
@@ -1581,11 +1738,13 @@ export class SimulationEngine {
         fieldKey,
         value,
       );
+      this.activeScrubBatchId = 0;
       await this.replayTimelineUnlocked(
         nextOps,
         this.timelineDisabledIndices,
         this.timelineHeadIndex,
         true,
+        opts,
       );
     });
   }
@@ -1595,6 +1754,7 @@ export class SimulationEngine {
     startIndex: number,
     endIndex: number,
     enabled?: boolean,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
   ): Promise<void> {
     return this.runExclusive(async () => {
       const ops = this.recipeLog.export();
@@ -1605,12 +1765,17 @@ export class SimulationEngine {
         endIndex,
         enabled,
       );
-      await this.replayTimelineUnlocked(ops, nextDisabled, this.timelineHeadIndex, true);
+      this.activeScrubBatchId = 0;
+      await this.replayTimelineUnlocked(ops, nextDisabled, this.timelineHeadIndex, true, opts);
     });
   }
 
   /** Deletes unlocked timeline range `[startIndex..endIndex]` and replays non-destructively. */
-  async deleteTimelineOp(startIndex: number, endIndex: number): Promise<void> {
+  async deleteTimelineOp(
+    startIndex: number,
+    endIndex: number,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void> {
     return this.runExclusive(async () => {
       const res = deleteTimelineRange(
         this.recipeLog.export(),
@@ -1619,7 +1784,8 @@ export class SimulationEngine {
         startIndex,
         endIndex,
       );
-      await this.replayTimelineUnlocked(res.ops, res.disabledIndices, res.headIndex, true);
+      this.activeScrubBatchId = 0;
+      await this.replayTimelineUnlocked(res.ops, res.disabledIndices, res.headIndex, true, opts);
     });
   }
 
@@ -1628,6 +1794,7 @@ export class SimulationEngine {
     fromStart: number,
     fromEnd: number,
     insertBeforeIndex: number,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
   ): Promise<void> {
     return this.runExclusive(async () => {
       const res = moveTimelineRow(
@@ -1638,20 +1805,45 @@ export class SimulationEngine {
         fromEnd,
         insertBeforeIndex,
       );
-      await this.replayTimelineUnlocked(res.ops, res.disabledIndices, res.headIndex, true);
+      this.activeScrubBatchId = 0;
+      await this.replayTimelineUnlocked(res.ops, res.disabledIndices, res.headIndex, true, opts);
     });
   }
 
   /** Scrubs playback head to `headIndex` (snapped to row boundary; `null` returns to live tip). */
-  async scrubTimeline(headIndex: number | null): Promise<void> {
+  async scrubTimeline(
+    headIndex: number | null,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void> {
     return this.runExclusive(async () => {
       const ops = this.recipeLog.export();
       const nextHead = normalizeScrubHeadIndex(ops, headIndex);
+      if (nextHead === this.timelineHeadIndex) return;
+      const wasPaused = this.paused;
       if (nextHead !== null) {
         this.pause();
       }
-      if (nextHead === this.timelineHeadIndex) return;
-      await this.replayTimelineUnlocked(ops, this.timelineDisabledIndices, nextHead, true);
+      const top = this.undoHistory.peekTopMeta();
+      const coalescingScrub =
+        this.activeScrubBatchId > 0 &&
+        top?.scope === 'timeline' &&
+        top.isScrub === true &&
+        top.scrubBatchId === this.activeScrubBatchId;
+      try {
+        await this.replayTimelineUnlocked(
+          ops,
+          this.timelineDisabledIndices,
+          nextHead,
+          !coalescingScrub,
+          opts,
+          { isScrub: true, coalescingScrub },
+        );
+      } catch (err) {
+        if (!wasPaused) {
+          this.resume();
+        }
+        throw err;
+      }
     });
   }
 
@@ -1816,13 +2008,23 @@ export class SimulationEngine {
 
     if (record) {
       if (didResetGrid) {
+        this.activeScrubBatchId = 0;
         this.recipeLog.resetFromPreset(this.config, this.config.preset);
         this.clearTimelinePlaybackState();
         this.emitTimelineChange();
-      } else if (Object.keys(patch).some((k) => RECIPE_CONFIG_KEYS.has(k))) {
-        this.truncateTimelineToHeadIfScrubbed();
-        this.recipeLog.push({ type: 'config', patch });
-        this.emitTimelineChange();
+      } else {
+        const recipePatchKeys = Object.keys(patch).filter((k) => RECIPE_CONFIG_KEYS.has(k));
+        if (recipePatchKeys.length > 0) {
+          const isToolOnlyWhileScrubbed =
+            this.timelineHeadIndex !== null &&
+            recipePatchKeys.every((k) => TOOL_ONLY_CONFIG_KEYS.has(k));
+          if (!isToolOnlyWhileScrubbed) {
+            this.activeScrubBatchId = 0;
+            this.truncateTimelineToHeadIfScrubbed();
+            this.recipeLog.push({ type: 'config', patch });
+            this.emitTimelineChange();
+          }
+        }
       }
     }
     this.emitConfig();
@@ -2072,6 +2274,7 @@ export class SimulationEngine {
         await this.gpu.device.queue.onSubmittedWorkDone();
         if (record) {
           this.recipeLog.resetFromWorkflow(this.config, name, wfSeed, overrides);
+          this.activeScrubBatchId = 0;
           this.clearTimelinePlaybackState();
           this.emitTimelineChange();
         }
@@ -2163,6 +2366,7 @@ export class SimulationEngine {
       backupSynced = true;
       if (record) {
         this.recipeLog.resetFromWorkflow(this.config, name, wfSeed, overrides);
+        this.activeScrubBatchId = 0;
         this.clearTimelinePlaybackState();
         this.emitTimelineChange();
       }
@@ -2374,6 +2578,7 @@ export class SimulationEngine {
     this.simTime = 0;
     if (record) {
       this.recipeLog.resetFromPreset(this.config, name);
+      this.activeScrubBatchId = 0;
       this.clearTimelinePlaybackState();
       this.emitTimelineChange();
     }
@@ -2823,7 +3028,8 @@ export class SimulationEngine {
 
     if (record && steps > 0) {
       this.truncateTimelineToHeadIfScrubbed();
-      this.recipeLog.recordStep(steps, dt, this.config.dt);
+      this.activeScrubBatchId = 0;
+      this.recipeLog.recordStep(steps, dt, this.config.dt, !this.isTrailingOpMuted());
       this.emitTimelineChange();
     }
     return this.getMetricsUnlocked();
@@ -2838,9 +3044,11 @@ export class SimulationEngine {
     const encoder = this.gpu.device.createCommandEncoder({ label: `frame:${this.stepCount}` });
     this.encodeStep(encoder, dt);
     this.gpu.device.queue.submit([encoder.finish()]);
+    const wasScrubbed = this.timelineHeadIndex !== null;
     this.truncateTimelineToHeadIfScrubbed();
-    this.recipeLog.recordStep(1, dt, dt);
-    this.emitTimelineChange();
+    this.activeScrubBatchId = 0;
+    const coalesced = this.recipeLog.recordStep(1, dt, dt, !this.isTrailingOpMuted());
+    this.emitTimelineChange(!wasScrubbed && coalesced ? 'step-tick' : 'full');
   }
 
   private submitStirDispatch(op: Extract<RecipeOp, { type: 'stir' }>): void {
@@ -2974,6 +3182,7 @@ export class SimulationEngine {
     };
     if (op.x1 !== undefined) logged.x1 = op.x1;
     if (op.y1 !== undefined) logged.y1 = op.y1;
+    if (op.strokeId !== undefined) logged.strokeId = op.strokeId;
     return logged;
   }
 
@@ -3139,7 +3348,10 @@ export class SimulationEngine {
         while (i < ops.length && ops[i].type === 'stir') {
           i++;
         }
-        if (record) this.truncateTimelineToHeadIfScrubbed();
+        if (record) {
+          this.truncateTimelineToHeadIfScrubbed();
+          this.activeScrubBatchId = 0;
+        }
         for (let k = runStart; k < i; k++) {
           const cur = ops[k] as Extract<RecipeOp, { type: 'stir' }>;
           const isLast = k === i - 1;
@@ -3171,7 +3383,10 @@ export class SimulationEngine {
         while (i < ops.length && ops[i].type === 'velocity-brush') {
           i++;
         }
-        if (record) this.truncateTimelineToHeadIfScrubbed();
+        if (record) {
+          this.truncateTimelineToHeadIfScrubbed();
+          this.activeScrubBatchId = 0;
+        }
         for (let k = runStart; k < i; k++) {
           const cur = ops[k] as Extract<RecipeOp, { type: 'velocity-brush' }>;
           const isLast = k === i - 1;
@@ -3209,7 +3424,10 @@ export class SimulationEngine {
         while (i < ops.length && ops[i].type === 'splat-dye') {
           i++;
         }
-        if (record) this.truncateTimelineToHeadIfScrubbed();
+        if (record) {
+          this.truncateTimelineToHeadIfScrubbed();
+          this.activeScrubBatchId = 0;
+        }
         for (let k = runStart; k < i; k++) {
           const cur = ops[k] as Extract<RecipeOp, { type: 'splat-dye' }>;
           const logged = this.submitSplatDyeDispatch(cur, k === i - 1);
@@ -3631,6 +3849,7 @@ export class SimulationEngine {
         }
         if (record) {
           this.truncateTimelineToHeadIfScrubbed();
+          this.activeScrubBatchId = 0;
           this.recipeLog.push(op);
           this.emitTimelineChange();
         }
@@ -3726,7 +3945,8 @@ export class SimulationEngine {
 
     if (record) {
       this.truncateTimelineToHeadIfScrubbed();
-      this.recipeLog.recordAppliedOp(op, loggedOverride, this.config.dt);
+      this.activeScrubBatchId = 0;
+      this.recipeLog.recordAppliedOp(op, loggedOverride, this.config.dt, !this.isTrailingOpMuted());
       this.emitTimelineChange();
     }
     this.markStateDirty();
@@ -3875,7 +4095,8 @@ export class SimulationEngine {
       }
 
       // Recipe succeeded: reset or clear undo stack cleanly for the newly loaded recipe
-      this.clearTimelinePlaybackState();
+      this.activeScrubBatchId = 0;
+      this.bumpStrokeIdAbove(this.recipeLog.peekOps());
       if (this.grid.n !== backupN || this.flowMap.inkRes !== backupM) {
         this.undoHistory.resetDimensions(this.grid.n, this.flowMap.inkRes);
       } else {
@@ -4085,36 +4306,11 @@ export class SimulationEngine {
           validateRecipeOp(op);
         }
 
-        let explicitBuoyancy = false;
-        let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
-        let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
-        for (let i = 0; i < replayOps.length; i++) {
-          if (opts.signal?.aborted) {
-            throw new Error('Print export cancelled.');
-          }
-          const op = replayOps[i];
-          const nextOp = replayOps[i + 1];
-          const skipPresetReload =
-            op.type === 'config' && (nextOp?.type === 'preset' || nextOp?.type === 'workflow');
-          const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
-          const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
-          const preserveTurbulence =
-            op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
-          await this.applyOpUnlocked(
-            op,
-            false,
-            preserveBuoyancy,
-            preservePalette,
-            false,
-            preserveTurbulence,
-            skipPresetReload,
-            true,
-          );
-          explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
-          explicitPalette = nextExplicitPalette(explicitPalette, op);
-          explicitTurbulence = nextExplicitTurbulence(explicitTurbulence, op);
-          opts.onProgress?.('replay', i + 1, replayOps.length);
-        }
+        await this.executeReplayOpsUnlocked(replayOps, {
+          signal: opts.signal,
+          abortMessage: 'Print export cancelled.',
+          onProgress: (done, total) => opts.onProgress?.('replay', done, total),
+        });
         await this.gpu.device.queue.onSubmittedWorkDone();
 
         const rawBytes = await this.renderer.captureTiledPngBytes(

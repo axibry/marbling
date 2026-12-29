@@ -203,8 +203,8 @@ async function bootstrap(): Promise<void> {
     pane.syncUndoState();
   });
 
-  engine.onTimelineChange(() => {
-    timeline.sync();
+  engine.onTimelineChange((hint) => {
+    timeline.sync(hint);
   });
 
   attachDebugApi(engine, syncAllUi);

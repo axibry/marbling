@@ -90,6 +90,12 @@ export interface UndoMetadata {
   /** Optional per-snapshot extra config keys (e.g. workflow setup overrides outside WORKFLOW_UNDO_KEYS). */
   extraUndoKeys?: readonly (keyof UndoConfigSnapshot)[];
   config: UndoConfigSnapshot;
+  /** Config immediately after a `'timeline'` action finishes, used to preserve later setting edits on undo. */
+  postActionConfig?: UndoConfigSnapshot;
+  /** True when pushed by `scrubTimeline` so consecutive scrubs coalesce into one undo entry. */
+  isScrub?: boolean;
+  /** Batch identifier matching consecutive scrub operations. */
+  scrubBatchId?: number;
   obstacles: ParametricObstacle[];
   stepCount: number;
   simTime: number;
@@ -165,6 +171,7 @@ function pigmentsEqual(a: readonly PigmentSpec[] | undefined, b: readonly Pigmen
  * Applies only the config fields owned by `scope` (plus any per-snapshot `extraUndoKeys` such as
  * workflow setup overrides and `bcX`/`bcY` when `forceRestoreBcs` is set for obstacle topology
  * safety) from `snapCfg` onto `liveCfg`, leaving unrelated post-snapshot user edits intact.
+ * For `'timeline'` scope with `postActionCfg`, keys edited after the timeline action are kept.
  */
 export function applyScopedUndoConfig(
   liveCfg: SimConfig,
@@ -172,6 +179,7 @@ export function applyScopedUndoConfig(
   scope: UndoRestoreScope,
   forceRestoreBcs = false,
   extraUndoKeys?: readonly (keyof UndoConfigSnapshot)[],
+  postActionCfg?: UndoConfigSnapshot,
 ): void {
   const keys: readonly (keyof UndoConfigSnapshot)[] =
     scope === 'timeline'
@@ -192,6 +200,16 @@ export function applyScopedUndoConfig(
   };
 
   for (const key of keys) {
+    if (scope === 'timeline' && postActionCfg !== undefined) {
+      const postVal = postActionCfg[key];
+      if (postVal !== undefined) {
+        const unchanged =
+          key === 'pigments'
+            ? pigmentsEqual(postVal as PigmentSpec[], liveCfg.pigments)
+            : liveCfg[key] === postVal;
+        if (!unchanged) continue;
+      }
+    }
     restoreKey(key);
   }
   if (extraUndoKeys) {
@@ -262,6 +280,11 @@ function cloneUndoMetadata(meta: UndoMetadata): UndoMetadata {
     scope: meta.scope,
     ...(meta.extraUndoKeys ? { extraUndoKeys: [...meta.extraUndoKeys] } : {}),
     config: cloneUndoConfigSnapshot(meta.config),
+    ...(meta.postActionConfig !== undefined
+      ? { postActionConfig: cloneUndoConfigSnapshot(meta.postActionConfig) }
+      : {}),
+    ...(meta.isScrub !== undefined ? { isScrub: meta.isScrub } : {}),
+    ...(meta.scrubBatchId !== undefined ? { scrubBatchId: meta.scrubBatchId } : {}),
     obstacles: cloneObstacles(meta.obstacles),
     stepCount: meta.stepCount,
     simTime: meta.simTime,
@@ -319,6 +342,23 @@ export class UndoHistory {
 
   get canUndo(): boolean {
     return this.stack.length > 0;
+  }
+
+  peekTopMeta(): Readonly<UndoMetadata> | null {
+    if (this.stack.length === 0) return null;
+    return this.stack[this.stack.length - 1].meta;
+  }
+
+  updateTopPostActionConfig(cfg: UndoConfigSnapshot): void {
+    if (this.stack.length === 0) return;
+    this.stack[this.stack.length - 1].meta.postActionConfig = cloneUndoConfigSnapshot(cfg);
+  }
+
+  discardTop(): boolean {
+    const snap = this.stack.pop();
+    if (!snap) return false;
+    this.destroySnapshot(snap, false);
+    return true;
   }
 
   private destroySnapshot(snap: UndoSnapshot, sync: boolean): void {

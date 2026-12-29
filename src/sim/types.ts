@@ -353,6 +353,8 @@ export type RecipeOp =
       strength: number;
       /** When false, applies velocity impulse without running pressure projection (part of a coalesced batch). Defaults to true. */
       project?: boolean;
+      /** Optional interactive stroke ID grouping multi-batch pointer drags into one timeline row. */
+      strokeId?: number;
     }
   | {
       type: 'splat-dye';
@@ -365,6 +367,8 @@ export type RecipeOp =
       pigment?: number;
       /** Optional ink thickness to paint (defaults to 1.0). */
       thickness?: number;
+      /** Optional interactive stroke ID grouping multi-batch pointer drags into one timeline row. */
+      strokeId?: number;
     }
   | {
       type: 'drop';
@@ -426,6 +430,8 @@ export type RecipeOp =
       mode: VelocityBrushMode;
       /** When false, applies velocity brush without running pressure projection (part of a coalesced batch). Defaults to true. */
       project?: boolean;
+      /** Optional interactive stroke ID grouping multi-batch pointer drags into one timeline row. */
+      strokeId?: number;
     }
   | {
       type: 'apply-velocity-field';

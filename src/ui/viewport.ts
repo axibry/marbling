@@ -349,6 +349,7 @@ export class CanvasViewport {
   private strokeTool: ToolMode = 'stir';
   private strokePigment = 0;
   private stirUndoQueued = false;
+  private activeStrokeId = 0;
   private combTiled = false;
   private combStartU = 0;
   private combStartV = 0;
@@ -863,6 +864,10 @@ export class CanvasViewport {
       this.isDrawing = true;
       this.strokeTool = this.tool;
       this.stirUndoQueued = false;
+      this.activeStrokeId =
+        this.strokeTool === 'stir' || this.strokeTool === 'velocity' || this.strokeTool === 'dye'
+          ? this.engine.allocateStrokeId()
+          : 0;
       this.eraseMode = e.button === 2 || e.altKey;
       const prevAutoPigmentCursor = this.engine.getAutoPigmentCursor();
       if (this.strokeTool === 'dye') {
@@ -1090,6 +1095,7 @@ export class CanvasViewport {
       this.isPanning = false;
       this.isDrawing = false;
       this.stirUndoQueued = false;
+      this.activeStrokeId = 0;
       this.combPath = [];
       this.combScreenPath = [];
       if (!this.spaceHeld) {
@@ -1122,6 +1128,7 @@ export class CanvasViewport {
           y,
           radius: cfg.brushRadius,
           pigment: this.strokePigment,
+          ...(this.activeStrokeId > 0 ? { strokeId: this.activeStrokeId } : {}),
         },
       ];
     }
@@ -1170,6 +1177,7 @@ export class CanvasViewport {
           radius: cfg.brushRadius,
           strength: cfg.velocityFieldStrength,
           mode,
+          ...(this.activeStrokeId > 0 ? { strokeId: this.activeStrokeId } : {}),
         },
       ];
     }
@@ -1183,6 +1191,7 @@ export class CanvasViewport {
     cfg: ReturnType<SimulationEngine['getConfig']>,
   ): RecipeOp[] {
     const ops: RecipeOp[] = [];
+    const strokeMeta = this.activeStrokeId > 0 ? { strokeId: this.activeStrokeId } : {};
     for (const seg of segments) {
       if (tool === 'stir') {
         if (Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0) < 1e-4) continue;
@@ -1194,6 +1203,7 @@ export class CanvasViewport {
           y1: seg.y1,
           radius: cfg.brushRadius,
           strength: cfg.stirStrength,
+          ...strokeMeta,
         });
       } else if (tool === 'velocity') {
         const mode = eraseMode ? flipVelocityBrushMode(cfg.velocityBrushMode) : cfg.velocityBrushMode;
@@ -1207,6 +1217,7 @@ export class CanvasViewport {
           radius: cfg.brushRadius,
           strength: cfg.velocityFieldStrength,
           mode,
+          ...strokeMeta,
         });
       } else if (tool === 'dye') {
         ops.push({
@@ -1217,6 +1228,7 @@ export class CanvasViewport {
           y1: seg.y1,
           radius: cfg.brushRadius,
           pigment: this.strokePigment,
+          ...strokeMeta,
         });
       }
     }

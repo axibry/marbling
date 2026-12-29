@@ -690,4 +690,402 @@ describe('WebGPU Milestone 6: Creative tooling extensions suite', () => {
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  it('fixes PR #7 regressions: muted trailing step coalescing, runRecipe mutes, timeline undo config preservation, coalesced scrubs, cancellation, strokeId grouping, scrub notices, and timeline O(1) tick', async () => {
+    // C1: Muted trailing step(4) + step(6) -> 2 distinct step rows; exportRecipe keeps step(6) only
+    const c1 = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 64, numDrops: 12, bcX: 'walled', bcY: 'walled', seed: 19 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'step', count: 4 },
+      ]);
+      await m.toggleTimelineOp(2, 2, false);
+      await m.step(6);
+      const tl = m.getTimeline();
+      const exp = m.exportRecipe();
+      return {
+        stepOps: tl.ops.filter((o) => o.type === 'step').map((o) => o.count),
+        disabled: tl.disabledIndices,
+        exportedSteps: exp.filter((o) => o.type === 'step').map((o) => o.count),
+      };
+    });
+    expect(c1.stepOps).toEqual([4, 6]);
+    expect(c1.disabled).toContain(2);
+    expect(c1.exportedSteps).toEqual([6]);
+
+    // C2: runRecipe without preset/workflow preserves existing muted rows
+    const c2 = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 64, numDrops: 12, bcX: 'walled', bcY: 'walled', seed: 23 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'drop', x: 0.65, y: 0.65, radius: 0.08, pigment: 1, thickness: 0.7, mode: 'analytic' },
+      ]);
+      await m.toggleTimelineOp(2, 2, false);
+      await m.runRecipe([
+        { type: 'drop', x: 0.3, y: 0.3, radius: 0.06, pigment: 2, thickness: 0.7, mode: 'analytic' },
+      ]);
+      const tl = m.getTimeline();
+      const exportedDrops = m.exportRecipe().filter((o) => o.type === 'drop');
+      return {
+        disabled: tl.disabledIndices,
+        exportedDrops: exportedDrops.map((o) => ({ x: o.x, y: o.y })),
+      };
+    });
+    expect(c2.disabled).toContain(2);
+    expect(c2.exportedDrops).toEqual([{ x: 0.3, y: 0.3 }]);
+
+    // C3: 'timeline' undo preserves settings changed after the timeline action and re-logs them
+    const c3 = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 64,
+            numDrops: 12,
+            bcX: 'walled',
+            bcY: 'walled',
+            seed: 29,
+            viscosity: 0.0005,
+            combTines: 8,
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'drop', x: 0.5, y: 0.5, radius: 0.07, pigment: 1, thickness: 0.7, mode: 'analytic' },
+      ]);
+      await m.toggleTimelineOp(2, 2, false);
+      await m.setConfig({ viscosity: 0.003, combTines: 21 });
+      const undone = await m.undo();
+      const cfg = m.getConfig();
+      const tl = m.getTimeline();
+      const exp = m.exportRecipe();
+      const keptConfig = exp.find(
+        (o) =>
+          o.type === 'config' &&
+          o.patch.viscosity === 0.003 &&
+          o.patch.combTines === 21,
+      );
+      return {
+        undone,
+        viscosity: cfg.viscosity,
+        combTines: cfg.combTines,
+        disabled: tl.disabledIndices,
+        hasKeptConfig: Boolean(keptConfig),
+      };
+    });
+    expect(c3.undone).toBe(true);
+    expect(c3.viscosity).toBeCloseTo(0.003, 9);
+    expect(c3.combTines).toBe(21);
+    expect(c3.disabled).toEqual([]);
+    expect(c3.hasKeptConfig).toBe(true);
+
+    // C4: Consecutive scrubTimeline calls coalesce into 1 undo entry and discard when returning to Live
+    const c4 = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 64, numDrops: 8, bcX: 'walled', bcY: 'walled', seed: 31 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      await m.applyOp({ type: 'drop', x: 0.25, y: 0.25, radius: 0.05, pigment: 0, thickness: 0.6, mode: 'analytic' });
+      await m.applyOp({ type: 'drop', x: 0.75, y: 0.25, radius: 0.05, pigment: 1, thickness: 0.6, mode: 'analytic' });
+      await m.applyOp({ type: 'drop', x: 0.25, y: 0.75, radius: 0.05, pigment: 2, thickness: 0.6, mode: 'analytic' });
+      await m.applyOp({ type: 'drop', x: 0.75, y: 0.75, radius: 0.05, pigment: 3, thickness: 0.6, mode: 'analytic' });
+      const depthBefore = m.getUndoDepth();
+      let maxDepthDuringScrubs = depthBefore;
+      for (let i = 0; i < 20; i++) {
+        await m.scrubTimeline(i % 2 === 0 ? 2 : 3);
+        maxDepthDuringScrubs = Math.max(maxDepthDuringScrubs, m.getUndoDepth());
+      }
+      await m.scrubTimeline(null);
+      const depthAfterReturn = m.getUndoDepth();
+      const undoResults: boolean[] = [];
+      for (let i = 0; i < 4; i++) {
+        undoResults.push(await m.undo());
+      }
+      const remainingDrops = m.getTimeline().ops.filter((o) => o.type === 'drop').length;
+      return {
+        depthBefore,
+        maxDepthDuringScrubs,
+        depthAfterReturn,
+        undoResults,
+        remainingDrops,
+      };
+    });
+    expect(c4.depthBefore).toBe(4);
+    expect(c4.maxDepthDuringScrubs).toBeLessThanOrEqual(c4.depthBefore + 1);
+    expect(c4.depthAfterReturn).toBe(c4.depthBefore);
+    expect(c4.undoResults).toEqual([true, true, true, true]);
+    expect(c4.remainingDrops).toBe(0);
+
+    // C5 & C9: step.count bound enforcement + chunked AbortController cancellation for scrub & print export
+    const c5 = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 64, numDrops: 12, bcX: 'walled', bcY: 'walled', seed: 37 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'step', count: 24 },
+      ]);
+
+      let editErr = '';
+      try {
+        await m.editTimelineOp(2, 2, 'count', 1000);
+      } catch (err) {
+        editErr = err instanceof Error ? err.message : String(err);
+      }
+      const countAfterRejected = (m.getTimeline().ops[2] as { count: number }).count;
+
+      const liveThick = await m.readField('thickness');
+      const tlBefore = m.getTimeline();
+
+      const scrubCtrl = new AbortController();
+      let scrubProgressCalls = 0;
+      let scrubErr = '';
+      try {
+        await m.scrubTimeline(1, {
+          signal: scrubCtrl.signal,
+          onProgress: (done) => {
+            scrubProgressCalls++;
+            if (done >= 1) scrubCtrl.abort();
+          },
+        });
+      } catch (err) {
+        scrubErr = err instanceof Error ? err.message : String(err);
+      }
+      const thickAfterScrubAbort = await m.readField('thickness');
+      let maxScrubAbortDiff = 0;
+      for (let i = 0; i < liveThick.length; i++) {
+        maxScrubAbortDiff = Math.max(maxScrubAbortDiff, Math.abs(thickAfterScrubAbort[i] - liveThick[i]));
+      }
+      const headAfterScrubAbort = m.getTimeline().headIndex;
+
+      const printCtrl = new AbortController();
+      let printReplayCalls = 0;
+      let printErr = '';
+      try {
+        await m.exportPrintPNG({
+          size: 256,
+          replayInkRes: 128,
+          tileSize: 128,
+          signal: printCtrl.signal,
+          onProgress: (phase, done) => {
+            if (phase === 'replay') {
+              printReplayCalls++;
+              if (done >= 1) printCtrl.abort();
+            }
+          },
+        });
+      } catch (err) {
+        printErr = err instanceof Error ? err.message : String(err);
+      }
+      const thickAfterPrintAbort = await m.readField('thickness');
+      let maxPrintAbortDiff = 0;
+      for (let i = 0; i < liveThick.length; i++) {
+        maxPrintAbortDiff = Math.max(maxPrintAbortDiff, Math.abs(thickAfterPrintAbort[i] - liveThick[i]));
+      }
+      const tlAfterPrint = m.getTimeline();
+      return {
+        editErr,
+        countAfterRejected,
+        scrubProgressCalls,
+        scrubErr,
+        maxScrubAbortDiff,
+        headAfterScrubAbort,
+        printReplayCalls,
+        printErr,
+        maxPrintAbortDiff,
+        inkResAfterPrint: m.getConfig().inkRes,
+        timelinePreserved: JSON.stringify(tlAfterPrint.ops) === JSON.stringify(tlBefore.ops),
+      };
+    });
+    expect(c5.editErr).toMatch(/at most 500/i);
+    expect(c5.countAfterRejected).toBe(24);
+    expect(c5.scrubProgressCalls).toBeGreaterThanOrEqual(1);
+    expect(c5.scrubErr).toMatch(/cancelled/i);
+    expect(c5.maxScrubAbortDiff).toBe(0);
+    expect(c5.headAfterScrubAbort).toBeNull();
+    expect(c5.printReplayCalls).toBeGreaterThanOrEqual(1);
+    expect(c5.printErr).toMatch(/cancelled/i);
+    expect(c5.maxPrintAbortDiff).toBe(0);
+    expect(c5.inkResAfterPrint).toBe(64);
+    expect(c5.timelinePreserved).toBe(true);
+
+    // C9 UI: Export 4K–8K Print button toggles to Cancel Print Export and aborts cleanly
+    const printSizeSelect = page
+      .locator('#pane-host .tp-lblv', { hasText: 'Print Size' })
+      .locator('select');
+    const printInkSelect = page
+      .locator('#pane-host .tp-lblv', { hasText: 'Print Ink Res' })
+      .locator('select');
+    await printSizeSelect.scrollIntoViewIfNeeded();
+    await printSizeSelect.selectOption({ label: '2048px (2K)' });
+    await printInkSelect.selectOption({ label: '1024×1024' });
+    const exportBtn = page.locator('#pane-host button', { hasText: 'Export 4K–8K Print' });
+    await exportBtn.scrollIntoViewIfNeeded();
+    const thickBeforeUiExport = await page.evaluate(() => window.__marbling!.readField('thickness'));
+    await exportBtn.click();
+    const cancelBtn = page.locator('#pane-host button', { hasText: 'Cancel Print Export' });
+    await cancelBtn.waitFor({ state: 'visible' });
+    await cancelBtn.click();
+    await page.waitForFunction(() => {
+      const toast = document.getElementById('status-toast')?.textContent ?? '';
+      return toast.includes('Print export cancelled.');
+    });
+    await page.locator('#pane-host button', { hasText: 'Export 4K–8K Print' }).waitFor({ state: 'visible' });
+    const afterUiAbort = await page.evaluate(async () => ({
+      inkRes: window.__marbling!.getConfig().inkRes,
+      thick: await window.__marbling!.readField('thickness'),
+    }));
+    expect(afterUiAbort.inkRes).toBe(64);
+    let maxUiAbortDiff = 0;
+    for (let i = 0; i < thickBeforeUiExport.length; i++) {
+      maxUiAbortDiff = Math.max(maxUiAbortDiff, Math.abs(afterUiAbort.thick[i] - thickBeforeUiExport[i]));
+    }
+    expect(maxUiAbortDiff).toBe(0);
+
+    // C6: Single-row strokeId grouping across pointer drag (paused Stir + running Velocity)
+    await page.evaluate(async () => {
+      const m = window.__marbling!;
+      m.pause();
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 64,
+            numDrops: 12,
+            bcX: 'periodic',
+            bcY: 'periodic',
+            seed: 41,
+            velocityBrushMode: 'directional',
+            brushRadius: 0.1,
+            velocityFieldStrength: 1.5,
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+    });
+    const canvasBox = await page.locator('#marbling-canvas').boundingBox();
+    expect(canvasBox).not.toBeNull();
+    const bx = canvasBox!.x;
+    const by = canvasBox!.y;
+    const bw = canvasBox!.width;
+    const bh = canvasBox!.height;
+
+    await page.click('[data-tool-id="stir"]');
+    await page.mouse.move(bx + bw * 0.25, by + bh * 0.4);
+    await page.mouse.down({ button: 'left' });
+    for (let s = 1; s <= 6; s++) {
+      await page.mouse.move(bx + bw * (0.25 + s * 0.08), by + bh * 0.4);
+    }
+    await page.mouse.up({ button: 'left' });
+    const stirRows = await page.evaluate(async () => {
+      await window.__marbling!.getMetrics();
+      return window.__marbling!.getTimeline().rows.filter((r) => r.type === 'stir');
+    });
+    expect(stirRows).toHaveLength(1);
+    expect(stirRows[0].opCount).toBeGreaterThan(1);
+
+    await page.click('[data-tool-id="velocity"]');
+    await page.evaluate(() => window.__marbling!.resume());
+    await page.mouse.move(bx + bw * 0.25, by + bh * 0.65);
+    await page.mouse.down({ button: 'left' });
+    for (let s = 1; s <= 6; s++) {
+      await page.evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+      );
+      await page.mouse.move(bx + bw * (0.25 + s * 0.08), by + bh * 0.65);
+    }
+    await page.mouse.up({ button: 'left' });
+    const velRowCheck = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      m.pause();
+      await m.getMetrics();
+      const velRows = m.getTimeline().rows.filter((r) => r.type === 'velocity-brush');
+      if (velRows.length === 1) {
+        const row = velRows[0];
+        await m.toggleTimelineOp(row.startIndex, row.endIndex, false);
+        await m.toggleTimelineOp(row.startIndex, row.endIndex, true);
+      }
+      return {
+        velRowCount: velRows.length,
+        velOpCount: velRows[0]?.opCount ?? 0,
+        disabledLen: m.getTimeline().disabledIndices.length,
+      };
+    });
+    expect(velRowCheck.velRowCount).toBe(1);
+    expect(velRowCheck.velOpCount).toBeGreaterThan(1);
+    expect(velRowCheck.disabledLen).toBe(0);
+
+    // C7: Tool-only config while scrubbed preserves future rows; physics config truncates with toast notice
+    const c7 = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 64, numDrops: 12, bcX: 'walled', bcY: 'walled', seed: 43 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'drop', x: 0.5, y: 0.5, radius: 0.07, pigment: 1, thickness: 0.7, mode: 'analytic' },
+        { type: 'comb-pattern', name: 'bouquet', mode: 'analytic' },
+      ]);
+      await m.scrubTimeline(2);
+      const lenBeforeTool = m.getTimeline().ops.length;
+      await m.setConfig({ combPattern: 'truchet', combTines: 14 });
+      const headAfterTool = m.getTimeline().headIndex;
+      const lenAfterTool = m.getTimeline().ops.length;
+      await m.setConfig({ viscosity: 0.002 });
+      const headAfterPhys = m.getTimeline().headIndex;
+      const lenAfterPhys = m.getTimeline().ops.length;
+      const toast = document.getElementById('status-toast')?.textContent ?? '';
+      return { lenBeforeTool, headAfterTool, lenAfterTool, headAfterPhys, lenAfterPhys, toast };
+    });
+    expect(c7.headAfterTool).toBe(2);
+    expect(c7.lenAfterTool).toBe(c7.lenBeforeTool);
+    expect(c7.headAfterPhys).toBeNull();
+    expect(c7.lenAfterPhys).toBe(4); // config, preset, drop, config(viscosity) — comb-pattern discarded
+    expect(c7.toast).toMatch(/discarded .* future timeline/i);
+
+    // C8: Open timeline drawer with imported 32x32 velocity field updates trailing step count accurately on run + pause
+    if (await page.locator('#timeline-dock').isHidden()) {
+      await page.click('[data-tool-id="timeline"]');
+    }
+    await page.waitForFunction(() => !document.getElementById('timeline-dock')?.hidden);
+    const c8 = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 64, numDrops: 12, bcX: 'periodic', bcY: 'periodic', seed: 47 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      const vectors: number[] = [];
+      for (let j = 0; j < 32; j++) {
+        for (let i = 0; i < 32; i++) {
+          vectors.push(Math.sin((j / 32) * Math.PI * 2) * 0.4, Math.cos((i / 32) * Math.PI * 2) * 0.4);
+        }
+      }
+      await m.applyVelocityField({ width: 32, height: 32, vectors, strength: 1.0, blend: 'add' });
+      m.resume();
+      return true;
+    });
+    expect(c8).toBe(true);
+    await page.waitForFunction(() => {
+      const last = window.__marbling!.getTimeline().ops.at(-1);
+      return last?.type === 'step' && last.count >= 4;
+    });
+    const finalStepCount = await page.evaluate(() => {
+      window.__marbling!.pause();
+      const last = window.__marbling!.getTimeline().ops.at(-1);
+      return last?.type === 'step' ? last.count : 0;
+    });
+    await page.waitForFunction(
+      (expected) => {
+        const rows = document.querySelectorAll('#timeline-dock [data-timeline-row][data-timeline-type="step"]');
+        const last = rows[rows.length - 1];
+        return Boolean(last?.textContent?.includes(`${expected} steps`));
+      },
+      finalStepCount,
+    );
+    expect(await page.evaluate(() => window.__marbling!.getErrors().length)).toBe(0);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

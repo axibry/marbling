@@ -58,6 +58,15 @@ export interface TimelineSnapshot {
   lockedPrefixLength: number;
 }
 
+/** Lightweight UI projection omitting raw `ops` and heavy `apply-velocity-field` vectors. */
+export interface TimelineUiSnapshot {
+  rows: TimelineRow[];
+  disabledIndices: number[];
+  headIndex: number | null;
+  lockedPrefixLength: number;
+  opCount: number;
+}
+
 const PIGMENT_OPTIONS: readonly TimelineFieldOption[] = [
   { label: 'Clear (Ox-gall)', value: -1 },
   ...Array.from({ length: 8 }, (_, i) => ({ label: `Pigment ${i + 1}`, value: i })),
@@ -186,8 +195,8 @@ function describeOp(op: RecipeOp, opCount: number): { label: string; summary: st
       };
     case 'splat-dye':
       return {
-        label: `Dye${op.pigment !== undefined ? ` P${op.pigment + 1}` : ''}`,
-        summary: `(${fmt(op.x)}, ${fmt(op.y)}) r=${fmt(op.radius, 3)}`,
+        label: `Dye${op.pigment !== undefined ? ` P${op.pigment + 1}` : ''}${segTag}`,
+        summary: opCount > 1 ? `r=${fmt(op.radius, 3)}` : `(${fmt(op.x)}, ${fmt(op.y)}) r=${fmt(op.radius, 3)}`,
       };
     case 'set-palette':
       return {
@@ -211,12 +220,36 @@ function describeOp(op: RecipeOp, opCount: number): { label: string; summary: st
     case 'step':
       return {
         label: 'Simulate',
-        summary: `${op.count} step${op.count === 1 ? '' : 's'}`,
+        summary: formatStepSummary(op.count, op.dt),
       };
   }
 }
 
-function buildFieldSchemas(op: RecipeOp): TimelineFieldSchema[] {
+/** Shared summary formatter so the timeline drawer's O(1) trailing step fast path matches full renders. */
+export function formatStepSummary(count: number, _dt?: number): string {
+  return `${count} step${count === 1 ? '' : 's'}`;
+}
+
+function isStrokeOp(
+  op: RecipeOp,
+): op is Extract<RecipeOp, { type: 'stir' | 'velocity-brush' | 'splat-dye' }> {
+  return op.type === 'stir' || op.type === 'velocity-brush' || op.type === 'splat-dye';
+}
+
+function cloneRepresentativeOp(op: RecipeOp, stripVectors: boolean): RecipeOp {
+  if (stripVectors && op.type === 'apply-velocity-field') {
+    return {
+      type: 'apply-velocity-field',
+      field: {
+        ...op.field,
+        vectors: [],
+      },
+    };
+  }
+  return structuredClone(op);
+}
+
+function buildFieldSchemas(op: RecipeOp, opCount = 1): TimelineFieldSchema[] {
   switch (op.type) {
     case 'drop':
       return [
@@ -282,14 +315,21 @@ function buildFieldSchemas(op: RecipeOp): TimelineFieldSchema[] {
         { key: 'strength', label: 'Strength', type: 'number', min: 0.05, max: 6, step: 0.05, value: op.field.strength ?? 1.0 },
         { key: 'blend', label: 'Blend', type: 'select', options: VEL_BLEND_OPTIONS, value: op.field.blend ?? 'add' },
       ];
-    case 'splat-dye':
+    case 'splat-dye': {
+      const coords: TimelineFieldSchema[] =
+        opCount > 1
+          ? []
+          : [
+              { key: 'x', label: 'X', type: 'number', min: 0, max: 1, step: 0.01, value: op.x },
+              { key: 'y', label: 'Y', type: 'number', min: 0, max: 1, step: 0.01, value: op.y },
+            ];
       return [
-        { key: 'x', label: 'X', type: 'number', min: 0, max: 1, step: 0.01, value: op.x },
-        { key: 'y', label: 'Y', type: 'number', min: 0, max: 1, step: 0.01, value: op.y },
+        ...coords,
         { key: 'radius', label: 'Radius', type: 'number', min: 0.005, max: 0.3, step: 0.005, value: op.radius },
         { key: 'pigment', label: 'Pigment', type: 'select', options: PIGMENT_ONLY_OPTIONS, value: op.pigment ?? 0 },
         { key: 'thickness', label: 'Thickness', type: 'number', min: 0.05, max: 4, step: 0.05, value: op.thickness ?? 1.0 },
       ];
+    }
     case 'step':
       return [
         { key: 'count', label: 'Steps', type: 'number', min: 1, max: 500, step: 1, value: op.count },
@@ -308,15 +348,17 @@ function buildFieldSchemas(op: RecipeOp): TimelineFieldSchema[] {
 }
 
 /**
- * Projects a raw `RecipeOp[]` log into display rows, collapsing consecutive `project: false`
- * coalesced `stir` / `velocity-brush` runs into single interactive rows.
+ * Projects a raw `RecipeOp[]` log into display rows, grouping pointer strokes sharing a `strokeId`
+ * (even across interleaved `step` ops) and falling back to legacy `project: false` batch collapsing.
  */
 export function buildTimelineRows(
   ops: readonly RecipeOp[],
   disabledIndices: ReadonlySet<number> = new Set(),
   headIndex: number | null = null,
+  opts?: { stripVectors?: boolean },
 ): TimelineRow[] {
   const lockedLen = computeLockedPrefixLength(ops);
+  const stripVectors = Boolean(opts?.stripVectors);
   const rows: TimelineRow[] = [];
   let i = 0;
   while (i < ops.length) {
@@ -324,7 +366,23 @@ export function buildTimelineRows(
     const op = ops[i];
     let endIndex = i;
 
-    if ((op.type === 'stir' || op.type === 'velocity-brush') && op.project === false) {
+    if (isStrokeOp(op) && op.strokeId !== undefined) {
+      const targetId = op.strokeId;
+      let j = i + 1;
+      let lastMatch = i;
+      while (j < ops.length) {
+        const cand = ops[j];
+        if (cand.type === op.type && (cand as { strokeId?: number }).strokeId === targetId) {
+          lastMatch = j;
+          j++;
+        } else if (cand.type === 'step') {
+          j++;
+        } else {
+          break;
+        }
+      }
+      endIndex = lastMatch;
+    } else if ((op.type === 'stir' || op.type === 'velocity-brush') && op.project === false) {
       while (
         endIndex + 1 < ops.length &&
         ops[endIndex].type === op.type &&
@@ -335,12 +393,20 @@ export function buildTimelineRows(
       }
     }
 
-    const opCount = endIndex - startIndex + 1;
-    const representative = structuredClone(ops[endIndex]);
+    let opCount = 0;
+    const isGroupedStroke = isStrokeOp(op) && op.strokeId !== undefined;
+    for (let k = startIndex; k <= endIndex; k++) {
+      if (!isGroupedStroke || ops[k].type === op.type) {
+        opCount++;
+      }
+    }
+
+    const representative = cloneRepresentativeOp(ops[endIndex], stripVectors);
     const locked = startIndex < lockedLen;
     let allDisabled = !locked;
     if (!locked) {
       for (let k = startIndex; k <= endIndex; k++) {
+        if (isGroupedStroke && ops[k].type !== op.type) continue;
         if (!disabledIndices.has(k)) {
           allDisabled = false;
           break;
@@ -348,7 +414,7 @@ export function buildTimelineRows(
       }
     }
     const active = headIndex === null || endIndex <= headIndex;
-    const fields = buildFieldSchemas(representative);
+    const fields = buildFieldSchemas(representative, opCount);
     const { label, summary } = describeOp(representative, opCount);
 
     rows.push({
@@ -401,8 +467,28 @@ export function applyTimelineRowEdit(
   }
 
   const next = ops.map((op) => structuredClone(op));
+  const anchorOp = next[startIndex];
+  const isGroupedStroke = isStrokeOp(anchorOp) && anchorOp.strokeId !== undefined;
+  let opCount = 0;
+  for (let i = startIndex; i <= endIndex; i++) {
+    if (!isGroupedStroke || next[i].type === anchorOp.type) {
+      opCount++;
+    }
+  }
+  const schema = buildFieldSchemas(next[endIndex], opCount).find((f) => f.key === fieldKey);
+  if (schema?.type === 'number') {
+    const num = asFiniteNumber(value, fieldKey);
+    if (schema.min !== undefined && num < schema.min) {
+      throw new Error(`${fieldKey} must be at least ${schema.min} (got ${num}).`);
+    }
+    if (schema.max !== undefined && num > schema.max) {
+      throw new Error(`${fieldKey} must be at most ${schema.max} (got ${num}).`);
+    }
+  }
+
   for (let i = startIndex; i <= endIndex; i++) {
     const op = next[i];
+    if (isGroupedStroke && op.type === 'step') continue;
     switch (op.type) {
       case 'drop': {
         if (fieldKey === 'mode') op.mode = String(value) as typeof op.mode;
@@ -589,8 +675,11 @@ export function toggleTimelineRange(
     throw new Error('Cannot mute locked setup operation.');
   }
 
+  const anchorOp = ops[startIndex];
+  const isGroupedStroke = isStrokeOp(anchorOp) && anchorOp.strokeId !== undefined;
   let allDisabled = true;
   for (let i = startIndex; i <= endIndex; i++) {
+    if (isGroupedStroke && ops[i].type !== anchorOp.type) continue;
     if (!disabledIndices.has(i)) {
       allDisabled = false;
       break;
@@ -599,6 +688,7 @@ export function toggleTimelineRange(
   const shouldEnable = enabled !== undefined ? enabled : allDisabled;
   const next = new Set(disabledIndices);
   for (let i = startIndex; i <= endIndex; i++) {
+    if (isGroupedStroke && ops[i].type !== anchorOp.type) continue;
     if (shouldEnable) next.delete(i);
     else next.add(i);
   }
@@ -629,23 +719,28 @@ export function deleteTimelineRange(
     throw new Error('Cannot delete locked setup operation.');
   }
 
-  const removed = endIndex - startIndex + 1;
+  const anchorOp = ops[startIndex];
+  const isGroupedStroke = isStrokeOp(anchorOp) && anchorOp.strokeId !== undefined;
   const nextOps: RecipeOp[] = [];
   const nextDisabled = new Set<number>();
+  let keptUpToHead = 0;
   for (let i = 0; i < ops.length; i++) {
-    if (i >= startIndex && i <= endIndex) continue;
-    const dst = i > endIndex ? i - removed : i;
+    const inRange = i >= startIndex && i <= endIndex;
+    const shouldDelete = inRange && (!isGroupedStroke || ops[i].type === anchorOp.type);
+    if (shouldDelete) continue;
+    const dst = nextOps.length;
     nextOps.push(structuredClone(ops[i]));
     if (disabledIndices.has(i)) {
       nextDisabled.add(dst);
+    }
+    if (headIndex !== null && i <= headIndex) {
+      keptUpToHead++;
     }
   }
 
   let nextHead: number | null = headIndex;
   if (nextHead !== null) {
-    if (nextHead > endIndex) nextHead -= removed;
-    else if (nextHead >= startIndex) nextHead = startIndex - 1;
-    nextHead = normalizeScrubHeadIndex(nextOps, nextHead);
+    nextHead = normalizeScrubHeadIndex(nextOps, keptUpToHead - 1);
   }
 
   return { ops: nextOps, disabledIndices: nextDisabled, headIndex: nextHead };

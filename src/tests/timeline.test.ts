@@ -241,4 +241,67 @@ describe('Non-destructive operation timeline engine (Milestone 6)', () => {
       }
     }
   });
+
+  it('groups multi-batch pointer strokes by strokeId across interleaved steps, omits coords on multi-segment splat-dye, enforces schema max bounds, and strips vectors', () => {
+    const ops: RecipeOp[] = [
+      { type: 'config', patch: { simRes: 64, inkRes: 128 } },
+      { type: 'preset', name: 'stone' },
+      { type: 'stir', x0: 0.1, y0: 0.2, x1: 0.2, y1: 0.2, radius: 0.05, strength: 1.0, project: false, strokeId: 3 },
+      { type: 'stir', x0: 0.2, y0: 0.2, x1: 0.3, y1: 0.2, radius: 0.05, strength: 1.0, strokeId: 3 },
+      { type: 'step', count: 2, dt: 1 / 60 },
+      { type: 'stir', x0: 0.3, y0: 0.2, x1: 0.4, y1: 0.2, radius: 0.05, strength: 1.0, strokeId: 3 },
+      { type: 'splat-dye', x: 0.5, y: 0.5, radius: 0.04, pigment: 1, thickness: 1.0, strokeId: 4 },
+      { type: 'splat-dye', x: 0.5, y: 0.5, x1: 0.55, y1: 0.52, radius: 0.04, pigment: 1, thickness: 1.0, strokeId: 4 },
+      {
+        type: 'apply-velocity-field',
+        field: { width: 4, height: 4, vectors: Array(32).fill(0.25), strength: 1.0, blend: 'add' },
+      },
+      { type: 'step', count: 10, dt: 1 / 60 },
+    ];
+
+    const rows = buildTimelineRows(ops, new Set(), null, { stripVectors: true });
+    // config(0), preset(1), stir(2..5), splat-dye(6..7), apply-velocity-field(8), step(9)
+    expect(rows).toHaveLength(6);
+    const stirRow = rows[2];
+    expect(stirRow.startIndex).toBe(2);
+    expect(stirRow.endIndex).toBe(5);
+    expect(stirRow.opCount).toBe(3);
+
+    // Muting grouped stir row mutes only stir indices (2, 3, 5), keeping interleaved step (4) active
+    const muted = toggleTimelineRange(ops, new Set(), stirRow.startIndex, stirRow.endIndex);
+    expect(muted).toEqual(new Set([2, 3, 5]));
+    const activeAfterMute = buildActivePlaybackRecipe(ops, muted, null);
+    expect(activeAfterMute.some((o) => o.type === 'step' && o.count === 2)).toBe(true);
+    expect(activeAfterMute.some((o) => o.type === 'stir')).toBe(false);
+
+    // Editing grouped stir row updates only stir ops and skips interleaved step
+    const edited = applyTimelineRowEdit(ops, stirRow.startIndex, stirRow.endIndex, 'strength', 2.4);
+    expect((edited[2] as Extract<RecipeOp, { type: 'stir' }>).strength).toBe(2.4);
+    expect((edited[3] as Extract<RecipeOp, { type: 'stir' }>).strength).toBe(2.4);
+    expect((edited[4] as Extract<RecipeOp, { type: 'step' }>).count).toBe(2);
+    expect((edited[5] as Extract<RecipeOp, { type: 'stir' }>).strength).toBe(2.4);
+
+    // Multi-segment splat-dye omits x/y fields so edits never collapse all segments to one dot
+    const dyeRow = rows[3];
+    expect(dyeRow.opCount).toBe(2);
+    expect(dyeRow.fields.map((f) => f.key)).toEqual(['radius', 'pigment', 'thickness']);
+
+    // stripVectors empties heavy vector array on UI representativeOp without mutating source ops
+    const vfRow = rows[4];
+    expect((vfRow.representativeOp as Extract<RecipeOp, { type: 'apply-velocity-field' }>).field.vectors).toEqual([]);
+    expect((ops[8] as Extract<RecipeOp, { type: 'apply-velocity-field' }>).field.vectors).toHaveLength(32);
+
+    // Deleting grouped stir row (2..5) removes only stir ops (2, 3, 5) and preserves interleaved step (4)
+    const afterDelStroke = deleteTimelineRange(ops, new Set([6, 9]), 6, stirRow.startIndex, stirRow.endIndex);
+    expect(afterDelStroke.ops).toHaveLength(7);
+    expect(afterDelStroke.ops[2]).toEqual({ type: 'step', count: 2, dt: 1 / 60 });
+    expect(afterDelStroke.ops.some((o) => o.type === 'stir')).toBe(false);
+    expect(afterDelStroke.disabledIndices).toEqual(new Set([3, 6]));
+    // Index 3 sits inside the 2-segment splat-dye row [3..4], so normalizeScrubHeadIndex snaps to 4
+    expect(afterDelStroke.headIndex).toBe(4);
+
+    // Schema max bounds are enforced on commit (step.count max is 500)
+    expect(() => applyTimelineRowEdit(ops, 9, 9, 'count', 501)).toThrow(/at most 500/i);
+    expect(() => applyTimelineRowEdit(ops, 9, 9, 'count', 500)).not.toThrow();
+  });
 });

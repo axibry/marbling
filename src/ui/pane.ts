@@ -758,18 +758,27 @@ export function createControlPane(
     },
   });
   const printExportBtn = viewFolder.addButton({ title: 'Export 4K–8K Print' });
-  let printExportInFlight = false;
+  let printAbortController: AbortController | null = null;
   printExportBtn.on('click', () => {
-    if (printExportInFlight) return;
-    printExportInFlight = true;
-    printExportBtn.disabled = true;
+    if (printAbortController !== null) {
+      printAbortController.abort();
+      printExportBtn.disabled = true;
+      printExportBtn.title = 'Cancelling…';
+      onNotice?.('Cancelling print export…');
+      return;
+    }
+    const controller = new AbortController();
+    printAbortController = controller;
+    printExportBtn.title = 'Cancel Print Export';
     onNotice?.(`Preparing ${printUi.size}px print export…`);
     void exportPrintPngFile(engine, {
       size: printUi.size,
       dpi: state.exportDpi,
       tiled: state.tiledPreview,
       replayInkRes: printUi.replayInkRes,
+      signal: controller.signal,
       onProgress: (phase, done, total) => {
+        if (controller.signal.aborted) return;
         const label = phase === 'replay' ? 'Replaying recipe' : 'Rendering tile';
         onNotice?.(`${label} (${done}/${total})…`);
       },
@@ -780,10 +789,15 @@ export function createControlPane(
         );
       })
       .catch((err) => {
-        onNotice?.(`Print export failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (controller.signal.aborted) {
+          onNotice?.('Print export cancelled.');
+        } else {
+          onNotice?.(`Print export failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
       })
       .finally(() => {
-        printExportInFlight = false;
+        printAbortController = null;
+        printExportBtn.title = 'Export 4K–8K Print';
         printExportBtn.disabled = false;
       });
   });

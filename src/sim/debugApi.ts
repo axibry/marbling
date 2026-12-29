@@ -46,11 +46,29 @@ export interface MarblingDebugApi {
     endIndex: number,
     fieldKey: string,
     value: string | number | boolean,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
   ): Promise<void>;
-  toggleTimelineOp(startIndex: number, endIndex: number, enabled?: boolean): Promise<void>;
-  deleteTimelineOp(startIndex: number, endIndex: number): Promise<void>;
-  moveTimelineRow(fromStart: number, fromEnd: number, insertBeforeIndex: number): Promise<void>;
-  scrubTimeline(headIndex: number | null): Promise<void>;
+  toggleTimelineOp(
+    startIndex: number,
+    endIndex: number,
+    enabled?: boolean,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void>;
+  deleteTimelineOp(
+    startIndex: number,
+    endIndex: number,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void>;
+  moveTimelineRow(
+    fromStart: number,
+    fromEnd: number,
+    insertBeforeIndex: number,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void>;
+  scrubTimeline(
+    headIndex: number | null,
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<void>;
   undo(): Promise<boolean>;
   getUndoDepth(): number;
   getUndoCapacity(): number;
@@ -84,6 +102,8 @@ export interface MarblingDebugApi {
     replayInkRes?: InkRes | 'current';
     tileSize?: number;
     viewMode?: ViewMode;
+    signal?: AbortSignal;
+    onProgress?: (phase: 'replay' | 'render', done: number, total: number) => void;
   }): Promise<{
     dataUrl: string;
     width: number;
@@ -190,28 +210,28 @@ export function attachDebugApi(
     getTimeline() {
       return engine.getTimeline();
     },
-    async editTimelineOp(startIndex, endIndex, fieldKey, value) {
-      await engine.editTimelineOp(startIndex, endIndex, fieldKey, value);
+    async editTimelineOp(startIndex, endIndex, fieldKey, value, opts) {
+      await engine.editTimelineOp(startIndex, endIndex, fieldKey, value, opts);
       engine.render();
       onUiSync();
     },
-    async toggleTimelineOp(startIndex, endIndex, enabled) {
-      await engine.toggleTimelineOp(startIndex, endIndex, enabled);
+    async toggleTimelineOp(startIndex, endIndex, enabled, opts) {
+      await engine.toggleTimelineOp(startIndex, endIndex, enabled, opts);
       engine.render();
       onUiSync();
     },
-    async deleteTimelineOp(startIndex, endIndex) {
-      await engine.deleteTimelineOp(startIndex, endIndex);
+    async deleteTimelineOp(startIndex, endIndex, opts) {
+      await engine.deleteTimelineOp(startIndex, endIndex, opts);
       engine.render();
       onUiSync();
     },
-    async moveTimelineRow(fromStart, fromEnd, insertBeforeIndex) {
-      await engine.moveTimelineRow(fromStart, fromEnd, insertBeforeIndex);
+    async moveTimelineRow(fromStart, fromEnd, insertBeforeIndex, opts) {
+      await engine.moveTimelineRow(fromStart, fromEnd, insertBeforeIndex, opts);
       engine.render();
       onUiSync();
     },
-    async scrubTimeline(headIndex) {
-      await engine.scrubTimeline(headIndex);
+    async scrubTimeline(headIndex, opts) {
+      await engine.scrubTimeline(headIndex, opts);
       engine.render();
       onUiSync();
     },

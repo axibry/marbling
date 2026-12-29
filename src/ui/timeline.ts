@@ -1,19 +1,25 @@
 /**
  * Milestone 6: Collapsible non-destructive operation timeline drawer.
- * Reads state from `SimulationEngine.getTimeline()` and dispatches timeline mutations cleanly.
+ * Reads lightweight state from `SimulationEngine.getTimelineUiSnapshot()` and dispatches
+ * cancellable timeline mutations cleanly.
  */
 
 import type { SimulationEngine } from '../sim/engine';
-import type { TimelineFieldSchema, TimelineRow, TimelineSnapshot } from '../sim/timeline';
+import {
+  formatStepSummary,
+  type TimelineFieldSchema,
+  type TimelineRow,
+  type TimelineUiSnapshot,
+} from '../sim/timeline';
 
 export interface TimelineDrawerController {
-  sync(): void;
+  sync(hint?: 'step-tick' | 'full'): void;
   isOpen(): boolean;
   setOpen(open: boolean): void;
   toggle(): void;
 }
 
-function buildStructureKey(snap: TimelineSnapshot, expandedId: string | null): string {
+function buildStructureKey(snap: TimelineUiSnapshot, expandedId: string | null): string {
   const parts = snap.rows.map((r) => {
     const isExp = expandedId === r.id;
     const fieldsKey = isExp
@@ -26,8 +32,8 @@ function buildStructureKey(snap: TimelineSnapshot, expandedId: string | null): s
 
 /** Checks if only the trailing `step` row's summary changed so rAF stepping updates in-place with zero DOM rebuild. */
 function isTrailingStepCountOnlyChange(
-  prev: TimelineSnapshot | null,
-  next: TimelineSnapshot,
+  prev: TimelineUiSnapshot | null,
+  next: TimelineUiSnapshot,
   prevExpanded: string | null,
   nextExpanded: string | null,
 ): boolean {
@@ -62,10 +68,16 @@ function isTrailingStepCountOnlyChange(
   );
 }
 
-function createFieldControl(
+type ReplayOpts = {
+  signal: AbortSignal;
+  onProgress: (done: number, total: number) => void;
+};
+
+function createBoundFieldControl(
   field: TimelineFieldSchema,
   row: TimelineRow,
   engine: SimulationEngine,
+  runAction: (label: string, fn: (opts: ReplayOpts) => Promise<void>) => void,
   onResync: () => void,
   onNotice?: (message: string) => void,
 ): HTMLElement {
@@ -78,13 +90,9 @@ function createFieldControl(
   wrap.appendChild(lbl);
 
   const commit = (val: string | number | boolean) => {
-    void engine
-      .editTimelineOp(row.startIndex, row.endIndex, field.key, val)
-      .then(() => engine.render())
-      .catch((err) => {
-        onNotice?.(`Timeline edit failed: ${err instanceof Error ? err.message : String(err)}`);
-        onResync();
-      });
+    runAction('Timeline edit', (opts) =>
+      engine.editTimelineOp(row.startIndex, row.endIndex, field.key, val, opts),
+    );
   };
 
   if (field.type === 'select') {
@@ -126,6 +134,16 @@ function createFieldControl(
       const num = trimmed === '' ? Number.NaN : Number(trimmed);
       if (!Number.isFinite(num)) {
         onNotice?.(`Invalid number for ${field.label}.`);
+        onResync();
+        return;
+      }
+      if (field.min !== undefined && num < field.min) {
+        onNotice?.(`${field.label} must be at least ${field.min}.`);
+        onResync();
+        return;
+      }
+      if (field.max !== undefined && num > field.max) {
+        onNotice?.(`${field.label} must be at most ${field.max}.`);
         onResync();
         return;
       }
@@ -172,12 +190,7 @@ export function createTimelineDrawer(
   liveBtn.title = 'Jump back to the end of the timeline';
   liveBtn.hidden = true;
   liveBtn.addEventListener('click', () => {
-    void engine
-      .scrubTimeline(null)
-      .then(() => engine.render())
-      .catch((err) => {
-        onNotice?.(`Scrub failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
+    runAction('Scrub', (opts) => engine.scrubTimeline(null, opts));
   });
 
   const closeBtn = document.createElement('button');
@@ -191,41 +204,111 @@ export function createTimelineDrawer(
   headerActions.append(liveBtn, closeBtn);
   header.append(titleWrap, headerActions);
 
+  const progressBar = document.createElement('div');
+  progressBar.className = 'timeline-progress';
+  progressBar.hidden = true;
+  const progressLabel = document.createElement('span');
+  progressLabel.className = 'timeline-progress-label';
+  progressLabel.textContent = 'Replaying…';
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'dock-mini-btn dock-mini-btn--danger';
+  cancelBtn.dataset.timelineAction = 'cancel';
+  cancelBtn.textContent = 'Cancel';
+  cancelBtn.title = 'Cancel in-progress timeline replay';
+  progressBar.append(progressLabel, cancelBtn);
+
   const listEl = document.createElement('div');
   listEl.className = 'timeline-list';
 
-  panel.append(header, listEl);
+  panel.append(header, progressBar, listEl);
   host.appendChild(panel);
 
   let expandedRowId: string | null = null;
-  let lastSnap: TimelineSnapshot | null = null;
+  let lastSnap: TimelineUiSnapshot | null = null;
   let lastKey = '';
   let lastExpandedRendered: string | null = null;
   let trailingSummaryEl: HTMLElement | null = null;
   let trailingStepInputEl: HTMLInputElement | null = null;
+  let lastTrailingStepDt: number | undefined = undefined;
+  let lastStepTickMs = 0;
+  let activeAbort: AbortController | null = null;
+
+  cancelBtn.addEventListener('click', () => {
+    if (!activeAbort) return;
+    activeAbort.abort();
+    cancelBtn.disabled = true;
+    progressLabel.textContent = 'Cancelling…';
+  });
 
   const isOpen = () => !panel.hidden;
 
   const setOpen = (open: boolean) => {
     if (panel.hidden === !open) return;
     panel.hidden = !open;
-    if (open) sync();
+    if (open) sync('full');
     onVisibilityChange?.();
   };
 
   const toggle = () => setOpen(!isOpen());
 
-  const runAction = (label: string, fn: () => Promise<void>) => {
-    void fn()
+  const runAction = (label: string, fn: (opts: ReplayOpts) => Promise<void>) => {
+    if (activeAbort !== null) return;
+    const controller = new AbortController();
+    activeAbort = controller;
+    progressLabel.textContent = 'Replaying…';
+    cancelBtn.disabled = false;
+    progressBar.hidden = false;
+    void fn({
+      signal: controller.signal,
+      onProgress: (done, total) => {
+        if (controller.signal.aborted) return;
+        progressLabel.textContent = `Replaying ${done}/${total}…`;
+      },
+    })
       .then(() => engine.render())
       .catch((err) => {
-        onNotice?.(`${label} failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (controller.signal.aborted) {
+          onNotice?.('Timeline replay cancelled.');
+        } else {
+          onNotice?.(`${label} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      })
+      .finally(() => {
+        activeAbort = null;
+        progressBar.hidden = true;
+        cancelBtn.disabled = false;
+        sync('full');
       });
   };
 
-  const sync = () => {
+  const sync = (hint: 'step-tick' | 'full' = 'full') => {
     if (!isOpen()) return;
-    const snap = engine.getTimeline();
+
+    // O(1) zero-clone fast path for running frames (throttled ~8 Hz)
+    if (hint === 'step-tick' && lastSnap !== null && trailingSummaryEl !== null) {
+      const now = performance.now();
+      if (now - lastStepTickMs < 120) return;
+      const tick = engine.getTrailingStepTick();
+      const lastRow = lastSnap.rows[lastSnap.rows.length - 1];
+      if (
+        tick !== null &&
+        lastRow &&
+        lastRow.type === 'step' &&
+        lastRow.endIndex === tick.index &&
+        lastTrailingStepDt === tick.dt
+      ) {
+        lastStepTickMs = now;
+        trailingSummaryEl.textContent = formatStepSummary(tick.count, tick.dt);
+        if (trailingStepInputEl && document.activeElement !== trailingStepInputEl) {
+          trailingStepInputEl.value = String(tick.count);
+        }
+        return;
+      }
+    }
+
+    lastStepTickMs = 0;
+    const snap = engine.getTimelineUiSnapshot();
     const activeCount = snap.rows.filter((r) => r.active && !r.disabled).length;
     countBadge.textContent = `${activeCount}/${snap.rows.length}`;
     liveBtn.hidden = snap.headIndex === null;
@@ -241,6 +324,7 @@ export function createTimelineDrawer(
           trailingStepInputEl.value = String(countField.value);
         }
       }
+      lastTrailingStepDt = (lastRow.representativeOp as { dt?: number }).dt;
       lastSnap = snap;
       lastKey = buildStructureKey(snap, expandedRowId);
       return;
@@ -251,6 +335,7 @@ export function createTimelineDrawer(
 
     trailingSummaryEl = null;
     trailingStepInputEl = null;
+    lastTrailingStepDt = undefined;
 
     const frag = document.createDocumentFragment();
     snap.rows.forEach((row, idx) => {
@@ -285,12 +370,13 @@ export function createTimelineDrawer(
       scrubBtn.addEventListener('click', () => {
         const target =
           idx === snap.rows.length - 1 ? null : Math.max(row.endIndex, snap.lockedPrefixLength - 1);
-        runAction('Scrub', () => engine.scrubTimeline(target));
+        runAction('Scrub', (opts) => engine.scrubTimeline(target, opts));
       });
       main.appendChild(scrubBtn);
 
       if (idx === snap.rows.length - 1 && row.type === 'step') {
         trailingSummaryEl = summaryEl;
+        lastTrailingStepDt = (row.representativeOp as { dt?: number }).dt;
       }
 
       const actions = document.createElement('div');
@@ -307,7 +393,7 @@ export function createTimelineDrawer(
         expandBtn.title = isExpanded ? 'Hide parameters' : 'Edit parameters';
         expandBtn.addEventListener('click', () => {
           expandedRowId = expandedRowId === row.id ? null : row.id;
-          sync();
+          sync('full');
         });
         actions.appendChild(expandBtn);
       }
@@ -320,7 +406,9 @@ export function createTimelineDrawer(
         toggleBtn.textContent = row.disabled ? '○' : '●';
         toggleBtn.title = row.disabled ? 'Unmute operation' : 'Mute operation';
         toggleBtn.addEventListener('click', () => {
-          runAction('Toggle', () => engine.toggleTimelineOp(row.startIndex, row.endIndex));
+          runAction('Toggle', (opts) =>
+            engine.toggleTimelineOp(row.startIndex, row.endIndex, undefined, opts),
+          );
         });
         actions.appendChild(toggleBtn);
 
@@ -335,8 +423,8 @@ export function createTimelineDrawer(
         upBtn.disabled = !canUp;
         if (prevRow && canUp) {
           upBtn.addEventListener('click', () => {
-            runAction('Move up', () =>
-              engine.moveTimelineRow(row.startIndex, row.endIndex, prevRow.startIndex),
+            runAction('Move up', (opts) =>
+              engine.moveTimelineRow(row.startIndex, row.endIndex, prevRow.startIndex, opts),
             );
           });
         }
@@ -352,8 +440,8 @@ export function createTimelineDrawer(
         downBtn.disabled = nextRow === null;
         if (nextRow) {
           downBtn.addEventListener('click', () => {
-            runAction('Move down', () =>
-              engine.moveTimelineRow(row.startIndex, row.endIndex, nextRow.endIndex + 1),
+            runAction('Move down', (opts) =>
+              engine.moveTimelineRow(row.startIndex, row.endIndex, nextRow.endIndex + 1, opts),
             );
           });
         }
@@ -367,7 +455,7 @@ export function createTimelineDrawer(
         delBtn.title = 'Delete operation';
         delBtn.addEventListener('click', () => {
           if (expandedRowId === row.id) expandedRowId = null;
-          runAction('Delete', () => engine.deleteTimelineOp(row.startIndex, row.endIndex));
+          runAction('Delete', (opts) => engine.deleteTimelineOp(row.startIndex, row.endIndex, opts));
         });
         actions.appendChild(delBtn);
       } else {
@@ -385,14 +473,15 @@ export function createTimelineDrawer(
         const inspector = document.createElement('div');
         inspector.className = 'timeline-inspector';
         for (const field of row.fields) {
-          const ctrl = createFieldControl(
+          const ctrl = createBoundFieldControl(
             field,
             row,
             engine,
+            runAction,
             () => {
               lastKey = '';
               lastSnap = null;
-              sync();
+              sync('full');
             },
             onNotice,
           );

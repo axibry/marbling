@@ -552,6 +552,14 @@ export function validateCombPass(pass: unknown, label = 'comb-pass.pass'): void 
   }
 }
 
+export const MAX_RECIPE_STEP_COUNT = 50_000;
+
+function assertOptionalStrokeId(strokeId: unknown, label: string): void {
+  if (strokeId !== undefined && (!Number.isInteger(strokeId) || (strokeId as number) < 1)) {
+    throw new Error(`Invalid ${label}.strokeId "${String(strokeId)}". Expected a positive integer.`);
+  }
+}
+
 export function validateRecipeOp(op: RecipeOp): void {
   if (!op || typeof op !== 'object') {
     throw new Error('Recipe op must be an object.');
@@ -568,6 +576,7 @@ export function validateRecipeOp(op: RecipeOp): void {
       if (op.project !== undefined && typeof op.project !== 'boolean') {
         throw new Error(`Invalid stir.project "${String(op.project)}". Expected a boolean.`);
       }
+      assertOptionalStrokeId(op.strokeId, 'stir');
       return;
     }
     case 'splat-dye': {
@@ -591,6 +600,7 @@ export function validateRecipeOp(op: RecipeOp): void {
         const th = assertFiniteNumber(op.thickness, 'splat-dye.thickness');
         if (th <= 0) throw new Error(`Invalid splat-dye.thickness "${th}". Expected a positive number.`);
       }
+      assertOptionalStrokeId(op.strokeId, 'splat-dye');
       return;
     }
     case 'drop': {
@@ -731,6 +741,7 @@ export function validateRecipeOp(op: RecipeOp): void {
       if (op.project !== undefined && typeof op.project !== 'boolean') {
         throw new Error(`Invalid velocity-brush.project "${String(op.project)}". Expected a boolean.`);
       }
+      assertOptionalStrokeId(op.strokeId, 'velocity-brush');
       return;
     }
     case 'apply-velocity-field': {
@@ -825,6 +836,11 @@ export function validateRecipeOp(op: RecipeOp): void {
     case 'step': {
       const c = assertFiniteNumber(op.count, 'step.count');
       if (c < 0) throw new Error(`Invalid step count "${c}". Expected a non-negative finite number.`);
+      if (c > MAX_RECIPE_STEP_COUNT) {
+        throw new Error(
+          `Invalid step count "${c}". Maximum allowed is ${MAX_RECIPE_STEP_COUNT}.`,
+        );
+      }
       if (op.dt !== undefined) {
         const dt = assertFiniteNumber(op.dt, 'step.dt');
         if (dt <= 0) throw new Error(`Invalid step dt "${dt}". Expected a positive finite number.`);
