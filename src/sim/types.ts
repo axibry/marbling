@@ -433,11 +433,13 @@ export type RecipeOp =
       keepBoundaries?: boolean;
       keepBuoyancy?: boolean;
       keepPalette?: boolean;
+      keepTurbulence?: boolean;
     }
   | {
       type: 'workflow';
       name: WorkflowName;
       seed?: number;
+      overrides?: Partial<SimConfig>;
     };
 
 export interface SimMetrics {

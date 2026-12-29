@@ -566,6 +566,23 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
       const obsAfterUndo = m.getObstacles().length;
       const metricsAfterUndo = await m.getMetrics();
 
+      // 4. PR #6 #2: Switching from jovian-bands to stone via loadPreset or setConfig resets turbulence
+      await m.applyWorkflow('jovian-bands', { seed: 42 });
+      await m.loadPreset('stone');
+      const stoneCfgAfterLoad = m.getConfig();
+      const stoneThickBefore = await m.readField('thickness');
+      const stoneAfter10 = await m.step(10);
+      const stoneThickAfter = await m.readField('thickness');
+      let maxStoneThickDrift = 0;
+      for (let i = 0; i < stoneThickBefore.length; i++) {
+        const d = Math.abs(stoneThickAfter[i] - stoneThickBefore[i]);
+        if (d > maxStoneThickDrift) maxStoneThickDrift = d;
+      }
+      const presetUndoOk = await m.undo();
+      const cfgAfterPresetUndo = m.getConfig();
+      await m.setConfig({ preset: 'stone' });
+      const stoneCfgAfterSet = m.getConfig();
+
       return {
         bogusErr,
         nanSeedErr,
@@ -586,6 +603,12 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
         cfgAfterUndo,
         obsAfterUndo,
         metricsAfterUndo,
+        stoneCfgAfterLoad,
+        stoneAfter10,
+        maxStoneThickDrift,
+        presetUndoOk,
+        cfgAfterPresetUndo,
+        stoneCfgAfterSet,
         errors: m.getErrors(),
       };
     }, [...VALID_WORKFLOWS]);
@@ -643,6 +666,20 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
     expect(res.obsAfterUndo).toBe(0);
     expect(res.metricsAfterUndo.nanCount).toBe(0);
 
+    // PR #6 #2: Switching from jovian-bands to stone resets turbulence cleanly and stays quiescent
+    expect(res.stoneCfgAfterLoad.shearJetStrength).toBe(0);
+    expect(res.stoneCfgAfterLoad.thicknessViscosity).toBe(0);
+    expect(res.stoneCfgAfterLoad.inkDiffusion).toBe(0);
+    expect(res.stoneAfter10.maxSpeed).toBeLessThan(1e-6);
+    expect(res.maxStoneThickDrift).toBeLessThan(1e-6);
+    expect(res.presetUndoOk).toBe(true);
+    expect(res.cfgAfterPresetUndo.shearJetStrength).toBeCloseTo(0.75, 5);
+    expect(res.cfgAfterPresetUndo.thicknessViscosity).toBeCloseTo(0.00012, 7);
+    expect(res.cfgAfterPresetUndo.inkDiffusion).toBeCloseTo(0.00003, 7);
+    expect(res.stoneCfgAfterSet.shearJetStrength).toBe(0);
+    expect(res.stoneCfgAfterSet.thicknessViscosity).toBe(0);
+    expect(res.stoneCfgAfterSet.inkDiffusion).toBe(0);
+
     // URL deep-link ?workflow=jovian-bands with pre-workflow dt override
     const wfPage = await harness.openPage(
       'workflow=jovian-bands&simRes=64&inkRes=128&dt=0.01&steps=8&paused=1',
@@ -672,11 +709,96 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
     } finally {
       await wfPage.page.close();
     }
+
+    // PR #6 #4: URL setup overrides (?workflow=traditional-marbling&numDrops=5&dropRadius=0.04&view=thickness&obstacleAspect=0.3)
+    // must take effect BEFORE the workflow generates its drops, exclude UI-only keys, and undo cleanly
+    const tradOverridePage = await harness.openPage(
+      'workflow=traditional-marbling&simRes=64&inkRes=128&numDrops=5&dropRadius=0.04&view=thickness&obstacleAspect=0.3&paused=1',
+      { viewport: { width: 1280, height: 800 } },
+    );
+    try {
+      const ovCheck = await tradOverridePage.page.evaluate(async () => {
+        const m = window.__marbling!;
+        const cfg = m.getConfig();
+        const metrics = await m.getMetrics();
+        const thickOrig = await m.readField('thickness');
+        const recipe = m.exportRecipe();
+        const wfOp = recipe.find((op) => op.type === 'workflow');
+        const replayedMetrics = await m.importRecipeJson(JSON.stringify(recipe));
+        const thickReplay = await m.readField('thickness');
+        let maxReplayDiff = 0;
+        for (let i = 0; i < thickOrig.length; i++) {
+          const d = Math.abs(thickReplay[i] - thickOrig[i]);
+          if (d > maxReplayDiff) maxReplayDiff = d;
+        }
+
+        // Verify undo() after applyWorkflow(..., { overrides }) restores overridden keys outside WORKFLOW_UNDO_KEYS
+        const preCurl = m.getConfig().curlNoiseStrength;
+        const preDt = m.getConfig().dt;
+        const preRecipeLen = m.exportRecipe().length;
+        await m.applyWorkflow('suminagashi-pond', {
+          seed: 42,
+          overrides: { curlNoiseStrength: 0, curlNoiseScale: 8, dt: 0.008 },
+        });
+        const inSumiCfg = m.getConfig();
+        const undoOvOk = await m.undo();
+        const afterUndoOvCfg = m.getConfig();
+        const afterUndoRecipeLen = m.exportRecipe().length;
+
+        await m.applyWorkflow('traditional-marbling', { seed: 42 });
+        const defaultMetrics = await m.getMetrics();
+        return {
+          cfg,
+          metrics,
+          wfOp,
+          replayedMetrics,
+          maxReplayDiff,
+          preCurl,
+          preDt,
+          preRecipeLen,
+          inSumiCfg,
+          undoOvOk,
+          afterUndoOvCfg,
+          afterUndoRecipeLen,
+          defaultVol: defaultMetrics.totalInkVolume,
+          errors: m.getErrors(),
+        };
+      });
+      expect(tradOverridePage.consoleErrors).toEqual([]);
+      expect(tradOverridePage.pageErrors).toEqual([]);
+      expect(ovCheck.errors).toEqual([]);
+      expect(ovCheck.cfg.numDrops).toBe(5);
+      expect(ovCheck.cfg.dropRadius).toBeCloseTo(0.04, 6);
+      expect(ovCheck.cfg.viewMode).toBe('thickness');
+      expect(ovCheck.cfg.obstacleAspect).toBeCloseTo(0.3, 6);
+      expect(ovCheck.metrics.nanCount).toBe(0);
+      expect(ovCheck.metrics.totalInkVolume).toBeGreaterThan(0.005);
+      // 5 small drops (r=0.04) must deposit far less ink than default 48 drops (r=0.065)
+      expect(ovCheck.metrics.totalInkVolume).toBeLessThan(ovCheck.defaultVol * 0.25);
+      expect(ovCheck.maxReplayDiff).toBeLessThan(1e-6);
+      expect(ovCheck.replayedMetrics.totalInkVolume).toBeCloseTo(ovCheck.metrics.totalInkVolume, 5);
+      // UI/display-only keys are excluded from recorded workflow.overrides
+      const wfOverrides = (ovCheck.wfOp as { overrides?: Record<string, unknown> } | undefined)
+        ?.overrides;
+      expect(wfOverrides?.numDrops).toBe(5);
+      expect(wfOverrides?.viewMode).toBeUndefined();
+      expect(wfOverrides?.obstacleAspect).toBeUndefined();
+      // Workflow override undo restores curlNoiseStrength & dt without appending spurious recipe ops
+      expect(ovCheck.inSumiCfg.curlNoiseStrength).toBe(0);
+      expect(ovCheck.inSumiCfg.dt).toBeCloseTo(0.008, 6);
+      expect(ovCheck.undoOvOk).toBe(true);
+      expect(ovCheck.afterUndoOvCfg.curlNoiseStrength).toBeCloseTo(ovCheck.preCurl, 6);
+      expect(ovCheck.afterUndoOvCfg.dt).toBeCloseTo(ovCheck.preDt, 6);
+      expect(ovCheck.afterUndoRecipeLen).toBe(ovCheck.preRecipeLen);
+    } finally {
+      await tradOverridePage.page.close();
+    }
   });
 
   it('supports interactive obstacle dragging, topology-blocked drag notices, one-click Workflow buttons, and live Reynolds diagnostics', async () => {
     await page.evaluate(async () => {
       await window.__marbling!.applyWorkflow('von-karman-vortex-street', { seed: 42 });
+      await window.__marbling!.step(10);
     });
 
     const rect = await page.evaluate(() => {
@@ -688,12 +810,16 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
       rect.top + (1 - ty) * rect.height,
     ];
 
-    // 1. Grab existing cylinder at (0.28, 0.5) and drag to (0.56, 0.62) via real pointer input
+    // 1. Grab existing cylinder at (0.28, 0.5) and drag across 3 flushed waypoints while paused
+    //    (PR #6 #3: multiple GPU drag-projections must replay bit-for-bit from single coalesced set-obstacles op)
     await page.click('[data-tool-id="obstacle"]');
     await page.mouse.move(...pt(0.28, 0.5));
     await page.mouse.down();
-    await page.mouse.move(...pt(0.42, 0.56), { steps: 3 });
-    await page.mouse.move(...pt(0.56, 0.62), { steps: 3 });
+    await page.mouse.move(...pt(0.38, 0.54), { steps: 2 });
+    await page.evaluate(() => window.__marbling!.getMetrics());
+    await page.mouse.move(...pt(0.48, 0.58), { steps: 2 });
+    await page.evaluate(() => window.__marbling!.getMetrics());
+    await page.mouse.move(...pt(0.56, 0.62), { steps: 2 });
     await page.mouse.up();
 
     const dragCheck = await page.evaluate(async () => {
@@ -702,7 +828,40 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
       const obstacles = m.getObstacles();
       const recipe = m.exportRecipe();
       const setObsCount = recipe.filter((op) => op.type === 'set-obstacles').length;
-      return { metrics, obstacles, setObsCount, errors: m.getErrors() };
+      const uDrag = await m.readField('u');
+      const vDrag = await m.readField('v');
+
+      // Single undo restores the cylinder back to (0.28, 0.5)
+      const undone = await m.undo();
+      const obstaclesAfterUndo = m.getObstacles();
+      const metricsAfterUndo = await m.getMetrics();
+
+      // Replaying exported recipe reproduces (u, v) bit-for-bit (zero ghost wake from intermediate positions)
+      await m.importRecipeJson(JSON.stringify(recipe));
+      const uReplay = await m.readField('u');
+      const vReplay = await m.readField('v');
+      const relRms = (a: number[], b: number[]) => {
+        let diffSq = 0;
+        let refSq = 0;
+        for (let i = 0; i < a.length; i++) {
+          const d = a[i] - b[i];
+          diffSq += d * d;
+          refSq += a[i] * a[i];
+        }
+        return Math.sqrt(diffSq) / Math.max(Math.sqrt(refSq), 1e-9);
+      };
+
+      return {
+        metrics,
+        obstacles,
+        setObsCount,
+        undone,
+        obstaclesAfterUndo,
+        metricsAfterUndo,
+        uRelRms: relRms(uDrag, uReplay),
+        vRelRms: relRms(vDrag, vReplay),
+        errors: m.getErrors(),
+      };
     });
 
     expect(dragCheck.errors).toEqual([]);
@@ -714,18 +873,14 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
     expect(dragCheck.metrics.maxDivergence).toBeLessThanOrEqual(
       defaultMaxDivergenceLimit(dragCheck.metrics.simRes, dragCheck.metrics.maxSpeed),
     );
+    expect(dragCheck.uRelRms).toBeLessThan(1e-5);
+    expect(dragCheck.vRelRms).toBeLessThan(1e-5);
 
-    // Single undo restores the cylinder back to (0.28, 0.5)
-    const afterDragUndo = await page.evaluate(async () => {
-      const m = window.__marbling!;
-      const undone = await m.undo();
-      return { undone, obstacles: m.getObstacles(), metrics: await m.getMetrics() };
-    });
-    expect(afterDragUndo.undone).toBe(true);
-    expect(afterDragUndo.obstacles).toHaveLength(1);
-    expect(afterDragUndo.obstacles[0].x).toBeCloseTo(0.28, 2);
-    expect(afterDragUndo.obstacles[0].y).toBeCloseTo(0.5, 2);
-    expect(afterDragUndo.metrics.nanCount).toBe(0);
+    expect(dragCheck.undone).toBe(true);
+    expect(dragCheck.obstaclesAfterUndo).toHaveLength(1);
+    expect(dragCheck.obstaclesAfterUndo[0].x).toBeCloseTo(0.28, 2);
+    expect(dragCheck.obstaclesAfterUndo[0].y).toBeCloseTo(0.5, 2);
+    expect(dragCheck.metricsAfterUndo.nanCount).toBe(0);
 
     // 2. Dragging an obstacle into a channel-sealing position blocks cleanly with status toast
     await page.evaluate(async () => {

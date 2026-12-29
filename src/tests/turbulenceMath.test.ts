@@ -323,4 +323,57 @@ describe('workflows.ts — 5 one-click Milestone 5 workflow presets', () => {
     expect(vk.wallSlip).toBe('no-slip');
     expect(vk.inflowSpeed).toBeGreaterThan(0.7);
   });
+
+  it('merges setup-time overrides before workflow preset/drop/curl generation while preserving resolution', () => {
+    // Traditional Marbling: numDrops, dropRadius, and bcX apply before preset:'stone'
+    const tradOps = buildWorkflowRecipe('traditional-marbling', 42, {
+      numDrops: 5,
+      dropRadius: 0.04,
+      bcX: 'periodic',
+      simRes: 512, // stripped defensively
+      inkRes: 2048,
+    });
+    expect(tradOps[0].type).toBe('config');
+    const tradPatch = (tradOps[0] as Extract<(typeof tradOps)[number], { type: 'config' }>).patch;
+    expect(tradPatch.numDrops).toBe(5);
+    expect(tradPatch.dropRadius).toBeCloseTo(0.04, 6);
+    expect(tradPatch.bcX).toBe('periodic');
+    expect(tradPatch.simRes).toBeUndefined();
+    expect(tradPatch.inkRes).toBeUndefined();
+    expect(tradOps[1]).toEqual({
+      type: 'preset',
+      name: 'stone',
+      keepBoundaries: true,
+      keepBuoyancy: true,
+      keepPalette: true,
+      keepTurbulence: true,
+    });
+
+    // Suminagashi Pond: dropRadius, suminagashiRings, dropThickness, curlNoiseStrength/Scale propagate into ops
+    const sumiOps = buildWorkflowRecipe('suminagashi-pond', 42, {
+      dropRadius: 0.045,
+      suminagashiRings: 3,
+      dropThickness: 0.9,
+      curlNoiseStrength: 0.1,
+      curlNoiseScale: 6,
+      numColors: 2,
+    });
+    const sumiDrops = sumiOps.filter(
+      (o): o is Extract<(typeof sumiOps)[number], { type: 'suminagashi' }> => o.type === 'suminagashi',
+    );
+    expect(sumiDrops).toHaveLength(3);
+    expect(sumiDrops[0].radius).toBeCloseTo(0.045, 6);
+    expect(sumiDrops[0].rings).toBe(3);
+    expect(sumiDrops[1].rings).toBe(2);
+    expect(sumiDrops[0].thickness).toBeCloseTo(0.9, 6);
+    expect(sumiDrops[2].pigment).toBe(0); // wrapped modulo numColors=2
+    const curlOp = sumiOps.find(
+      (o): o is Extract<(typeof sumiOps)[number], { type: 'curl-noise' }> => o.type === 'curl-noise',
+    );
+    expect(curlOp?.strength).toBeCloseTo(0.1, 6);
+    expect(curlOp?.scale).toBe(6);
+    for (const op of sumiOps) {
+      expect(() => validateRecipeOp(op)).not.toThrow();
+    }
+  });
 });

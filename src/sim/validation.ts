@@ -448,6 +448,25 @@ export function validateConfigPatch(patch: Partial<SimConfig>): void {
   }
 }
 
+const WORKFLOW_DISALLOWED_OVERRIDE_KEYS = new Set(['simRes', 'inkRes', 'preset', 'seed']);
+
+/**
+ * Validates setup-time workflow overrides. Accepts any valid `SimConfig` field except
+ * resolution/preset/seed keys (`simRes`, `inkRes`, `preset`, `seed`) which workflows preserve
+ * or receive via `workflow.seed`.
+ */
+export function validateWorkflowOverrides(overrides: unknown): void {
+  validateConfigPatch(overrides as Partial<SimConfig>);
+  const raw = overrides as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (WORKFLOW_DISALLOWED_OVERRIDE_KEYS.has(key)) {
+      throw new Error(
+        `Invalid workflow.overrides key "${key}": workflows preserve caller resolution and choose their own preset/seed.`,
+      );
+    }
+  }
+}
+
 export function validateCombPass(pass: unknown, label = 'comb-pass.pass'): void {
   if (!pass || typeof pass !== 'object' || Array.isArray(pass)) {
     throw new Error(`Invalid ${label}: expected a CombPass object.`);
@@ -720,6 +739,9 @@ export function validateRecipeOp(op: RecipeOp): void {
       if (op.keepPalette !== undefined && typeof op.keepPalette !== 'boolean') {
         throw new Error(`Invalid preset.keepPalette "${String(op.keepPalette)}". Expected a boolean.`);
       }
+      if (op.keepTurbulence !== undefined && typeof op.keepTurbulence !== 'boolean') {
+        throw new Error(`Invalid preset.keepTurbulence "${String(op.keepTurbulence)}". Expected a boolean.`);
+      }
       return;
     case 'workflow':
       if (!isValidWorkflow(op.name)) {
@@ -727,6 +749,9 @@ export function validateRecipeOp(op: RecipeOp): void {
       }
       if (op.seed !== undefined) {
         assertFiniteNumber(op.seed, 'workflow.seed');
+      }
+      if (op.overrides !== undefined) {
+        validateWorkflowOverrides(op.overrides);
       }
       return;
     default: {

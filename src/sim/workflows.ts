@@ -4,6 +4,7 @@ import {
   clonePigments,
   isValidWorkflow,
   type RecipeOp,
+  type SimConfig,
   type WorkflowName,
 } from './types';
 
@@ -44,11 +45,34 @@ export const WORKFLOW_PRESETS: Record<WorkflowName, WorkflowPresetMeta> = {
 };
 
 /**
- * Builds the canonical, deterministic `RecipeOp[]` setup sequence for any of the 5 one-click
- * Milestone 5 workflow presets. Intentionally preserves caller `simRes` and `inkRes`.
+ * Strips non-overridable workflow fields (`simRes`, `inkRes`, `preset`, `seed`) and deep-clones
+ * `pigments` so workflow recipes always preserve caller resolutions and never alias caller objects.
  */
-export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
+export function sanitizeWorkflowOverrides(overrides?: Partial<SimConfig>): Partial<SimConfig> {
+  if (!overrides) return {};
+  const clean: Partial<SimConfig> = {};
+  for (const [k, v] of Object.entries(overrides)) {
+    if (v === undefined || k === 'simRes' || k === 'inkRes' || k === 'preset' || k === 'seed') {
+      continue;
+    }
+    (clean as Record<string, unknown>)[k] =
+      k === 'pigments' && Array.isArray(v) ? clonePigments(v) : v;
+  }
+  return clean;
+}
+
+/**
+ * Builds the canonical, deterministic `RecipeOp[]` setup sequence for any of the 5 one-click
+ * Milestone 5 workflow presets. Intentionally preserves caller `simRes` and `inkRes`, while
+ * merging any setup-time `overrides` before preset/drop initialization runs.
+ */
+export function buildWorkflowRecipe(
+  name: WorkflowName,
+  seed = 42,
+  overrides?: Partial<SimConfig>,
+): RecipeOp[] {
   const s = seed >>> 0;
+  const ov = sanitizeWorkflowOverrides(overrides);
 
   switch (name) {
     case 'traditional-marbling': {
@@ -86,6 +110,7 @@ export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
             paperColor: pal.paperColor,
             numColors: pal.numColors,
             pigments,
+            ...ov,
           },
         },
         {
@@ -94,17 +119,30 @@ export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
           keepBoundaries: true,
           keepBuoyancy: true,
           keepPalette: true,
+          keepTurbulence: true,
         },
       ];
     }
 
     case 'suminagashi-pond': {
-      const pal = generateMarblingPalette(s, 4, 'suminagashi');
+      const numColors = ov.numColors ?? 4;
+      const pal = generateMarblingPalette(s, numColors, 'suminagashi');
       const pigments = clonePigments(pal.pigments);
       for (const p of pigments) {
         p.viscosity = 0.6;
         p.density = 0.0;
       }
+      const rScale = ov.dropRadius !== undefined ? ov.dropRadius / 0.075 : 1.0;
+      const clampRadius = (r: number) => Math.max(0.005, Math.min(0.45, r));
+      const rings0 = ov.suminagashiRings ?? 6;
+      const rings12 = ov.suminagashiRings !== undefined ? Math.max(1, ov.suminagashiRings - 1) : 5;
+      const thick0 = ov.dropThickness ?? 0.6;
+      const thick12 = ov.dropThickness ?? 0.55;
+      const surfScale = ov.dropSurfactant !== undefined ? ov.dropSurfactant / 1.35 : 1.0;
+      const sumiMode = ov.dropMode ?? 'analytic';
+      const curlStrength = ov.curlNoiseStrength ?? 0.45;
+      const curlScale = ov.curlNoiseScale ?? 3;
+      const activeColors = Math.max(1, numColors);
       return [
         {
           type: 'config',
@@ -131,8 +169,9 @@ export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
             suminagashiRings: 6,
             combMode: 'analytic',
             paperColor: pal.paperColor,
-            numColors: 4,
+            numColors,
             pigments,
+            ...ov,
           },
         },
         // Start from quiescent walled 'stone' base (u=v=0, no obstacles), then clear to bare pond
@@ -142,48 +181,49 @@ export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
           keepBoundaries: true,
           keepBuoyancy: true,
           keepPalette: true,
+          keepTurbulence: true,
         },
         { type: 'clear-ink' },
         {
           type: 'suminagashi',
           x: 0.34,
           y: 0.58,
-          radius: 0.075,
-          rings: 6,
-          pigment: 0,
-          thickness: 0.6,
-          surfactant: 1.2,
-          clearSurfactant: 1.5,
-          mode: 'analytic',
+          radius: clampRadius(0.075 * rScale),
+          rings: rings0,
+          pigment: 0 % activeColors,
+          thickness: thick0,
+          surfactant: 1.2 * surfScale,
+          clearSurfactant: 1.5 * surfScale,
+          mode: sumiMode,
         },
         {
           type: 'suminagashi',
           x: 0.67,
           y: 0.44,
-          radius: 0.07,
-          rings: 5,
-          pigment: 1,
-          thickness: 0.55,
-          surfactant: 1.15,
-          clearSurfactant: 1.45,
-          mode: 'analytic',
+          radius: clampRadius(0.07 * rScale),
+          rings: rings12,
+          pigment: 1 % activeColors,
+          thickness: thick12,
+          surfactant: 1.15 * surfScale,
+          clearSurfactant: 1.45 * surfScale,
+          mode: sumiMode,
         },
         {
           type: 'suminagashi',
           x: 0.48,
           y: 0.28,
-          radius: 0.06,
-          rings: 5,
-          pigment: 2,
-          thickness: 0.55,
-          surfactant: 1.15,
-          clearSurfactant: 1.4,
-          mode: 'analytic',
+          radius: clampRadius(0.06 * rScale),
+          rings: rings12,
+          pigment: 2 % activeColors,
+          thickness: thick12,
+          surfactant: 1.15 * surfScale,
+          clearSurfactant: 1.4 * surfScale,
+          mode: sumiMode,
         },
         {
           type: 'curl-noise',
-          strength: 0.45,
-          scale: 3,
+          strength: curlStrength,
+          scale: curlScale,
           seed: (s + 1337) >>> 0,
           steps: 2,
         },
@@ -213,6 +253,7 @@ export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
             paperColor: pal.paperColor,
             numColors: pal.numColors,
             pigments: clonePigments(pal.pigments),
+            ...ov,
           },
         },
         {
@@ -221,6 +262,7 @@ export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
           keepBoundaries: true,
           keepBuoyancy: true,
           keepPalette: true,
+          keepTurbulence: true,
         },
       ];
     }
@@ -256,6 +298,7 @@ export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
             paperColor: pal.paperColor,
             numColors: pal.numColors,
             pigments,
+            ...ov,
           },
         },
         {
@@ -264,6 +307,7 @@ export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
           keepBoundaries: true,
           keepBuoyancy: true,
           keepPalette: true,
+          keepTurbulence: true,
         },
       ];
     }
@@ -292,6 +336,7 @@ export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
             paperColor: pal.paperColor,
             numColors: pal.numColors,
             pigments: clonePigments(pal.pigments),
+            ...ov,
           },
         },
         {
@@ -300,6 +345,7 @@ export function buildWorkflowRecipe(name: WorkflowName, seed = 42): RecipeOp[] {
           keepBoundaries: true,
           keepBuoyancy: true,
           keepPalette: true,
+          keepTurbulence: true,
         },
       ];
     }

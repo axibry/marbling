@@ -28,7 +28,10 @@ export interface MarblingDebugApi {
   setConfig(patch: Partial<SimConfig>): Promise<void>;
   getObstacles(): ParametricObstacle[];
   loadPreset(name: PresetName): Promise<void>;
-  applyWorkflow(name: WorkflowName, opts?: { seed?: number }): Promise<void>;
+  applyWorkflow(
+    name: WorkflowName,
+    opts?: { seed?: number; overrides?: Partial<SimConfig> },
+  ): Promise<void>;
   applyOp(op: RecipeOp): Promise<void>;
   runRecipe(ops: RecipeOp[]): Promise<SimMetrics>;
   importRecipeJson(jsonText: string): Promise<SimMetrics>;
@@ -124,7 +127,10 @@ export function attachDebugApi(
       engine.render();
       onUiSync();
     },
-    async applyWorkflow(name: WorkflowName, opts?: { seed?: number }) {
+    async applyWorkflow(
+      name: WorkflowName,
+      opts?: { seed?: number; overrides?: Partial<SimConfig> },
+    ) {
       await engine.applyWorkflow(name, opts);
       engine.render();
       onUiSync();

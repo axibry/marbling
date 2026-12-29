@@ -1,5 +1,5 @@
 import { buildDefaultPresetPalette } from './kubelkaMunk';
-import type { ExplicitPaletteFlags } from './recipeLog';
+import type { ExplicitPaletteFlags, ExplicitTurbulenceFlags } from './recipeLog';
 import {
   DEFAULT_SIM_CONFIG,
   clonePigments,
@@ -40,8 +40,8 @@ export function resolveInitialConfig(initialConfig: Partial<SimConfig> = {}): Si
 }
 
 /**
- * Applies preset defaults for boundaries, buoyancy, and palette onto `config`
- * respecting per-field preservation flags used by `loadPreset` and `runRecipe`.
+ * Applies preset defaults for boundaries, buoyancy, palette, and workflow turbulence fields onto
+ * `config` respecting per-field preservation flags used by `loadPreset` and `runRecipe`.
  */
 export function applyPresetConfigDefaults(
   config: SimConfig,
@@ -49,6 +49,7 @@ export function applyPresetConfigDefaults(
   applyBoundaryDefaults: boolean,
   applyBuoyancyDefault: boolean,
   applyPaletteDefault: boolean | ExplicitPaletteFlags,
+  applyTurbulenceDefault: boolean | ExplicitTurbulenceFlags = applyBoundaryDefaults,
 ): void {
   if (applyBoundaryDefaults) {
     const defaults = getDefaultBoundaryModes(name);
@@ -74,11 +75,24 @@ export function applyPresetConfigDefaults(
     if (applyPalFlags.paperColor) config.paperColor = pal.paperColor;
     if (applyPalFlags.numColors) config.numColors = pal.numColors;
   }
+
+  const applyTurbFlags: ExplicitTurbulenceFlags =
+    typeof applyTurbulenceDefault === 'boolean'
+      ? {
+          shearJetStrength: applyTurbulenceDefault,
+          thicknessViscosity: applyTurbulenceDefault,
+          inkDiffusion: applyTurbulenceDefault,
+        }
+      : applyTurbulenceDefault;
+
+  if (applyTurbFlags.shearJetStrength) config.shearJetStrength = 0;
+  if (applyTurbFlags.thicknessViscosity) config.thicknessViscosity = 0;
+  if (applyTurbFlags.inkDiffusion) config.inkDiffusion = 0;
 }
 
 /**
  * Applies preset defaults when `setConfig` switches `preset` while preserving any
- * boundary, buoyancy, or palette fields explicitly supplied in the same `patch`.
+ * boundary, buoyancy, palette, or turbulence fields explicitly supplied in the same `patch`.
  */
 export function applyPresetSwitchDefaults(config: SimConfig, patch: Partial<SimConfig>): void {
   if (patch.preset === undefined || patch.preset === config.preset) return;
@@ -90,4 +104,7 @@ export function applyPresetSwitchDefaults(config: SimConfig, patch: Partial<SimC
   if (patch.pigments === undefined) config.pigments = clonePigments(pal.pigments);
   if (patch.paperColor === undefined) config.paperColor = pal.paperColor;
   if (patch.numColors === undefined) config.numColors = pal.numColors;
+  if (patch.shearJetStrength === undefined) config.shearJetStrength = 0;
+  if (patch.thicknessViscosity === undefined) config.thicknessViscosity = 0;
+  if (patch.inkDiffusion === undefined) config.inkDiffusion = 0;
 }

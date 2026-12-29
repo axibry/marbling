@@ -2,10 +2,14 @@ import './style.css';
 import { GpuContext, type GpuDiagnosticError } from './gpu/context';
 import { SimulationEngine } from './sim/engine';
 import { attachDebugApi } from './sim/debugApi';
+import { RECIPE_STATE_KEYS } from './sim/recipeLog';
 import { parseUrlState } from './sim/urlParams';
+import type { SimConfig } from './sim/types';
 import { CanvasViewport } from './ui/viewport';
 import { createToolbar } from './ui/toolbar';
 import { createControlPane } from './ui/pane';
+
+const WORKFLOW_RECIPE_OVERRIDE_KEYS = new Set<string>([...RECIPE_STATE_KEYS, 'bcX', 'bcY']);
 
 function showFallback(message: string): void {
   const overlay = document.getElementById('fallback-overlay');
@@ -72,41 +76,40 @@ async function bootstrap(): Promise<void> {
   const urlState = parseUrlState(window.location.search);
   let engine: SimulationEngine;
   if (urlState.workflow) {
-    const bootPatch = {
+    const bootPatch: Partial<SimConfig> = {
       ...(urlState.configPatch.simRes !== undefined ? { simRes: urlState.configPatch.simRes } : {}),
       ...(urlState.configPatch.inkRes !== undefined ? { inkRes: urlState.configPatch.inkRes } : {}),
       ...(urlState.configPatch.seed !== undefined ? { seed: urlState.configPatch.seed } : {}),
-      ...(urlState.configPatch.dt !== undefined ? { dt: urlState.configPatch.dt } : {}),
-      ...(urlState.configPatch.mgpcgIters !== undefined
-        ? { mgpcgIters: urlState.configPatch.mgpcgIters }
-        : {}),
-      ...(urlState.configPatch.localReinit !== undefined
-        ? { localReinit: urlState.configPatch.localReinit }
-        : {}),
-      ...(urlState.configPatch.reinitThreshold !== undefined
-        ? { reinitThreshold: urlState.configPatch.reinitThreshold }
-        : {}),
     };
     engine = await SimulationEngine.create(gpu, bootPatch);
-    await engine.applyWorkflow(urlState.workflow, {
-      seed: urlState.configPatch.seed,
-      recordUndo: false,
-    });
-    const postPatch = {
+
+    const wfOverrides: Partial<SimConfig> = {
       ...urlState.configPatch,
       ...(urlState.bcOverride.bcX ? { bcX: urlState.bcOverride.bcX } : {}),
       ...(urlState.bcOverride.bcY ? { bcY: urlState.bcOverride.bcY } : {}),
     };
-    delete postPatch.simRes;
-    delete postPatch.inkRes;
-    delete postPatch.seed;
-    delete postPatch.dt;
-    delete postPatch.mgpcgIters;
-    delete postPatch.localReinit;
-    delete postPatch.reinitThreshold;
-    delete postPatch.preset;
-    if (Object.keys(postPatch).length > 0) {
-      await engine.setConfig(postPatch, true);
+    delete wfOverrides.simRes;
+    delete wfOverrides.inkRes;
+    delete wfOverrides.seed;
+    delete wfOverrides.preset;
+
+    // Keep UI/display-only URL parameters (e.g. viewMode, viewGain, tiledPreview, exportDpi,
+    // obstacleAspect) out of workflow.overrides so exported recipes stay purely physical.
+    const uiOnlyPatch: Partial<SimConfig> = {};
+    for (const key of Object.keys(wfOverrides)) {
+      if (!WORKFLOW_RECIPE_OVERRIDE_KEYS.has(key)) {
+        (uiOnlyPatch as Record<string, unknown>)[key] = (wfOverrides as Record<string, unknown>)[key];
+        delete (wfOverrides as Record<string, unknown>)[key];
+      }
+    }
+
+    await engine.applyWorkflow(urlState.workflow, {
+      seed: urlState.configPatch.seed,
+      overrides: Object.keys(wfOverrides).length > 0 ? wfOverrides : undefined,
+      recordUndo: false,
+    });
+    if (Object.keys(uiOnlyPatch).length > 0) {
+      await engine.setConfig(uiOnlyPatch, false);
     }
   } else {
     const initialConfig = {

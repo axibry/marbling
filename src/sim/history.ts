@@ -40,6 +40,9 @@ export const PRESET_UNDO_KEYS = [
   'bcX',
   'bcY',
   'buoyancy',
+  'shearJetStrength',
+  'thicknessViscosity',
+  'inkDiffusion',
   'pigments',
   'paperColor',
   'numColors',
@@ -76,6 +79,8 @@ export const WORKFLOW_UNDO_KEYS = [
 
 export interface UndoMetadata {
   scope: UndoRestoreScope;
+  /** Optional per-snapshot extra config keys (e.g. workflow setup overrides outside WORKFLOW_UNDO_KEYS). */
+  extraUndoKeys?: readonly (keyof UndoConfigSnapshot)[];
   config: UndoConfigSnapshot;
   obstacles: ParametricObstacle[];
   stepCount: number;
@@ -147,15 +152,16 @@ function pigmentsEqual(a: readonly PigmentSpec[] | undefined, b: readonly Pigmen
 }
 
 /**
- * Applies only the config fields owned by `scope` from `snapCfg` onto `liveCfg`
- * (plus `bcX`/`bcY` when `forceRestoreBcs` is set for obstacle/domain topology safety),
- * leaving unrelated user settings modified after the snapshot untouched.
+ * Applies only the config fields owned by `scope` (plus any per-snapshot `extraUndoKeys` such as
+ * workflow setup overrides and `bcX`/`bcY` when `forceRestoreBcs` is set for obstacle topology
+ * safety) from `snapCfg` onto `liveCfg`, leaving unrelated post-snapshot user edits intact.
  */
 export function applyScopedUndoConfig(
   liveCfg: SimConfig,
   snapCfg: UndoConfigSnapshot,
   scope: UndoRestoreScope,
   forceRestoreBcs = false,
+  extraUndoKeys?: readonly (keyof UndoConfigSnapshot)[],
 ): void {
   const keys: readonly (keyof UndoConfigSnapshot)[] =
     scope === 'workflow'
@@ -166,11 +172,20 @@ export function applyScopedUndoConfig(
           ? PALETTE_UNDO_KEYS
           : [];
 
-  for (const key of keys) {
+  const restoreKey = (key: keyof UndoConfigSnapshot) => {
     const val = snapCfg[key];
-    if (val === undefined) continue;
+    if (val === undefined) return;
     (liveCfg as unknown as Record<string, unknown>)[key] =
       key === 'pigments' ? clonePigments(val as PigmentSpec[]) : val;
+  };
+
+  for (const key of keys) {
+    restoreKey(key);
+  }
+  if (extraUndoKeys) {
+    for (const key of extraUndoKeys) {
+      restoreKey(key);
+    }
   }
   if (forceRestoreBcs) {
     liveCfg.bcX = snapCfg.bcX;
@@ -233,6 +248,7 @@ export function computeUndoCapacity(
 function cloneUndoMetadata(meta: UndoMetadata): UndoMetadata {
   return {
     scope: meta.scope,
+    ...(meta.extraUndoKeys ? { extraUndoKeys: [...meta.extraUndoKeys] } : {}),
     config: cloneUndoConfigSnapshot(meta.config),
     obstacles: cloneObstacles(meta.obstacles),
     stepCount: meta.stepCount,

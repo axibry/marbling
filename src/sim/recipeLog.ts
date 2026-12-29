@@ -19,6 +19,18 @@ export const NO_EXPLICIT_PALETTE: ExplicitPaletteFlags = {
   numColors: false,
 };
 
+export interface ExplicitTurbulenceFlags {
+  shearJetStrength: boolean;
+  thicknessViscosity: boolean;
+  inkDiffusion: boolean;
+}
+
+export const NO_EXPLICIT_TURBULENCE: ExplicitTurbulenceFlags = {
+  shearJetStrength: false,
+  thicknessViscosity: false,
+  inkDiffusion: false,
+};
+
 export const RECIPE_STATE_KEYS = [
   'simRes',
   'inkRes',
@@ -76,7 +88,14 @@ export function buildInitialRecipe(config: SimConfig, name: PresetName): RecipeO
   }
   return [
     { type: 'config', patch },
-    { type: 'preset', name, keepBoundaries: true, keepBuoyancy: true, keepPalette: true },
+    {
+      type: 'preset',
+      name,
+      keepBoundaries: true,
+      keepBuoyancy: true,
+      keepPalette: true,
+      keepTurbulence: true,
+    },
   ];
 }
 
@@ -84,6 +103,7 @@ export function buildWorkflowInitialRecipe(
   config: SimConfig,
   name: WorkflowName,
   seed: number,
+  overrides?: Partial<SimConfig>,
 ): RecipeOp[] {
   const patch: Partial<SimConfig> = {
     bcX: config.bcX,
@@ -95,9 +115,26 @@ export function buildWorkflowInitialRecipe(
       key === 'pigments' ? clonePigments(val as PigmentSpec[]) : val;
   }
   patch.seed = seed >>> 0;
+  let cleanOverrides: Partial<SimConfig> | undefined;
+  if (overrides) {
+    const out: Partial<SimConfig> = {};
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v === undefined || k === 'simRes' || k === 'inkRes' || k === 'preset' || k === 'seed') {
+        continue;
+      }
+      (out as Record<string, unknown>)[k] =
+        k === 'pigments' && Array.isArray(v) ? clonePigments(v) : v;
+    }
+    if (Object.keys(out).length > 0) {
+      cleanOverrides = out;
+    }
+  }
+  const wfOp: Extract<RecipeOp, { type: 'workflow' }> = cleanOverrides
+    ? { type: 'workflow', name, seed: seed >>> 0, overrides: cleanOverrides }
+    : { type: 'workflow', name, seed: seed >>> 0 };
   return [
     { type: 'config', patch },
-    { type: 'workflow', name, seed: seed >>> 0 },
+    wfOp,
   ];
 }
 
@@ -135,6 +172,26 @@ export function nextExplicitPalette(prev: ExplicitPaletteFlags, op: RecipeOp): E
 }
 
 /**
+ * Tracks whether consecutive `config` ops immediately preceding a `preset` op explicitly
+ * configured workflow turbulence fields (`shearJetStrength`, `thicknessViscosity`, `inkDiffusion`).
+ */
+export function nextExplicitTurbulence(
+  prev: ExplicitTurbulenceFlags,
+  op: RecipeOp,
+): ExplicitTurbulenceFlags {
+  if (op.type === 'config') {
+    const base = op.patch.preset !== undefined ? NO_EXPLICIT_TURBULENCE : prev;
+    return {
+      shearJetStrength: op.patch.shearJetStrength !== undefined ? true : base.shearJetStrength,
+      thicknessViscosity:
+        op.patch.thicknessViscosity !== undefined ? true : base.thicknessViscosity,
+      inkDiffusion: op.patch.inkDiffusion !== undefined ? true : base.inkDiffusion,
+    };
+  }
+  return { ...NO_EXPLICIT_TURBULENCE };
+}
+
+/**
  * Owns the canonical, replayable `RecipeOp[]` history for a simulation session,
  * coalescing consecutive fixed-dt steps and cloning records on insert and export.
  */
@@ -145,8 +202,13 @@ export class RecipeLog {
     this.ops = buildInitialRecipe(config, name);
   }
 
-  resetFromWorkflow(config: SimConfig, name: WorkflowName, seed: number): void {
-    this.ops = buildWorkflowInitialRecipe(config, name, seed);
+  resetFromWorkflow(
+    config: SimConfig,
+    name: WorkflowName,
+    seed: number,
+    overrides?: Partial<SimConfig>,
+  ): void {
+    this.ops = buildWorkflowInitialRecipe(config, name, seed, overrides);
   }
 
   /** Replaces the trailing `set-obstacles` op during an interactive obstacle drag (or appends if absent). */
