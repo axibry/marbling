@@ -4,6 +4,7 @@ import {
   getCombTineOffsets,
 } from '../sim/combMath';
 import { computeEffectiveDropParams } from '../sim/dropMath';
+import { flipVelocityBrushMode } from '../sim/velocityField';
 import {
   DEFAULT_AIRFOIL_ASPECT,
   DEFAULT_ELLIPSE_ASPECT,
@@ -736,6 +737,11 @@ export class CanvasViewport {
           this.updateAirfoilPreviewAspect(cfg.obstacleAspect, false);
         }
       }
+    } else if (activeTool === 'velocity') {
+      trayRadius = cfg.brushRadius;
+      const isDir = cfg.velocityBrushMode === 'directional';
+      borderColor = isDir ? 'rgba(240, 180, 90, 0.9)' : 'rgba(86, 182, 194, 0.95)';
+      borderStyle = isDir ? 'solid' : 'dashed';
     } else {
       trayRadius = cfg.brushRadius;
     }
@@ -830,7 +836,8 @@ export class CanvasViewport {
       if (this.activePointerId !== null) return;
 
       const isPanAction = e.button === 1 || this.spaceHeld;
-      const supportsRightClick = this.tool === 'obstacle' || this.tool === 'drop';
+      const supportsRightClick =
+        this.tool === 'obstacle' || this.tool === 'drop' || this.tool === 'velocity';
       if (!isPanAction && e.button !== 0 && !(e.button === 2 && supportsRightClick)) {
         return;
       }
@@ -933,6 +940,12 @@ export class CanvasViewport {
       } else if (this.strokeTool === 'dye') {
         this.engine.enqueueInteractiveUndoCheckpoint(prevAutoPigmentCursor);
         this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+      } else if (this.strokeTool === 'velocity') {
+        if (cfg.velocityBrushMode !== 'directional') {
+          this.stirUndoQueued = true;
+          this.engine.enqueueInteractiveUndoCheckpoint();
+          this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+        }
       } else {
         const ops = this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg);
         const passCursor =
@@ -1011,7 +1024,7 @@ export class CanvasViewport {
           this.lastCanvasV = v1;
           const ops = this.buildDragOps(segments, this.strokeTool, this.eraseMode, cfg);
           if (ops.length > 0) {
-            if (this.strokeTool === 'stir' && !this.stirUndoQueued) {
+            if ((this.strokeTool === 'stir' || this.strokeTool === 'velocity') && !this.stirUndoQueued) {
               this.stirUndoQueued = true;
               this.engine.enqueueInteractiveUndoCheckpoint();
             }
@@ -1144,13 +1157,28 @@ export class CanvasViewport {
         },
       ];
     }
+    if (tool === 'velocity') {
+      const mode = eraseMode ? flipVelocityBrushMode(cfg.velocityBrushMode) : cfg.velocityBrushMode;
+      return [
+        {
+          type: 'velocity-brush',
+          x0: x,
+          y0: y,
+          x1: x,
+          y1: y,
+          radius: cfg.brushRadius,
+          strength: cfg.velocityFieldStrength,
+          mode,
+        },
+      ];
+    }
     return [];
   }
 
   private buildDragOps(
     segments: TraySegment[],
     tool: ToolMode,
-    _eraseMode: boolean,
+    eraseMode: boolean,
     cfg: ReturnType<SimulationEngine['getConfig']>,
   ): RecipeOp[] {
     const ops: RecipeOp[] = [];
@@ -1165,6 +1193,19 @@ export class CanvasViewport {
           y1: seg.y1,
           radius: cfg.brushRadius,
           strength: cfg.stirStrength,
+        });
+      } else if (tool === 'velocity') {
+        const mode = eraseMode ? flipVelocityBrushMode(cfg.velocityBrushMode) : cfg.velocityBrushMode;
+        if (mode === 'directional' && Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0) < 1e-4) continue;
+        ops.push({
+          type: 'velocity-brush',
+          x0: seg.x0,
+          y0: seg.y0,
+          x1: seg.x1,
+          y1: seg.y1,
+          radius: cfg.brushRadius,
+          strength: cfg.velocityFieldStrength,
+          mode,
         });
       } else if (tool === 'dye') {
         ops.push({

@@ -9,6 +9,7 @@ import { FlowMapSystem } from './flowMap';
 import { DropSystem } from './drops';
 import { CombSystem } from './combs';
 import { TurbulenceSystem } from './turbulence';
+import { VelocityFieldSystem } from './velocityField';
 import { buildWorkflowRecipe, sanitizeWorkflowOverrides } from './workflows';
 import {
   UndoHistory,
@@ -92,6 +93,7 @@ import {
   type RecipeOp,
   type SimConfig,
   type SimMetrics,
+  type VelocityFieldSpec,
   type ViewMode,
   type WorkflowName,
 } from './types';
@@ -113,6 +115,7 @@ export class SimulationEngine {
   private readonly dropSystem: DropSystem;
   private readonly combSystem: CombSystem;
   private readonly turbulence: TurbulenceSystem;
+  private readonly velocityField: VelocityFieldSystem;
   private readonly undoHistory: UndoHistory;
   private readonly rng: SeededRng;
 
@@ -209,6 +212,7 @@ export class SimulationEngine {
     dropSystem: DropSystem,
     combSystem: CombSystem,
     turbulence: TurbulenceSystem,
+    velocityField: VelocityFieldSystem,
     bcKernels: SimulationEngine['bcKernels'],
     advectKernels: SimulationEngine['advectKernels'],
     viscKernels: SimulationEngine['viscKernels'],
@@ -225,6 +229,7 @@ export class SimulationEngine {
     this.dropSystem = dropSystem;
     this.combSystem = combSystem;
     this.turbulence = turbulence;
+    this.velocityField = velocityField;
     this.undoHistory = new UndoHistory(gpu, grid.n, flowMap.inkRes);
     this.rng = new SeededRng(config.seed);
     this.solidCpu = new Float32Array(grid.n * grid.n);
@@ -263,6 +268,7 @@ export class SimulationEngine {
       dropSystem,
       combSystem,
       turbulence,
+      velocityField,
       bcKernels,
       advectKernels,
       viscKernels,
@@ -276,6 +282,7 @@ export class SimulationEngine {
       DropSystem.create(gpu, config.simRes),
       CombSystem.create(gpu),
       TurbulenceSystem.create(gpu, config.simRes),
+      VelocityFieldSystem.create(gpu),
       ComputeKernel.createMany(gpu, 'mac_bc.wgsl', macBcWgsl, ['bc_u', 'bc_v'] as const),
       ComputeKernel.createMany(gpu, 'advect.wgsl', advectWgsl, ['advect_u', 'advect_v'] as const),
       ComputeKernel.createMany(gpu, 'viscosity.wgsl', viscosityWgsl, ['diffuse_u', 'diffuse_v'] as const),
@@ -306,6 +313,7 @@ export class SimulationEngine {
       dropSystem,
       combSystem,
       turbulence,
+      velocityField,
       bcKernels,
       advectKernels,
       viscKernels,
@@ -996,6 +1004,11 @@ export class SimulationEngine {
     );
   }
 
+  /** Injects an arbitrary 2D vector field (e.g. from image import or preset) into the MAC velocity grid. */
+  async applyVelocityField(field: VelocityFieldSpec): Promise<void> {
+    await this.applyOp({ type: 'apply-velocity-field', field }, true);
+  }
+
   /**
    * Resets marbling strokes/velocity cleanly while preserving the active palette, paper color,
    * and boundary settings (reloads the current preset base). Undoable via the snapshot stack.
@@ -1424,6 +1437,7 @@ export class SimulationEngine {
     this.dropSystem.clearBindCaches();
     this.combSystem.clearBindCaches();
     this.turbulence.clearBindCaches();
+    this.velocityField.clearBindCaches();
   }
 
   private writeSimParams(dt: number): void {
@@ -2645,6 +2659,43 @@ export class SimulationEngine {
         continue;
       }
 
+      if (op.type === 'velocity-brush') {
+        this.resetDragObstacleBurst();
+        explicitBuoyancy = false;
+        explicitPalette = { ...NO_EXPLICIT_PALETTE };
+        explicitTurbulence = { ...NO_EXPLICIT_TURBULENCE };
+        const runStart = i;
+        while (i < ops.length && ops[i].type === 'velocity-brush') {
+          i++;
+        }
+        for (let k = runStart; k < i; k++) {
+          const cur = ops[k] as Extract<RecipeOp, { type: 'velocity-brush' }>;
+          const isLast = k === i - 1;
+          this.velocityField.submitVelocityBrush(
+            this.grid,
+            boundaryModeToInt(this.config.bcX),
+            boundaryModeToInt(this.config.bcY),
+            cur,
+          );
+          if (record) {
+            const logged: Extract<RecipeOp, { type: 'velocity-brush' }> = { ...cur };
+            if (!isLast) {
+              logged.project = false;
+            } else {
+              delete logged.project;
+            }
+            this.recipeLog.push(logged);
+          }
+        }
+        const encoder = this.gpu.device.createCommandEncoder({ label: 'op:velocity-brush-project' });
+        const polish = this.config.mgpcgIters > 0 ? Math.min(2, this.config.mgpcgIters) : 0;
+        this.encodeBoundaryAndProject(encoder, this.config.mgpcgIters, polish);
+        this.flowMap.resetVelocityWindow(encoder, this.grid);
+        this.pendingVelWindowReset = false;
+        this.gpu.device.queue.submit([encoder.finish()]);
+        continue;
+      }
+
       if (op.type === 'splat-dye') {
         this.resetDragObstacleBurst();
         explicitBuoyancy = false;
@@ -2742,6 +2793,47 @@ export class SimulationEngine {
         } else {
           this.pendingVelWindowReset = true;
         }
+        break;
+      }
+
+      case 'velocity-brush': {
+        this.velocityField.submitVelocityBrush(
+          this.grid,
+          boundaryModeToInt(this.config.bcX),
+          boundaryModeToInt(this.config.bcY),
+          op,
+        );
+        if (op.project !== false) {
+          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:velocity-brush-project' });
+          const polish = this.config.mgpcgIters > 0 ? Math.min(2, this.config.mgpcgIters) : 0;
+          this.encodeBoundaryAndProject(encoder, this.config.mgpcgIters, polish);
+          this.flowMap.resetVelocityWindow(encoder, this.grid);
+          this.pendingVelWindowReset = false;
+          this.gpu.device.queue.submit([encoder.finish()]);
+        } else {
+          this.pendingVelWindowReset = true;
+        }
+        break;
+      }
+
+      case 'apply-velocity-field': {
+        this.velocityField.submitInjectVelocityField(
+          this.grid,
+          boundaryModeToInt(this.config.bcX),
+          boundaryModeToInt(this.config.bcY),
+          op.field,
+          (encoder) => {
+            const iters = Math.max(this.config.mgpcgIters, 10);
+            const polish = iters > 0 ? Math.min(2, iters) : 0;
+            this.encodeBoundaryAndProject(encoder, iters, polish);
+            this.flowMap.resetVelocityWindow(encoder, this.grid);
+            this.pendingVelWindowReset = false;
+          },
+        );
+        loggedOverride = {
+          type: 'apply-velocity-field',
+          field: structuredClone(op.field),
+        };
         break;
       }
 
@@ -3518,6 +3610,7 @@ export class SimulationEngine {
     this.dropSystem.destroy();
     this.combSystem.destroy();
     this.turbulence.destroy();
+    this.velocityField.destroy();
     this.flowMap.destroy();
     this.grid.destroy();
     this.renderer.destroy();

@@ -11,6 +11,7 @@ import type {
   RecipeOp,
   SimConfig,
   SimMetrics,
+  VelocityFieldSpec,
   ViewMode,
   WorkflowName,
 } from './types';
@@ -60,6 +61,7 @@ export interface MarblingDebugApi {
     seed?: number;
     steps?: number;
   }): Promise<void>;
+  applyVelocityField(field: VelocityFieldSpec): Promise<void>;
   capturePNG(opts?: { viewMode?: ViewMode; tiled?: boolean; size?: number; dpi?: number }): Promise<string>;
   getErrors(): GpuDiagnosticError[];
   clearErrors(): void;
@@ -230,6 +232,12 @@ export function attachDebugApi(
       steps?: number;
     }) {
       await engine.applyCurlNoise(opts);
+      await engine.gpu.device.queue.onSubmittedWorkDone();
+      engine.render();
+      onUiSync();
+    },
+    async applyVelocityField(field: VelocityFieldSpec) {
+      await engine.applyVelocityField(field);
       await engine.gpu.device.queue.onSubmittedWorkDone();
       engine.render();
       onUiSync();

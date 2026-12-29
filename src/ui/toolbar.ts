@@ -122,6 +122,13 @@ export function createToolbar(
   addButton('drop', 'Drop', '4', () => selectTool('drop'));
   addButton('suminagashi', 'Sumi', '5', () => selectTool('suminagashi'));
   addButton('comb', 'Comb', '6', () => selectTool('comb'));
+  addButton(
+    'velocity',
+    'Vel',
+    '7',
+    () => selectTool('velocity'),
+    'Direct velocity-field brush (Right/Alt flips vortex/radial sign) (7)',
+  );
   addSep();
 
   addButton('distort', 'Distort', 'D', triggerDistort, 'Inject divergence-free 2D Curl Noise (D)');
@@ -144,7 +151,7 @@ export function createToolbar(
 
   const sync = () => {
     const activeTool = viewport.getTool();
-    for (const tool of ['stir', 'dye', 'obstacle', 'drop', 'suminagashi', 'comb'] as const) {
+    for (const tool of ['stir', 'dye', 'obstacle', 'drop', 'suminagashi', 'comb', 'velocity'] as const) {
       buttons.get(tool)?.classList.toggle('active', activeTool === tool);
     }
     undoBtn.disabled = !engine.canUndo();
@@ -189,6 +196,9 @@ export function createToolbar(
         break;
       case '6':
         selectTool('comb');
+        break;
+      case '7':
+        selectTool('velocity');
         break;
       case 'd':
         triggerDistort();

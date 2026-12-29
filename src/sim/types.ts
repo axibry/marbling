@@ -1,4 +1,5 @@
 import type { CombMode, CombPass, CombPatternName } from './combMath';
+import type { VelocityBrushMode, VelocityFieldSpec } from './velocityField';
 export {
   VALID_COMB_MODES,
   VALID_COMB_PATTERNS,
@@ -9,6 +10,18 @@ export {
   type CombPatternName,
   type CombStroke,
 } from './combMath';
+export {
+  VALID_VELOCITY_BRUSH_MODES,
+  VALID_VELOCITY_FIELD_BLENDS,
+  VALID_VELOCITY_IMAGE_MODES,
+  isValidVelocityBrushMode,
+  isValidVelocityFieldBlend,
+  isValidVelocityImageMode,
+  type VelocityBrushMode,
+  type VelocityFieldBlend,
+  type VelocityFieldSpec,
+  type VelocityImageMode,
+} from './velocityField';
 
 export const VALID_BOUNDARY_MODES = ['periodic', 'walled', 'inflow'] as const;
 export type BoundaryMode = (typeof VALID_BOUNDARY_MODES)[number];
@@ -24,7 +37,7 @@ export const VALID_VIEW_MODES = [
 ] as const;
 export type ViewMode = (typeof VALID_VIEW_MODES)[number];
 
-export type ToolMode = 'stir' | 'dye' | 'obstacle' | 'drop' | 'suminagashi' | 'comb';
+export type ToolMode = 'stir' | 'dye' | 'obstacle' | 'drop' | 'suminagashi' | 'comb' | 'velocity';
 
 export const VALID_PRESETS = [
   'swirl',
@@ -263,6 +276,8 @@ export interface SimConfig {
   combPattern: CombPatternName;
   curlNoiseStrength: number;
   curlNoiseScale: number;
+  velocityBrushMode: VelocityBrushMode;
+  velocityFieldStrength: number;
   exportDpi: number;
   seed: number;
   preset: PresetName;
@@ -320,6 +335,8 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   combPattern: 'bouquet',
   curlNoiseStrength: 0.9,
   curlNoiseScale: 4,
+  velocityBrushMode: 'vortex-cw',
+  velocityFieldStrength: 1.0,
   exportDpi: 300,
   seed: 42,
   preset: 'swirl',
@@ -397,6 +414,22 @@ export type RecipeOp =
       scale?: number;
       seed?: number;
       steps?: number;
+    }
+  | {
+      type: 'velocity-brush';
+      x0: number;
+      y0: number;
+      x1: number;
+      y1: number;
+      radius: number;
+      strength: number;
+      mode: VelocityBrushMode;
+      /** When false, applies velocity brush without running pressure projection (part of a coalesced batch). Defaults to true. */
+      project?: boolean;
+    }
+  | {
+      type: 'apply-velocity-field';
+      field: VelocityFieldSpec;
     }
   | {
       type: 'set-palette';

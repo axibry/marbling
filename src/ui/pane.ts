@@ -2,9 +2,15 @@ import { Pane } from 'tweakpane';
 import type { SimulationEngine } from '../sim/engine';
 import { DEFAULT_AIRFOIL_ASPECT, DEFAULT_ELLIPSE_ASPECT } from '../sim/obstacles';
 import { computeReynoldsNumber } from '../sim/turbulenceMath';
+import {
+  decodeRgbaToVelocityField,
+  generatePresetVelocityField,
+  type VelocityFieldBlend,
+  type VelocityImageMode,
+} from '../sim/velocityField';
 import { clonePigments, type SimConfig, type SimMetrics } from '../sim/types';
 import { VALID_WORKFLOWS, WORKFLOW_PRESETS } from '../sim/workflows';
-import { exportPngFile, exportRecipeFile, promptTextFile } from './export';
+import { exportPngFile, exportRecipeFile, promptImageFile, promptTextFile } from './export';
 
 export interface PaneController {
   syncFromEngine(): void;
@@ -561,6 +567,109 @@ export function createControlPane(
 
   toolFolder.addButton({ title: 'Clear Obstacles' }).on('click', () => {
     void engine.applyOp({ type: 'clear-obstacles' }).then(() => engine.render());
+  });
+
+  // --- Velocity Field Brush & Image Import ---
+  const velFieldUi: { importMode: VelocityImageMode; blend: VelocityFieldBlend } = {
+    importMode: 'rg-vector',
+    blend: 'add',
+  };
+  const velFolder = pane.addFolder({ title: 'Velocity Field', expanded: false });
+  velFolder
+    .addBinding(state, 'velocityBrushMode', {
+      label: 'Vel Brush',
+      options: {
+        'Vortex CW': 'vortex-cw',
+        'Vortex CCW': 'vortex-ccw',
+        'Radial Out': 'radial-out',
+        'Radial In': 'radial-in',
+        Directional: 'directional',
+      },
+    })
+    .on('change', (ev) => applyPatch({ velocityBrushMode: ev.value }));
+
+  velFolder
+    .addBinding(state, 'velocityFieldStrength', {
+      label: 'Field Force',
+      min: 0.1,
+      max: 5.0,
+      step: 0.1,
+    })
+    .on('change', (ev) => applyPatch({ velocityFieldStrength: ev.value }));
+
+  velFolder.addBinding(velFieldUi, 'importMode', {
+    label: 'Import Mode',
+    options: {
+      'RG Vector Map': 'rg-vector',
+      'Luminance Curl': 'luma-curl',
+    },
+  });
+
+  velFolder.addBinding(velFieldUi, 'blend', {
+    label: 'Field Blend',
+    options: {
+      Add: 'add',
+      Replace: 'replace',
+    },
+  });
+
+  velFolder.addButton({ title: 'Import Vector Image' }).on('click', () => {
+    promptImageFile(
+      async (rgba, w, h, filename) => {
+        const spec = decodeRgbaToVelocityField(rgba, w, h, {
+          maxRes: 64,
+          mode: velFieldUi.importMode,
+          strength: state.velocityFieldStrength,
+          blend: velFieldUi.blend,
+          label: filename,
+        });
+        await engine.applyVelocityField(spec);
+        engine.render();
+        syncFromEngine();
+        onNotice?.(
+          `Applied velocity field from ${filename} (${spec.width}×${spec.height}, ${velFieldUi.importMode}).`,
+        );
+      },
+      (err) => {
+        onNotice?.(`Vector import failed: ${err instanceof Error ? err.message : String(err)}`);
+      },
+    );
+  });
+
+  velFolder.addButton({ title: 'Vortex Lattice' }).on('click', () => {
+    const spec = generatePresetVelocityField(
+      'vortex-lattice',
+      32,
+      state.velocityFieldStrength,
+      velFieldUi.blend,
+    );
+    void engine
+      .applyVelocityField(spec)
+      .then(() => {
+        engine.render();
+        syncFromEngine();
+      })
+      .catch((err) => {
+        onNotice?.(`Velocity field failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  });
+
+  velFolder.addButton({ title: 'Swirl Ring' }).on('click', () => {
+    const spec = generatePresetVelocityField(
+      'swirl-ring',
+      32,
+      state.velocityFieldStrength,
+      velFieldUi.blend,
+    );
+    void engine
+      .applyVelocityField(spec)
+      .then(() => {
+        engine.render();
+        syncFromEngine();
+      })
+      .catch((err) => {
+        onNotice?.(`Velocity field failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
   });
 
   // --- Display, Export & History ---

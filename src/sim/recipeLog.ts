@@ -74,6 +74,8 @@ export const RECIPE_STATE_KEYS = [
   'combPattern',
   'curlNoiseStrength',
   'curlNoiseScale',
+  'velocityBrushMode',
+  'velocityFieldStrength',
 ] as const;
 
 export function buildInitialRecipe(config: SimConfig, name: PresetName): RecipeOp[] {
@@ -242,7 +244,7 @@ export class RecipeLog {
       return;
     }
     const logged = structuredClone(loggedOverride ?? op);
-    if (logged.type === 'stir' && logged.project === true) {
+    if ((logged.type === 'stir' || logged.type === 'velocity-brush') && logged.project === true) {
       delete logged.project;
     }
     this.ops.push(logged);

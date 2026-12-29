@@ -100,3 +100,65 @@ export function promptTextFile(
   input.addEventListener('cancel', cleanup);
   input.click();
 }
+
+/**
+ * Opens a hidden browser file picker for PNG/JPG/WebP/SVG images, decodes RGBA pixels via an
+ * offscreen 2D canvas, and invokes `onImageData`.
+ */
+export function promptImageFile(
+  onImageData: (
+    rgba: Uint8ClampedArray,
+    width: number,
+    height: number,
+    filename: string,
+  ) => void | Promise<void>,
+  onError?: (err: unknown) => void,
+): void {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/png,image/jpeg,image/webp,image/svg+xml,.png,.jpg,.jpeg,.webp,.svg';
+  input.style.display = 'none';
+  document.body.appendChild(input);
+
+  const cleanup = () => {
+    if (input.parentNode) input.parentNode.removeChild(input);
+  };
+
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0];
+    cleanup();
+    if (!file) return;
+    const objUrl = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.decoding = 'async';
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error(`Failed to decode image "${file.name}".`));
+        img.src = objUrl;
+      });
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (w < 2 || h < 2) {
+        throw new Error(`Image "${file.name}" is too small (${w}×${h}).`);
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Failed to create 2D canvas for image decoding.');
+      }
+      ctx.drawImage(img, 0, 0, w, h);
+      const data = ctx.getImageData(0, 0, w, h).data;
+      await onImageData(data, w, h, file.name);
+    } catch (err) {
+      if (onError) onError(err);
+      else console.error(err);
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  });
+  input.addEventListener('cancel', cleanup);
+  input.click();
+}

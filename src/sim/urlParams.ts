@@ -1,4 +1,5 @@
 import { OBSTACLE_ASPECT_MAX, OBSTACLE_ASPECT_MIN } from './obstacles';
+import { VELOCITY_FIELD_MAX_STRENGTH } from './velocityField';
 import {
   MAX_PIGMENTS,
   isValidAdvectionMode,
@@ -10,6 +11,7 @@ import {
   isValidOpticalMode,
   isValidPreset,
   isValidSimRes,
+  isValidVelocityBrushMode,
   isValidViewMode,
   isValidWallSlipMode,
   isValidWorkflow,
@@ -233,6 +235,20 @@ export function parseUrlState(search: string): ParsedUrlState {
   const curlNoiseStrength = parseNum(qs.get('curlNoiseStrength'));
   if (curlNoiseStrength !== undefined && curlNoiseStrength >= 0 && curlNoiseStrength <= 10) {
     configPatch.curlNoiseStrength = curlNoiseStrength;
+  }
+
+  const velocityBrushMode = qs.get('velocityBrushMode');
+  if (isValidVelocityBrushMode(velocityBrushMode)) {
+    configPatch.velocityBrushMode = velocityBrushMode;
+  }
+
+  const velocityFieldStrength = parseNum(qs.get('velocityFieldStrength'));
+  if (
+    velocityFieldStrength !== undefined &&
+    velocityFieldStrength > 0 &&
+    velocityFieldStrength <= VELOCITY_FIELD_MAX_STRENGTH
+  ) {
+    configPatch.velocityFieldStrength = velocityFieldStrength;
   }
 
   const exportDpi = parseNum(qs.get('exportDpi'));
