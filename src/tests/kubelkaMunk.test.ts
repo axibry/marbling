@@ -239,11 +239,11 @@ describe('Thin-film Kubelka-Munk optical model (Milestone 3)', () => {
     }).computePigmentSwatchPreview;
 
     expect(curated.map((p) => p.id)).toEqual([
+      'prussian-blue',
       'traditional-ebru',
+      'coral-teal',
       'suminagashi-ink',
       'jovian-ochre',
-      'indigo-gold',
-      'botanical',
     ]);
     for (const preset of curated) {
       expect(preset.name.length).toBeGreaterThan(0);
@@ -264,12 +264,12 @@ describe('Thin-film Kubelka-Munk optical model (Milestone 3)', () => {
       }
     }
 
-    const preview = previewFn({ color: '#174061', opacity: 0.65 }, '#f4efe6');
+    const preview = previewFn({ color: '#162c46', opacity: 0.78 }, '#f4f1ea');
     expect(preview.thinHex).toMatch(/^#[0-9a-f]{6}$/);
     expect(preview.midHex).toMatch(/^#[0-9a-f]{6}$/);
     expect(preview.thickHex).toMatch(/^#[0-9a-f]{6}$/);
 
-    const paperRgb = hexToRgbNormalized('#f4efe6');
+    const paperRgb = hexToRgbNormalized('#f4f1ea');
     const dist = (hex: string) => {
       const rgb = hexToRgbNormalized(hex);
       return Math.hypot(rgb[0] - paperRgb[0], rgb[1] - paperRgb[1], rgb[2] - paperRgb[2]);
@@ -277,4 +277,46 @@ describe('Thin-film Kubelka-Munk optical model (Milestone 3)', () => {
     expect(dist(preview.thinHex)).toBeLessThan(dist(preview.midHex));
     expect(dist(preview.midHex)).toBeLessThan(dist(preview.thickHex));
   });
+
+  it('generates harmonious marbling palettes with dark anchor, light separator, and bounded mineral saturation', () => {
+    const rgbToHsl = (hex: string): [number, number, number] => {
+      const [r, g, b] = hexToRgbNormalized(hex);
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      const l = 0.5 * (max + min);
+      const d = max - min;
+      if (d < 1e-6) return [0, 0, l];
+      const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      let h = 0;
+      if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+      else if (max === g) h = ((b - r) / d + 2) * 60;
+      else h = ((r - g) / d + 4) * 60;
+      return [h, s, l];
+    };
+
+    for (let seed = 1; seed <= 30; seed++) {
+      const pal = generateMarblingPalette(seed * 97, 5, 'marbling');
+      expect(isValidHexColor(pal.paperColor)).toBe(true);
+      const active = pal.pigments.slice(0, 5).map((p) => rgbToHsl(p.color));
+      const minL = Math.min(...active.map(([, , l]) => l));
+      const maxL = Math.max(...active.map(([, , l]) => l));
+      const maxS = Math.max(...active.map(([, s]) => s));
+      // Every generated marbling palette has a deep tonal anchor, a light cream separator, and restrained saturation
+      expect(minL, `seed=${seed} dark anchor`).toBeLessThanOrEqual(0.32);
+      expect(maxL, `seed=${seed} light separator`).toBeGreaterThanOrEqual(0.78);
+      expect(maxS, `seed=${seed} mineral saturation`).toBeLessThanOrEqual(0.72);
+    }
+
+    // Suminagashi generator keeps a deep charcoal/ink anchor and subdued ink-wash saturation
+    for (let seed = 1; seed <= 10; seed++) {
+      const sumi = generateMarblingPalette(seed * 53, 4, 'suminagashi');
+      const [, anchorS, anchorL] = rgbToHsl(sumi.pigments[0].color);
+      expect(anchorL).toBeLessThanOrEqual(0.24);
+      expect(anchorS).toBeLessThanOrEqual(0.36);
+      for (const p of sumi.pigments.slice(0, 4)) {
+        expect(rgbToHsl(p.color)[1]).toBeLessThanOrEqual(0.46);
+      }
+    }
+  });
 });
+

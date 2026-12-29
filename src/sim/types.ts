@@ -204,14 +204,14 @@ export function computeViscositySorParams(alpha: number): { omega: number; iters
 }
 
 export const DEFAULT_PIGMENTS: readonly PigmentSpec[] = [
-  { color: '#174b78', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
-  { color: '#eb9c3d', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
-  { color: '#2e9e99', opacity: 0.65, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
-  { color: '#e05b52', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
-  { color: '#75479e', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
-  { color: '#f0d99e', opacity: 0.65, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
-  { color: '#3b7a57', opacity: 0.65, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
-  { color: '#c83e5b', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#1d3550', opacity: 0.74, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#d8a856', opacity: 0.66, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#5a8178', opacity: 0.66, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#c45c44', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#ede4d2', opacity: 0.72, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#3d5f73', opacity: 0.68, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#8f463b', opacity: 0.72, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
+  { color: '#2a2c34', opacity: 0.78, density: 0.0, viscosity: 1.0, surfactant: 1.0 },
 ];
 
 export function clonePigments(pigments: readonly PigmentSpec[]): PigmentSpec[] {

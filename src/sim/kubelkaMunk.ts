@@ -163,7 +163,7 @@ export function evalKubelkaMunkRgb(
 
 /**
  * Returns curated default 8-channel pigment palette and paper color for each built-in preset.
- * Preserves Milestone 1/2 visual aesthetics while activating physical Kubelka-Munk & density specs.
+ * Tuned for mineral marbling harmony and clear dark-to-light Kubelka-Munk value contrast.
  */
 export function buildDefaultPresetPalette(preset: PresetName): {
   paperColor: string;
@@ -171,43 +171,44 @@ export function buildDefaultPresetPalette(preset: PresetName): {
   numColors: number;
 } {
   if (preset === 'shear-jet') {
-    const base = clonePigments(DEFAULT_PIGMENTS);
-    const jovianColors = ['#dbc7a8', '#c27347', '#855c47', '#ede3cc', '#a66b46', '#6b4d3e', '#d6b68a', '#4a5568'];
-    for (let i = 0; i < MAX_PIGMENTS; i++) {
-      base[i].color = jovianColors[i];
-      base[i].opacity = 0.72;
-    }
-    return { paperColor: '#e8dcc8', pigments: base, numColors: 4 };
+    const jovian = CURATED_PALETTES.find((p) => p.id === 'jovian-ochre')!;
+    return {
+      paperColor: jovian.paperColor,
+      pigments: clonePigments(jovian.pigments),
+      numColors: 4,
+    };
   }
 
   if (preset === 'channel-obstacle') {
     const base = clonePigments(DEFAULT_PIGMENTS);
-    base[0] = { color: '#1c4d7a', opacity: 0.78, density: 0.0, viscosity: 1.0, surfactant: 1.0 };
-    base[1] = { color: '#edab47', opacity: 0.78, density: 0.0, viscosity: 1.0, surfactant: 1.0 };
-    return { paperColor: '#f4efe6', pigments: base, numColors: 2 };
+    base[0] = { color: '#1d3550', opacity: 0.78, density: 0.0, viscosity: 1.0, surfactant: 1.0 };
+    base[1] = { color: '#d8a856', opacity: 0.76, density: 0.0, viscosity: 1.0, surfactant: 1.0 };
+    return { paperColor: '#f5f0e6', pigments: base, numColors: 2 };
   }
 
   if (preset === 'rayleigh-taylor') {
     const base = clonePigments(DEFAULT_PIGMENTS);
-    // Light saffron-amber lower layer (density = -1), heavy marine-cobalt upper layer (density = +1)
-    base[0] = { color: '#f2a838', opacity: 0.85, density: -1.0, viscosity: 1.0, surfactant: 1.0 };
-    base[1] = { color: '#173875', opacity: 0.85, density: 1.0, viscosity: 1.0, surfactant: 1.0 };
-    return { paperColor: '#f4efe6', pigments: base, numColors: 2 };
+    // Light warm ochre lower layer (density = -1), heavy deep indigo-cobalt upper layer (density = +1)
+    base[0] = { color: '#e5a246', opacity: 0.84, density: -1.0, viscosity: 1.0, surfactant: 1.0 };
+    base[1] = { color: '#1a365d', opacity: 0.86, density: 1.0, viscosity: 1.0, surfactant: 1.0 };
+    return { paperColor: '#f5f0e6', pigments: base, numColors: 2 };
   }
 
   if (preset === 'stone') {
-    const base = clonePigments(DEFAULT_PIGMENTS);
-    const stoneColors = ['#183a5c', '#d85c4a', '#268a86', '#e8b954', '#5c3c7e', '#3a7a5c', '#c93f5d', '#2b2d42'];
-    for (let i = 0; i < MAX_PIGMENTS; i++) {
-      base[i].color = stoneColors[i];
-      base[i].opacity = 0.62;
-    }
-    return { paperColor: '#f5f0e6', pigments: base, numColors: 5 };
+    const ebru = CURATED_PALETTES.find((p) => p.id === 'traditional-ebru')!;
+    return {
+      paperColor: ebru.paperColor,
+      pigments: clonePigments(ebru.pigments),
+      numColors: ebru.numColors,
+    };
   }
 
-  // swirl & vortex-pair: slot 0 deep marine-indigo, slot 1 terracotta-coral (ensures strong blue/warm contrast for inflow bands too)
-  const base = clonePigments(DEFAULT_PIGMENTS);
-  return { paperColor: '#f4efe6', pigments: base, numColors: 5 };
+  // swirl & vortex-pair: deep indigo slate & warm ochre lead slots with mineral Ebru companions
+  return {
+    paperColor: '#f5f0e6',
+    pigments: clonePigments(DEFAULT_PIGMENTS),
+    numColors: 5,
+  };
 }
 
 function hslToHex(hDeg: number, s: number, l: number): string {
@@ -228,9 +229,15 @@ function hslToHex(hDeg: number, s: number, l: number): string {
   return rgbToHex(hue2rgb(h + 1 / 3), hue2rgb(h), hue2rgb(h - 1 / 3));
 }
 
+function wrapHue(h: number): number {
+  return ((h % 360) + 360) % 360;
+}
+
 /**
- * Generates a deterministic, artistically balanced 8-pigment marbling palette from a PRNG seed.
- * Uses split-complementary / Ebru tonal anchors so random refreshes stay rich and harmonious.
+ * Generates a deterministic, artistically harmonious 8-pigment marbling palette from a PRNG seed.
+ * Uses constrained mineral color-harmony grammars (monochrome tonal ramp + cream, analogous triad,
+ * two-pole complementary marbling, or jewel anchor + earth tones) with clear dark-to-light value
+ * hierarchy and bounded pigment saturation instead of clashing rainbow hue hops.
  */
 export function generateMarblingPalette(
   seed: number,
@@ -238,63 +245,143 @@ export function generateMarblingPalette(
   style: 'marbling' | 'suminagashi' | 'jovian' = 'marbling',
 ): { paperColor: string; pigments: PigmentSpec[] } {
   const rng = new SeededRng(seed >>> 0);
-  const baseHue = rng.next() * 360;
-  const goldenAngle = 137.508;
   const count = Math.max(2, Math.min(MAX_PIGMENTS, Math.round(numColors)));
 
-  const pigments: PigmentSpec[] = [];
-  for (let i = 0; i < MAX_PIGMENTS; i++) {
-    const hue = (baseHue + i * goldenAngle + (rng.next() - 0.5) * 18) % 360;
-    let sat: number;
-    let lig: number;
-    let opacity: number;
+  if (style === 'suminagashi') {
+    // Pine-soot dark anchor + cohesive cool/warm muted ink wash tints on warm washi
+    const tintHue = [205, 192, 222, 168, 28, 252][Math.floor(rng.next() * 6)] + (rng.next() - 0.5) * 18;
+    const accentHue = wrapHue(tintHue + (rng.next() < 0.5 ? 28 : -28));
+    const slots: Array<[number, number, number, number]> = [
+      [tintHue, 0.14 + rng.next() * 0.12, 0.13 + rng.next() * 0.06, 0.1 + rng.next() * 0.06],
+      [tintHue, 0.24 + rng.next() * 0.18, 0.30 + rng.next() * 0.10, 0.12 + rng.next() * 0.06],
+      [wrapHue(tintHue + 10), 0.14 + rng.next() * 0.14, 0.52 + rng.next() * 0.10, 0.08 + rng.next() * 0.06],
+      [accentHue, 0.24 + rng.next() * 0.18, 0.42 + rng.next() * 0.10, 0.12 + rng.next() * 0.06],
+      [wrapHue(tintHue - 12), 0.26 + rng.next() * 0.16, 0.23 + rng.next() * 0.08, 0.14 + rng.next() * 0.05],
+      [tintHue, 0.10 + rng.next() * 0.10, 0.66 + rng.next() * 0.08, 0.08 + rng.next() * 0.05],
+      [wrapHue(accentHue + 14), 0.18 + rng.next() * 0.14, 0.34 + rng.next() * 0.10, 0.12 + rng.next() * 0.06],
+      [36 + rng.next() * 10, 0.20 + rng.next() * 0.12, 0.60 + rng.next() * 0.10, 0.10 + rng.next() * 0.05],
+    ];
+    return {
+      paperColor: '#f7f4ec',
+      pigments: slots.map(([h, s, l, op]) => ({
+        color: hslToHex(h, s, l),
+        opacity: op,
+        density: 0,
+        viscosity: 1.0,
+        surfactant: 0.96 + rng.next() * 0.16,
+      })),
+    };
+  }
 
-    if (style === 'suminagashi') {
-      sat = i === 0 ? 0.15 + rng.next() * 0.2 : 0.48 + rng.next() * 0.28;
-      lig = i === 0 ? 0.14 + rng.next() * 0.1 : 0.34 + rng.next() * 0.24;
-      opacity = 0.08 + rng.next() * 0.12;
-    } else if (style === 'jovian') {
-      const warmHue = 18 + ((i * 23 + rng.next() * 14) % 48);
-      sat = 0.32 + rng.next() * 0.32;
-      lig = 0.28 + ((i % 4) * 0.18) + rng.next() * 0.08;
-      opacity = 0.65 + rng.next() * 0.18;
-      pigments.push({
-        color: hslToHex(warmHue, sat, Math.min(0.86, lig)),
-        opacity,
+  if (style === 'jovian') {
+    const baseWarm = 20 + rng.next() * 20; // ochre / sienna / terracotta band
+    const slateHue = 205 + rng.next() * 20;
+    const specs: Array<[number, number, number, number]> = [
+      [baseWarm, 0.44 + rng.next() * 0.14, 0.46 + rng.next() * 0.08, 0.74],
+      [baseWarm + 14, 0.32 + rng.next() * 0.12, 0.77 + rng.next() * 0.06, 0.7],
+      [baseWarm - 6, 0.34 + rng.next() * 0.14, 0.32 + rng.next() * 0.07, 0.76],
+      [baseWarm + 18, 0.28 + rng.next() * 0.10, 0.87 + rng.next() * 0.05, 0.68],
+      [baseWarm + 5, 0.40 + rng.next() * 0.14, 0.56 + rng.next() * 0.08, 0.74],
+      [baseWarm - 8, 0.28 + rng.next() * 0.12, 0.22 + rng.next() * 0.06, 0.78],
+      [baseWarm + 12, 0.42 + rng.next() * 0.12, 0.67 + rng.next() * 0.07, 0.7],
+      [slateHue, 0.16 + rng.next() * 0.10, 0.38 + rng.next() * 0.08, 0.74],
+    ];
+    return {
+      paperColor: hslToHex(baseWarm + 14, 0.28, 0.89),
+      pigments: specs.map(([h, s, l, op]) => ({
+        color: hslToHex(h, s, l),
+        opacity: op,
         density: 0,
         viscosity: 1.0,
         surfactant: 1.0,
-      });
-      continue;
-    } else {
-      // Traditional Ebru / Stone marbling: alternating deep anchors and luminous accents
-      const isDeep = i % 3 === 0;
-      const isLight = i % 3 === 2 && i < count;
-      sat = isDeep ? 0.52 + rng.next() * 0.25 : 0.62 + rng.next() * 0.26;
-      lig = isDeep
-        ? 0.22 + rng.next() * 0.12
-        : isLight
-          ? 0.64 + rng.next() * 0.14
-          : 0.42 + rng.next() * 0.14;
-      opacity = 0.58 + rng.next() * 0.16;
-    }
-
-    pigments.push({
-      color: hslToHex(hue, sat, lig),
-      opacity,
-      density: 0.0,
-      viscosity: 1.0,
-      surfactant: 0.9 + rng.next() * 0.25,
-    });
+      })),
+    };
   }
 
-  const paperColor =
-    style === 'suminagashi'
-      ? '#f7f4ec'
-      : style === 'jovian'
-        ? '#e8dcc8'
-        : hslToHex(36 + rng.next() * 14, 0.26, 0.93);
+  // Traditional & creative marbling: sample one of 4 restrained color-harmony grammars
+  const scheme = Math.floor(rng.next() * 4);
+  const baseHue = rng.next() * 360;
+  const creamHue = 36 + rng.next() * 12;
+  const slots: Array<[number, number, number, number]> = [];
 
+  if (scheme === 0) {
+    // 0: Monochrome tonal ramp + warm cream + subtle complementary glint (Amanda's blue bouquet style)
+    const drift = rng.next() < 0.5 ? 1 : -1;
+    const glintHue = wrapHue(baseHue + 165 + (rng.next() - 0.5) * 30);
+    slots.push(
+      [wrapHue(baseHue - 8 * drift), 0.44 + rng.next() * 0.14, 0.19 + rng.next() * 0.06, 0.78],
+      [wrapHue(baseHue), 0.42 + rng.next() * 0.14, 0.35 + rng.next() * 0.07, 0.7],
+      [wrapHue(baseHue + 8 * drift), 0.34 + rng.next() * 0.14, 0.54 + rng.next() * 0.07, 0.66],
+      [wrapHue(baseHue + 14 * drift), 0.28 + rng.next() * 0.12, 0.75 + rng.next() * 0.06, 0.64],
+      [creamHue, 0.24 + rng.next() * 0.10, 0.88 + rng.next() * 0.04, 0.72],
+      [wrapHue(baseHue - 16 * drift), 0.38 + rng.next() * 0.14, 0.27 + rng.next() * 0.06, 0.74],
+      [wrapHue(baseHue + 18 * drift), 0.26 + rng.next() * 0.12, 0.65 + rng.next() * 0.06, 0.64],
+      [glintHue, 0.38 + rng.next() * 0.14, 0.56 + rng.next() * 0.08, 0.68],
+    );
+  } else if (scheme === 1) {
+    // 1: Analogous triad + parchment cream + deep ink anchor
+    const span = 24 + rng.next() * 14;
+    const hA = wrapHue(baseHue);
+    const hB = wrapHue(baseHue + span);
+    const hC = wrapHue(baseHue - span);
+    slots.push(
+      [hA, 0.44 + rng.next() * 0.14, 0.21 + rng.next() * 0.06, 0.76],
+      [hB, 0.46 + rng.next() * 0.14, 0.50 + rng.next() * 0.08, 0.68],
+      [hC, 0.36 + rng.next() * 0.14, 0.42 + rng.next() * 0.08, 0.66],
+      [hB, 0.30 + rng.next() * 0.12, 0.74 + rng.next() * 0.06, 0.64],
+      [creamHue, 0.24 + rng.next() * 0.10, 0.88 + rng.next() * 0.04, 0.72],
+      [hC, 0.40 + rng.next() * 0.14, 0.28 + rng.next() * 0.06, 0.72],
+      [hA, 0.30 + rng.next() * 0.12, 0.63 + rng.next() * 0.06, 0.64],
+      [hA, 0.16 + rng.next() * 0.10, 0.16 + rng.next() * 0.05, 0.8],
+    );
+  } else if (scheme === 2) {
+    // 2: Two-pole complementary marbling (e.g., deep teal + warm coral + sand/ivory)
+    const compHue = wrapHue(baseHue + 168 + (rng.next() - 0.5) * 24);
+    slots.push(
+      [baseHue, 0.46 + rng.next() * 0.14, 0.21 + rng.next() * 0.06, 0.76],
+      [compHue, 0.50 + rng.next() * 0.14, 0.54 + rng.next() * 0.08, 0.68],
+      [wrapHue(baseHue + 12), 0.36 + rng.next() * 0.14, 0.42 + rng.next() * 0.07, 0.66],
+      [wrapHue(compHue + 14), 0.38 + rng.next() * 0.14, 0.74 + rng.next() * 0.06, 0.66],
+      [creamHue, 0.24 + rng.next() * 0.10, 0.89 + rng.next() * 0.04, 0.72],
+      [wrapHue(compHue - 10), 0.42 + rng.next() * 0.14, 0.38 + rng.next() * 0.07, 0.72],
+      [wrapHue(baseHue - 10), 0.26 + rng.next() * 0.12, 0.66 + rng.next() * 0.06, 0.62],
+      [baseHue, 0.22 + rng.next() * 0.10, 0.16 + rng.next() * 0.04, 0.8],
+    );
+  } else {
+    // 3: Classic mineral earth & jewel anchor (indigo/spruce/plum + ochre/terracotta/sage/cream)
+    const jewelHues = [210, 190, 152, 265, 345];
+    const jewelHue = wrapHue(jewelHues[Math.floor(rng.next() * jewelHues.length)] + (rng.next() - 0.5) * 16);
+    const earthWarm = 16 + rng.next() * 24;
+    const ochreHue = 36 + rng.next() * 14;
+    const sageHue = 148 + rng.next() * 24;
+    slots.push(
+      [jewelHue, 0.44 + rng.next() * 0.14, 0.21 + rng.next() * 0.06, 0.76],
+      [ochreHue, 0.48 + rng.next() * 0.14, 0.57 + rng.next() * 0.07, 0.66],
+      [earthWarm, 0.46 + rng.next() * 0.14, 0.48 + rng.next() * 0.07, 0.68],
+      [sageHue, 0.24 + rng.next() * 0.12, 0.46 + rng.next() * 0.08, 0.66],
+      [creamHue, 0.24 + rng.next() * 0.10, 0.88 + rng.next() * 0.04, 0.72],
+      [wrapHue(jewelHue + 10), 0.34 + rng.next() * 0.12, 0.38 + rng.next() * 0.07, 0.68],
+      [wrapHue(earthWarm - 6), 0.40 + rng.next() * 0.12, 0.34 + rng.next() * 0.06, 0.72],
+      [jewelHue, 0.14 + rng.next() * 0.10, 0.18 + rng.next() * 0.05, 0.78],
+    );
+  }
+
+  // Ensure the active `count` slice always retains a light separator if count is 3 or 4
+  if (count === 3 || count === 4) {
+    const lightSlot = slots[4];
+    slots[4] = slots[count - 1];
+    slots[count - 1] = lightSlot;
+  }
+
+  const pigments: PigmentSpec[] = slots.map(([h, s, l, op]) => ({
+    color: hslToHex(h, Math.min(0.68, s), Math.max(0.14, Math.min(0.92, l))),
+    opacity: op,
+    density: 0.0,
+    viscosity: 1.0,
+    surfactant: 0.92 + rng.next() * 0.18,
+  }));
+
+  const paperColor = hslToHex(creamHue, 0.22 + rng.next() * 0.08, 0.935);
   return { paperColor, pigments };
 }
 
@@ -347,7 +434,7 @@ export function packPaletteUniform(
 }
 
 export interface CuratedPalettePreset {
-  id: 'traditional-ebru' | 'suminagashi-ink' | 'jovian-ochre' | 'indigo-gold' | 'botanical';
+  id: 'prussian-blue' | 'traditional-ebru' | 'coral-teal' | 'suminagashi-ink' | 'jovian-ochre';
   name: string;
   paperColor: string;
   numColors: number;
@@ -366,22 +453,54 @@ function makePaletteSpecs(
   }));
 }
 
-/** Five curated 8-pigment palettes tuned for thin-film Kubelka-Munk marbling and turbulent scenes. */
+/** Five harmonious, craft-inspired 8-pigment palettes tuned for thin-film Kubelka-Munk marbling and turbulent scenes. */
 export const CURATED_PALETTES: readonly CuratedPalettePreset[] = [
+  {
+    id: 'prussian-blue',
+    name: 'Prussian',
+    paperColor: '#f4f1ea',
+    numColors: 5,
+    pigments: makePaletteSpecs([
+      ['#162c46', 0.78],
+      ['#2b557a', 0.7],
+      ['#6089a8', 0.65],
+      ['#b8cedc', 0.62],
+      ['#ece5d5', 0.74],
+      ['#1c4259', 0.72],
+      ['#8eaec2', 0.64],
+      ['#c89b62', 0.68],
+    ]),
+  },
   {
     id: 'traditional-ebru',
     name: 'Ebru',
-    paperColor: '#f4efe6',
+    paperColor: '#f5f0e6',
     numColors: 5,
     pigments: makePaletteSpecs([
-      ['#183a5c', 0.68],
-      ['#d85c4a', 0.68],
-      ['#268a86', 0.65],
-      ['#e8b954', 0.66],
-      ['#5c3c7e', 0.68],
-      ['#3a7a5c', 0.65],
-      ['#c93f5d', 0.68],
-      ['#2b2d42', 0.72],
+      ['#1d3550', 0.74],
+      ['#d8a856', 0.66],
+      ['#5a8178', 0.66],
+      ['#c45c44', 0.68],
+      ['#ede4d2', 0.72],
+      ['#3d5f73', 0.68],
+      ['#8f463b', 0.72],
+      ['#2a2c34', 0.78],
+    ]),
+  },
+  {
+    id: 'coral-teal',
+    name: 'Coral',
+    paperColor: '#f6f1e9',
+    numColors: 5,
+    pigments: makePaletteSpecs([
+      ['#153e4d', 0.76],
+      ['#d9715c', 0.68],
+      ['#3b7d85', 0.66],
+      ['#efc39d', 0.66],
+      ['#f2eadc', 0.72],
+      ['#a84a45', 0.72],
+      ['#83b0b0', 0.62],
+      ['#1e2b36', 0.8],
     ]),
   },
   {
@@ -390,62 +509,30 @@ export const CURATED_PALETTES: readonly CuratedPalettePreset[] = [
     paperColor: '#f7f4ec',
     numColors: 4,
     pigments: makePaletteSpecs([
-      ['#1f242d', 0.08, 0, 1.0, 1.05],
-      ['#35536b', 0.14, 0, 1.0, 1.0],
-      ['#5e6e78', 0.1, 0, 1.0, 1.05],
-      ['#8a5a44', 0.12, 0, 1.0, 1.0],
-      ['#2d4a47', 0.12, 0, 1.0, 1.0],
-      ['#738594', 0.08, 0, 1.0, 1.1],
-      ['#4e4259', 0.14, 0, 1.0, 1.0],
-      ['#a69076', 0.1, 0, 1.0, 1.05],
+      ['#1e2329', 0.12, 0, 1.0, 1.05],
+      ['#3c5266', 0.14, 0, 1.0, 1.0],
+      ['#768692', 0.1, 0, 1.0, 1.05],
+      ['#8c6d56', 0.12, 0, 1.0, 1.0],
+      ['#2c4244', 0.14, 0, 1.0, 1.0],
+      ['#9ea8ad', 0.08, 0, 1.0, 1.1],
+      ['#4f4c5c', 0.14, 0, 1.0, 1.0],
+      ['#b39e84', 0.1, 0, 1.0, 1.05],
     ]),
   },
   {
     id: 'jovian-ochre',
     name: 'Jovian',
-    paperColor: '#e8dcc8',
+    paperColor: '#ece1cf',
     numColors: 5,
     pigments: makePaletteSpecs([
-      ['#c27347', 0.74],
-      ['#dbc7a8', 0.7],
-      ['#855c47', 0.76],
-      ['#ede3cc', 0.68],
-      ['#a66b46', 0.74],
-      ['#6b4d3e', 0.78],
-      ['#d6b68a', 0.7],
-      ['#4a5568', 0.74],
-    ]),
-  },
-  {
-    id: 'indigo-gold',
-    name: 'Indigo',
-    paperColor: '#f5f1e8',
-    numColors: 4,
-    pigments: makePaletteSpecs([
-      ['#13294b', 0.76],
-      ['#d9a441', 0.72],
-      ['#2d5d8c', 0.68],
-      ['#f0d99e', 0.64],
-      ['#0f1c33', 0.82],
-      ['#b8822c', 0.74],
-      ['#5682a3', 0.62],
-      ['#7a542e', 0.72],
-    ]),
-  },
-  {
-    id: 'botanical',
-    name: 'Flora',
-    paperColor: '#f3f1e7',
-    numColors: 5,
-    pigments: makePaletteSpecs([
-      ['#2c5e42', 0.7],
-      ['#d97a66', 0.66],
-      ['#769e7d', 0.62],
-      ['#e5c168', 0.64],
-      ['#4b3b52', 0.72],
-      ['#a64b56', 0.68],
-      ['#9ab596', 0.58],
-      ['#233b33', 0.78],
+      ['#be6d42', 0.74],
+      ['#decab0', 0.7],
+      ['#7c513d', 0.76],
+      ['#f1e7d4', 0.68],
+      ['#a96c48', 0.74],
+      ['#563d33', 0.78],
+      ['#d2ae7e', 0.7],
+      ['#566573', 0.74],
     ]),
   },
 ];

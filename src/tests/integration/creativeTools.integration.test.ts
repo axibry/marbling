@@ -589,9 +589,9 @@ describe('WebGPU Milestone 6: Creative tooling extensions suite', () => {
     );
     const prevPaper = await page.evaluate(() => window.__marbling!.getConfig().paperColor);
 
-    // Apply curated indigo-gold preset
-    await page.click('#palette-dock [data-curated-palette="indigo-gold"]');
-    await page.waitForFunction(() => window.__marbling!.getConfig().paperColor === '#f5f1e8');
+    // Apply curated prussian-blue preset
+    await page.click('#palette-dock [data-curated-palette="prussian-blue"]');
+    await page.waitForFunction(() => window.__marbling!.getConfig().paperColor === '#f4f1ea');
     const thickAfter = await page.evaluate(() => window.__marbling!.readField('thickness'));
     const dyeAfter = await page.evaluate(() =>
       window.__marbling!.readField('dye', { x: 16, y: 16, width: 96, height: 96 }),
