@@ -664,13 +664,10 @@ describe('WebGPU Milestone 2 Covector/LFM, decoupled inkRes flow maps, local rei
       ]);
 
       await window.__marbling!.step(15);
-      // Paint obstacle mid-flow -> should bake ink maps cleanly (distortion == 0)
+      // Place parametric obstacle mid-flow -> should bake ink maps cleanly (distortion == 0)
       await window.__marbling!.applyOp({
-        type: 'set-obstacle',
-        x: 0.5,
-        y: 0.5,
-        radius: 0.14,
-        solid: true,
+        type: 'add-obstacle',
+        obstacle: { shape: 'circle', x: 0.5, y: 0.5, radius: 0.14 },
       });
       const mAfterPaint = await window.__marbling!.getMetrics();
       await window.__marbling!.step(12);

@@ -335,6 +335,21 @@ export function createControlPane(
     .addBinding(state, 'stirStrength', { label: 'Stir Force', min: 0.2, max: 5.0, step: 0.1 })
     .on('change', (ev) => applyPatch({ stirStrength: ev.value }));
 
+  toolFolder
+    .addBinding(state, 'obstacleShape', {
+      label: 'Obstacle',
+      options: {
+        Cylinder: 'circle',
+        Ellipse: 'ellipse',
+        'NACA Airfoil': 'airfoil',
+      },
+    })
+    .on('change', (ev) => applyPatch({ obstacleShape: ev.value }));
+
+  toolFolder
+    .addBinding(state, 'obstacleAngle', { label: 'Angle (deg)', min: -180, max: 180, step: 5 })
+    .on('change', (ev) => applyPatch({ obstacleAngle: ev.value }));
+
   toolFolder.addButton({ title: 'Clear Obstacles' }).on('click', () => {
     void engine.applyOp({ type: 'clear-obstacles' }).then(() => engine.render());
   });

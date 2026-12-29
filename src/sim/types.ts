@@ -36,6 +36,25 @@ export type OpticalMode = (typeof VALID_OPTICAL_MODES)[number];
 export const VALID_DROP_MODES = ['physics', 'analytic'] as const;
 export type DropMode = (typeof VALID_DROP_MODES)[number];
 
+export const VALID_OBSTACLE_SHAPES = ['circle', 'ellipse', 'airfoil'] as const;
+export type ObstacleShape = (typeof VALID_OBSTACLE_SHAPES)[number];
+
+export const MAX_OBSTACLES = 8;
+
+export interface ParametricObstacle {
+  shape: ObstacleShape;
+  /** Center X in [0, 1] tray coordinates. */
+  x: number;
+  /** Center Y in [0, 1] tray coordinates. */
+  y: number;
+  /** Characteristic radius (circle radius, ellipse semi-major axis, or airfoil half-chord) in [0.02, 0.25]. */
+  radius: number;
+  /** Thickness-to-length ratio in [0.1, 1.0] (ellipse b/a or NACA airfoil t/c). Ignored for circle. */
+  aspect?: number;
+  /** Orientation angle in radians (CCW from +X, default 0). Ignored for circle. */
+  angle?: number;
+}
+
 export const VALID_SIM_RES = [64, 128, 256, 512, 1024] as const;
 export type SimRes = (typeof VALID_SIM_RES)[number];
 
@@ -91,6 +110,10 @@ export function isValidOpticalMode(value: unknown): value is OpticalMode {
 
 export function isValidDropMode(value: unknown): value is DropMode {
   return typeof value === 'string' && (VALID_DROP_MODES as readonly string[]).includes(value);
+}
+
+export function isValidObstacleShape(value: unknown): value is ObstacleShape {
+  return typeof value === 'string' && (VALID_OBSTACLE_SHAPES as readonly string[]).includes(value);
 }
 
 export function getDefaultBoundaryModes(preset: PresetName): {
@@ -181,6 +204,9 @@ export interface SimConfig {
   tiledPreview: boolean;
   brushRadius: number;
   stirStrength: number;
+  obstacleShape: ObstacleShape;
+  /** Orientation angle in degrees for UI obstacle placement (converted to radians for ParametricObstacle.angle). */
+  obstacleAngle: number;
   paperColor: string;
   numColors: number;
   activePigment: number;
@@ -221,6 +247,8 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   tiledPreview: false,
   brushRadius: 0.06,
   stirStrength: 1.6,
+  obstacleShape: 'circle',
+  obstacleAngle: 0,
   paperColor: '#f4efe6',
   numColors: 5,
   activePigment: -1,
@@ -301,15 +329,12 @@ export type RecipeOp =
       type: 'clear-ink';
     }
   | {
-      type: 'set-obstacle';
-      x: number;
-      y: number;
-      x1?: number;
-      y1?: number;
-      radius: number;
-      solid: boolean;
-      /** When false, stamps obstacle cells without refreshing inflow mask / projecting (part of a coalesced batch). Defaults to true. */
-      project?: boolean;
+      type: 'add-obstacle';
+      obstacle: ParametricObstacle;
+    }
+  | {
+      type: 'set-obstacles';
+      obstacles: ParametricObstacle[];
     }
   | {
       type: 'clear-obstacles';

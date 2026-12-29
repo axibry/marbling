@@ -16,7 +16,6 @@ struct SimParams {
 @group(0) @binding(4) var<storage, read> solid: array<f32>;
 @group(0) @binding(5) var<storage, read_write> div_out: array<f32>;
 @group(0) @binding(6) var<storage, read_write> rhs_or_vort: array<f32>;
-@group(0) @binding(7) var<storage, read> inflowMask: array<f32>;
 
 fn idx_cell(i: u32, j: u32, n: u32) -> u32 {
   return j * n + i;
@@ -78,7 +77,7 @@ fn project_u(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (params.bcX == 1u) {
       u[uid] = 0.0;
     } else {
-      let inflowOpen = solid[idx_cell(0u, j, n)] < 0.5 && inflowMask[j] > 0.5;
+      let inflowOpen = solid[idx_cell(0u, j, n)] < 0.5;
       u[uid] = select(0.0, params.inflowSpeed, inflowOpen);
     }
     return;
@@ -134,7 +133,7 @@ fn project_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (params.bcY == 1u) {
       v[vid] = 0.0;
     } else {
-      let inflowOpen = solid[idx_cell(i, 0u, n)] < 0.5 && inflowMask[n + i] > 0.5;
+      let inflowOpen = solid[idx_cell(i, 0u, n)] < 0.5;
       v[vid] = select(0.0, params.inflowSpeed, inflowOpen);
     }
     return;

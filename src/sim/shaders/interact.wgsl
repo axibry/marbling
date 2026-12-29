@@ -14,14 +14,14 @@ struct InteractParams {
   r: f32,
   g: f32,
   b: f32,
-  solidVal: f32,
+  pad0: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: InteractParams;
 @group(0) @binding(1) var<storage, read_write> u: array<f32>;
 @group(0) @binding(2) var<storage, read_write> v: array<f32>;
 @group(0) @binding(3) var<storage, read_write> dye: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> solid: array<f32>;
+@group(0) @binding(4) var<storage, read> solid: array<f32>;
 
 fn idx_cell(i: u32, j: u32, n: u32) -> u32 {
   return j * n + i;
@@ -148,28 +148,6 @@ fn splat_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
-// Bindings: 0 (params), 4 (solid)
-@compute @workgroup_size(8, 8)
-fn paint_obstacle(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let n = params.n;
-  let i = gid.x;
-  let j = gid.y;
-  if (i >= n || j >= n) { return; }
-
-  let pos = vec2<f32>((f32(i) + 0.5) / f32(n), (f32(j) + 0.5) / f32(n));
-  let d2 = seg_dist_sq(
-    pos,
-    vec2<f32>(params.x0, params.y0),
-    vec2<f32>(params.x1, params.y1),
-    params.bcX == 0u,
-    params.bcY == 0u,
-  );
-  if (d2 <= params.radius * params.radius) {
-    solid[idx_cell(i, j, n)] = params.solidVal;
-  }
-}
-
-
 // True Lamb-Oseen vortex velocity with nonzero circulation Gamma:
 // u_theta(r) = (Gamma / (2*pi*r)) * (1 - exp(-r^2 / a^2))
 fn lamb_oseen_vel(d: vec2<f32>, gamma: f32, a2: f32) -> vec2<f32> {
@@ -265,30 +243,6 @@ fn vortex_vel(pos: vec2<f32>, center: vec2<f32>, gamma: f32, a2: f32, perX: bool
     vel += periodic_row_vel(dx, dy + 3.0, gamma);
   }
   return vel;
-}
-
-// Preset initializer on solid mask (at simRes)
-// mode 0 = swirl, 1 = vortex-pair, 2 = shear-jet, 3 = channel-obstacle, 4 = rayleigh-taylor
-// Bindings: 0 (params: n=simRes), 4 (solid)
-@compute @workgroup_size(8, 8)
-fn init_preset_solid(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let n = params.n;
-  let i = gid.x;
-  let j = gid.y;
-  if (i >= n || j >= n) { return; }
-
-  let cid = idx_cell(i, j, n);
-  let x = (f32(i) + 0.5) / f32(n);
-  let y = (f32(j) + 0.5) / f32(n);
-  var isSolid = 0.0;
-  if (params.mode == 3u) {
-    let dx = x - 0.28;
-    let dy = y - 0.50;
-    if (dx * dx + dy * dy <= 0.075 * 0.075) {
-      isSolid = 1.0;
-    }
-  }
-  solid[cid] = isSolid;
 }
 
 // Preset initializer on decoupled high-res 8-channel ink thickness (at inkRes)

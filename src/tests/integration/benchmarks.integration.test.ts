@@ -121,15 +121,19 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
     expect(sharedPageErrors).toEqual([]);
   });
 
-  it('conserves volumetric column flux across a drawn thin gapped wall at 256x256', async () => {
+  it('conserves volumetric column flux across thin parametric gapped baffles at 256x256', async () => {
     const res = await sharedPage.evaluate(async () => {
       const metrics = await window.__marbling!.runRecipe([
         { type: 'config', patch: { simRes: 256, inflowSpeed: 0.45, damping: 0.02, viscosity: 0 } },
         { type: 'preset', name: 'channel-obstacle' },
-        { type: 'clear-obstacles' },
-        // Vertical wall across x = 0.5 leaving a ~10% central gap (y in (0.45, 0.55))
-        { type: 'set-obstacle', x: 0.5, y: 0.0, x1: 0.5, y1: 0.43, radius: 0.02, solid: true, project: false },
-        { type: 'set-obstacle', x: 0.5, y: 0.57, x1: 0.5, y1: 1.0, radius: 0.02, solid: true },
+        // Vertical thin ellipse baffles across x = 0.5 leaving a ~14% central gap (y in (0.43, 0.57))
+        {
+          type: 'set-obstacles',
+          obstacles: [
+            { shape: 'ellipse', x: 0.5, y: 0.21, radius: 0.22, aspect: 0.12, angle: Math.PI / 2 },
+            { shape: 'ellipse', x: 0.5, y: 0.79, radius: 0.22, aspect: 0.12, angle: Math.PI / 2 },
+          ],
+        },
         { type: 'step', count: 1 },
       ]);
       const u = await window.__marbling!.readField('u');
@@ -508,7 +512,7 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
       };
     });
 
-    expect(comparison.opTypes).toContain('set-obstacle');
+    expect(comparison.opTypes).toContain('add-obstacle');
     expect(comparison.opTypes).toContain('splat-dye');
     expect(comparison.opTypes).toContain('stir');
     expect(comparison.opTypes).toContain('step');
@@ -622,56 +626,75 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
       // Old code held the exclusive lock across GPU completion during drags and ran 0 steps
       expect(during.step - stepStart).toBeGreaterThanOrEqual(4);
 
-      // 2. Sustained live Obstacle wall drag on a running scene must also keep stepping smoothly
-      //    (no GPU solid readback inside finalizeObstacleUnlocked)
+      // 2. Placing a parametric obstacle on a running scene keeps stepping smoothly and supports Alt-click removal
       await sharedPage.evaluate(async () => {
         window.__marbling!.pause();
         await window.__marbling!.setConfig({
           simRes: 64,
           inkRes: 64,
           mgpcgIters: 4,
-          brushRadius: 0.04,
+          brushRadius: 0.08,
+          obstacleShape: 'airfoil',
+          obstacleAngle: 15,
         });
         await window.__marbling!.loadPreset('swirl');
       });
       await waitStepDomZero();
       await sharedPage.evaluate(() => window.__marbling!.resume());
       await sharedPage.click('[data-tool-id="obstacle"]');
-      await sharedPage.mouse.move(...pt(0.22, 0.3));
-      await sharedPage.mouse.down();
+      await sharedPage.mouse.click(...pt(0.45, 0.5));
       await sharedPage.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
-      const wallStepStart = await sharedPage.evaluate(async () => (await window.__marbling!.getMetrics()).step);
+      const obsStepStart = await sharedPage.evaluate(async () => (await window.__marbling!.getMetrics()).step);
 
-      for (let k = 1; k <= 160; k++) {
-        const u = 0.22 + ((k % 32) / 32) * 0.56;
-        const v = 0.3 + 0.22 * Math.sin((k / 32) * Math.PI * 2);
-        await sharedPage.mouse.move(...pt(u, v));
+      for (let k = 1; k <= 60; k++) {
         const domStep = await waitTwoRafsAndReadDomStep();
-        if (k >= 12 && Number.isFinite(domStep) && domStep - wallStepStart >= 4) {
+        if (k >= 6 && Number.isFinite(domStep) && domStep - obsStepStart >= 4) {
           break;
         }
       }
 
-      const wallDuring = await sharedPage.evaluate(async () => {
+      const obsDuring = await sharedPage.evaluate(async () => {
         const m = await window.__marbling!.getMetrics();
         const solid = await window.__marbling!.readField('solid');
         const solidCells = solid.reduce((acc, v) => acc + (v > 0.5 ? 1 : 0), 0);
         const recipe = window.__marbling!.exportRecipe();
+        const obstacles = window.__marbling!.getObstacles();
         return {
           step: m.step,
           nanCount: m.nanCount,
-          obstacleCount: recipe.filter((op) => op.type === 'set-obstacle').length,
+          obstacleCount: recipe.filter((op) => op.type === 'add-obstacle').length,
+          obstacleShape: obstacles[0]?.shape ?? null,
           solidCells,
           paused: window.__marbling!.isPaused(),
         };
       });
-      await sharedPage.mouse.up();
 
-      expect(wallDuring.paused).toBe(false);
-      expect(wallDuring.nanCount).toBe(0);
-      expect(wallDuring.obstacleCount).toBeGreaterThan(0);
-      expect(wallDuring.solidCells).toBeGreaterThan(0);
-      expect(wallDuring.step - wallStepStart).toBeGreaterThanOrEqual(4);
+      expect(obsDuring.paused).toBe(false);
+      expect(obsDuring.nanCount).toBe(0);
+      expect(obsDuring.obstacleCount).toBe(1);
+      expect(obsDuring.obstacleShape).toBe('airfoil');
+      expect(obsDuring.solidCells).toBeGreaterThan(0);
+      expect(obsDuring.step - obsStepStart).toBeGreaterThanOrEqual(4);
+
+      // Alt-click on the placed airfoil removes it cleanly and logs canonical set-obstacles
+      await sharedPage.keyboard.down('Alt');
+      await sharedPage.mouse.click(...pt(0.45, 0.5));
+      await sharedPage.keyboard.up('Alt');
+      const afterRemove = await sharedPage.evaluate(async () => {
+        const m = await window.__marbling!.getMetrics();
+        const solid = await window.__marbling!.readField('solid');
+        const solidCells = solid.reduce((acc, v) => acc + (v > 0.5 ? 1 : 0), 0);
+        return {
+          nanCount: m.nanCount,
+          remainingObstacles: window.__marbling!.getObstacles().length,
+          solidCells,
+          hasSetObstacles: window.__marbling!.exportRecipe().some((op) => op.type === 'set-obstacles'),
+        };
+      });
+      expect(afterRemove.nanCount).toBe(0);
+      expect(afterRemove.remainingObstacles).toBe(0);
+      expect(afterRemove.solidCells).toBe(0);
+      expect(afterRemove.hasSetObstacles).toBe(true);
 
       expect(await sharedPage.evaluate(() => window.__marbling!.getErrors())).toEqual([]);
       expect(sharedConsoleErrors).toEqual([]);
@@ -681,38 +704,23 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
     }
   });
 
-  it('replays a 128x128 multi-wall multi-stir channel identically for both separate and coalesced solve groups', async () => {
-    // 1. Separate applyOp solves: 3 overlapping walls + 5 consecutive stirs + 6 steps
+  it('replays a 128x128 multi-obstacle multi-stir channel identically for both separate and coalesced solve groups', async () => {
+    // 1. Separate applyOp solves: 3 parametric obstacles (ellipse, airfoil, circle) + 5 consecutive stirs + 6 steps
     const separateCheck = await sharedPage.evaluate(async () => {
       await window.__marbling!.setConfig({ simRes: 128, damping: 0.02, viscosity: 0, mgpcgIters: 10 });
       await window.__marbling!.loadPreset('channel-obstacle');
       await window.__marbling!.applyOp({ type: 'clear-obstacles' });
       await window.__marbling!.applyOp({
-        type: 'set-obstacle',
-        x: 0.3,
-        y: 0.0,
-        x1: 0.3,
-        y1: 0.65,
-        radius: 0.025,
-        solid: true,
+        type: 'add-obstacle',
+        obstacle: { shape: 'ellipse', x: 0.3, y: 0.3, radius: 0.16, aspect: 0.25, angle: Math.PI / 2 },
       });
       await window.__marbling!.applyOp({
-        type: 'set-obstacle',
-        x: 0.5,
-        y: 0.35,
-        x1: 0.5,
-        y1: 1.0,
-        radius: 0.025,
-        solid: true,
+        type: 'add-obstacle',
+        obstacle: { shape: 'airfoil', x: 0.52, y: 0.65, radius: 0.14, aspect: 0.24, angle: -0.2 },
       });
       await window.__marbling!.applyOp({
-        type: 'set-obstacle',
-        x: 0.7,
-        y: 0.0,
-        x1: 0.7,
-        y1: 0.65,
-        radius: 0.025,
-        solid: true,
+        type: 'add-obstacle',
+        obstacle: { shape: 'circle', x: 0.72, y: 0.35, radius: 0.08 },
       });
       for (let k = 0; k < 5; k++) {
         const x0 = 0.18 + k * 0.13;
@@ -778,8 +786,10 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
         damping: 0.02,
         viscosity: 0,
         mgpcgIters: 10,
-        brushRadius: 0.05,
+        brushRadius: 0.08,
         stirStrength: 2.0,
+        obstacleShape: 'ellipse',
+        obstacleAngle: 90,
       });
       await window.__marbling!.loadPreset('channel-obstacle');
       await window.__marbling!.applyOp({ type: 'clear-obstacles' });
@@ -802,23 +812,15 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
           }),
         );
       };
-      fire('pointerdown', 0.4, 0.1);
-      for (let k = 1; k <= 4; k++) {
-        fire('pointermove', 0.4, 0.1 + k * 0.14);
-      }
-      fire('pointerup', 0.4, 0.66);
+      fire('pointerdown', 0.4, 0.35);
+      fire('pointerup', 0.4, 0.35);
     });
     await sharedPage.evaluate(() => window.__marbling!.getMetrics());
 
     await sharedPage.evaluate(async () => {
       await window.__marbling!.applyOp({
-        type: 'set-obstacle',
-        x: 0.62,
-        y: 0.35,
-        x1: 0.62,
-        y1: 0.95,
-        radius: 0.025,
-        solid: true,
+        type: 'add-obstacle',
+        obstacle: { shape: 'airfoil', x: 0.62, y: 0.65, radius: 0.11, aspect: 0.24, angle: 0.15 },
       });
     });
     await sharedPage.click('[data-tool-id="stir"]');
@@ -852,7 +854,7 @@ describe('WebGPU ground-truth physics & regression benchmarks', () => {
       const s1 = await window.__marbling!.readField('solid');
       const exported = window.__marbling!.exportRecipe();
       const unprojectedMarkers = exported.filter(
-        (op) => (op.type === 'stir' || op.type === 'set-obstacle') && op.project === false,
+        (op) => op.type === 'stir' && op.project === false,
       ).length;
 
       await window.__marbling!.setConfig({ simRes: 64, preset: 'swirl', seed: 555 });

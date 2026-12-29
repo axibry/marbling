@@ -22,20 +22,28 @@ import {
 } from './dropMath';
 import { SeededRng } from './prng';
 import {
-  computeFluidRegions,
-  findDropFluidRegion,
-  initPresetSolidCpu,
-  makeOpenFluidRegions,
-  paintObstacleCpu,
-  type FluidRegionsResult,
-} from './inflowMask';
+  OBSTACLE_ASPECT_MAX,
+  OBSTACLE_ASPECT_MIN,
+  OBSTACLE_RADIUS_MAX,
+  OBSTACLE_RADIUS_MIN,
+  cloneObstacles,
+  findObstacleAtPoint,
+  getPresetObstacles,
+  hasFluidNearPoint,
+  isDomainConnectedAndUnsealed,
+  normalizeObstacle,
+  pruneObstaclesForDomain,
+  rasterizeObstacles,
+} from './obstacles';
 import {
   DEFAULT_SIM_CONFIG,
+  MAX_OBSTACLES,
   MAX_PIGMENTS,
   VALID_ADVECTION_MODES,
   VALID_BOUNDARY_MODES,
   VALID_DROP_MODES,
   VALID_INK_RES,
+  VALID_OBSTACLE_SHAPES,
   VALID_OPTICAL_MODES,
   VALID_PRESETS,
   VALID_SIM_RES,
@@ -51,6 +59,7 @@ import {
   isValidDropMode,
   isValidHexColor,
   isValidInkRes,
+  isValidObstacleShape,
   isValidOpticalMode,
   isValidPreset,
   isValidSimRes,
@@ -58,6 +67,7 @@ import {
   isValidWallSlipMode,
   type FieldRect,
   type InspectableField,
+  type ParametricObstacle,
   type PigmentSpec,
   type PresetName,
   type RecipeOp,
@@ -293,6 +303,17 @@ function validateConfigPatch(patch: Partial<SimConfig>): void {
   ) {
     throw new Error(`Invalid stirStrength "${String(patch.stirStrength)}". Expected a non-negative finite number.`);
   }
+  if ('obstacleShape' in raw && !isValidObstacleShape(patch.obstacleShape)) {
+    throw new Error(
+      `Invalid obstacleShape "${String(patch.obstacleShape)}". Expected one of: ${VALID_OBSTACLE_SHAPES.join(', ')}`,
+    );
+  }
+  if (
+    'obstacleAngle' in raw &&
+    (typeof patch.obstacleAngle !== 'number' || !Number.isFinite(patch.obstacleAngle))
+  ) {
+    throw new Error(`Invalid obstacleAngle "${String(patch.obstacleAngle)}". Expected a finite number.`);
+  }
   if (
     'viewGain' in raw &&
     (typeof patch.viewGain !== 'number' || !Number.isFinite(patch.viewGain) || patch.viewGain <= 0)
@@ -485,18 +506,21 @@ function validateRecipeOp(op: RecipeOp): void {
     }
     case 'clear-ink':
       return;
-    case 'set-obstacle': {
-      assertFiniteNumber(op.x, 'set-obstacle.x');
-      assertFiniteNumber(op.y, 'set-obstacle.y');
-      if (op.x1 !== undefined) assertFiniteNumber(op.x1, 'set-obstacle.x1');
-      if (op.y1 !== undefined) assertFiniteNumber(op.y1, 'set-obstacle.y1');
-      const r = assertFiniteNumber(op.radius, 'set-obstacle.radius');
-      if (r <= 0) throw new Error(`Invalid set-obstacle.radius "${r}". Expected a positive number.`);
-      if (typeof op.solid !== 'boolean') {
-        throw new Error(`Invalid set-obstacle.solid "${String(op.solid)}". Expected a boolean.`);
+    case 'add-obstacle': {
+      validateObstacle(op.obstacle, 'add-obstacle.obstacle');
+      return;
+    }
+    case 'set-obstacles': {
+      if (!Array.isArray(op.obstacles)) {
+        throw new Error('Invalid set-obstacles.obstacles: expected an array of ParametricObstacle entries.');
       }
-      if (op.project !== undefined && typeof op.project !== 'boolean') {
-        throw new Error(`Invalid set-obstacle.project "${String(op.project)}". Expected a boolean.`);
+      if (op.obstacles.length > MAX_OBSTACLES) {
+        throw new Error(
+          `Invalid set-obstacles.obstacles length (${op.obstacles.length}). Maximum allowed is ${MAX_OBSTACLES}.`,
+        );
+      }
+      for (let i = 0; i < op.obstacles.length; i++) {
+        validateObstacle(op.obstacles[i], `set-obstacles.obstacles[${i}]`);
       }
       return;
     }
@@ -535,6 +559,37 @@ function validateRecipeOp(op: RecipeOp): void {
   }
 }
 
+function validateObstacle(obs: unknown, label: string): void {
+  if (!obs || typeof obs !== 'object' || Array.isArray(obs)) {
+    throw new Error(`Invalid ${label}: expected an obstacle object.`);
+  }
+  const o = obs as Record<string, unknown>;
+  if (!isValidObstacleShape(o.shape)) {
+    throw new Error(
+      `Invalid ${label}.shape "${String(o.shape)}". Expected one of: ${VALID_OBSTACLE_SHAPES.join(', ')}`,
+    );
+  }
+  assertFiniteNumber(o.x, `${label}.x`);
+  assertFiniteNumber(o.y, `${label}.y`);
+  const r = assertFiniteNumber(o.radius, `${label}.radius`);
+  if (r < OBSTACLE_RADIUS_MIN || r > OBSTACLE_RADIUS_MAX) {
+    throw new Error(
+      `Invalid ${label}.radius "${r}". Expected a number in [${OBSTACLE_RADIUS_MIN}, ${OBSTACLE_RADIUS_MAX}].`,
+    );
+  }
+  if (o.aspect !== undefined) {
+    const a = assertFiniteNumber(o.aspect, `${label}.aspect`);
+    if (a < OBSTACLE_ASPECT_MIN || a > OBSTACLE_ASPECT_MAX) {
+      throw new Error(
+        `Invalid ${label}.aspect "${a}". Expected a number in [${OBSTACLE_ASPECT_MIN}, ${OBSTACLE_ASPECT_MAX}].`,
+      );
+    }
+  }
+  if (o.angle !== undefined) {
+    assertFiniteNumber(o.angle, `${label}.angle`);
+  }
+}
+
 export class SimulationEngine {
   readonly gpu: GpuContext;
   private config: SimConfig;
@@ -554,14 +609,7 @@ export class SimulationEngine {
     ComputeKernel
   >;
   private readonly interactKernels: Record<
-    | 'stir_u'
-    | 'stir_v'
-    | 'splat_dye'
-    | 'paint_obstacle'
-    | 'init_preset_solid'
-    | 'init_preset_dye'
-    | 'init_preset_u'
-    | 'init_preset_v',
+    'stir_u' | 'stir_v' | 'splat_dye' | 'init_preset_dye' | 'init_preset_u' | 'init_preset_v',
     ComputeKernel
   >;
 
@@ -591,21 +639,22 @@ export class SimulationEngine {
 
   private exclusiveChain: Promise<void> = Promise.resolve();
   private busyCount = 0;
-  private pendingInteractiveOps: RecipeOp[] = [];
+  private pendingInteractiveOps: Array<
+    | { kind: 'op'; op: RecipeOp }
+    | { kind: 'try-add-obstacle'; obstacle: ParametricObstacle }
+    | { kind: 'remove-obstacle-at'; x: number; y: number }
+  > = [];
   private interactiveFlushActive = false;
   private interactiveRenderDirty = false;
-  private pendingObstacleFinalize = false;
   private pendingVelWindowReset = false;
   private destroyed = false;
   private renderDirty = true;
   private diagnosticsVersion = 1;
 
-  // CPU-authoritative solid mask & lazy connected fluid components (zero GPU readbacks on wall drags)
+  // CPU-authoritative parametric obstacles & rasterized solid mask (guaranteed 1-connected & unsealed)
+  private obstacles: ParametricObstacle[] = [];
   private solidCpu: Float32Array;
   private solidCount = 0;
-  private fluidRegions: FluidRegionsResult;
-  private fluidRegionsDirty = false;
-  private cellRegionDirty = false;
 
   // Milestone 3 pigment/drop cursors and UI-only ink volume preview
   private autoPigmentCursor = 0;
@@ -638,7 +687,6 @@ export class SimulationEngine {
     this.dropSystem = dropSystem;
     this.rng = new SeededRng(config.seed);
     this.solidCpu = new Float32Array(grid.n * grid.n);
-    this.fluidRegions = makeOpenFluidRegions(grid.n, this.config.bcX, this.config.bcY);
 
     this.bcKernels = bcKernels;
     this.advectKernels = advectKernels;
@@ -709,8 +757,6 @@ export class SimulationEngine {
         'stir_u',
         'stir_v',
         'splat_dye',
-        'paint_obstacle',
-        'init_preset_solid',
         'init_preset_dye',
         'init_preset_u',
         'init_preset_v',
@@ -766,11 +812,53 @@ export class SimulationEngine {
   private async drainInteractiveOpsUnlocked(): Promise<boolean> {
     if (this.pendingInteractiveOps.length === 0) return false;
     while (this.pendingInteractiveOps.length > 0) {
-      const batch = this.pendingInteractiveOps.splice(0, this.pendingInteractiveOps.length);
-      await this.applyOpBatchUnlocked(batch, true);
+      const items = this.pendingInteractiveOps.splice(0, this.pendingInteractiveOps.length);
+      let opBatch: RecipeOp[] = [];
+      const flushOpBatch = async (): Promise<void> => {
+        if (opBatch.length === 0) return;
+        const toRun = opBatch;
+        opBatch = [];
+        await this.applyOpBatchUnlocked(toRun, true, true);
+      };
+      for (const item of items) {
+        if (item.kind === 'op') {
+          opBatch.push(item.op);
+        } else if (item.kind === 'try-add-obstacle') {
+          await flushOpBatch();
+          if (this.canAddObstacle(item.obstacle)) {
+            await this.applyOpUnlocked({ type: 'add-obstacle', obstacle: item.obstacle }, true);
+          }
+        } else {
+          await flushOpBatch();
+          const hitIdx = findObstacleAtPoint(
+            this.obstacles,
+            item.x,
+            item.y,
+            this.config.bcX,
+            this.config.bcY,
+          );
+          if (hitIdx >= 0) {
+            const remaining = this.obstacles.filter((_, idx) => idx !== hitIdx);
+            try {
+              await this.applyOpUnlocked({ type: 'set-obstacles', obstacles: remaining }, true);
+            } catch {
+              // Ignore removal that would expose an isolated fluid pocket
+            }
+          }
+        }
+      }
+      await flushOpBatch();
     }
     this.interactiveRenderDirty = true;
     return true;
+  }
+
+  private scheduleInteractiveFlush(): void {
+    if (this.interactiveFlushActive || this.destroyed) return;
+    this.interactiveFlushActive = true;
+    queueMicrotask(() => {
+      void this.runInteractiveFlushLoop();
+    });
   }
 
   /**
@@ -781,12 +869,30 @@ export class SimulationEngine {
    */
   enqueueInteractiveOps(ops: RecipeOp[]): void {
     if (ops.length === 0 || this.destroyed) return;
-    this.pendingInteractiveOps.push(...ops);
-    if (this.interactiveFlushActive) return;
-    this.interactiveFlushActive = true;
-    queueMicrotask(() => {
-      void this.runInteractiveFlushLoop();
-    });
+    for (const op of ops) {
+      this.pendingInteractiveOps.push({ kind: 'op', op });
+    }
+    this.scheduleInteractiveFlush();
+  }
+
+  /**
+   * Queues an interactive obstacle placement whose domain-connectivity & MAX_OBSTACLES check
+   * runs atomically inside the exclusive lock against live `this.obstacles` in strict FIFO order.
+   */
+  enqueueInteractiveAddObstacle(obstacle: ParametricObstacle): void {
+    if (this.destroyed) return;
+    this.pendingInteractiveOps.push({ kind: 'try-add-obstacle', obstacle: { ...obstacle } });
+    this.scheduleInteractiveFlush();
+  }
+
+  /**
+   * Queues an interactive Alt/right-click obstacle removal whose hit-test runs atomically
+   * inside the exclusive lock against live `this.obstacles` in strict FIFO order.
+   */
+  enqueueInteractiveRemoveObstacleAt(x: number, y: number): void {
+    if (this.destroyed) return;
+    this.pendingInteractiveOps.push({ kind: 'remove-obstacle-at', x, y });
+    this.scheduleInteractiveFlush();
   }
 
   private async runInteractiveFlushLoop(): Promise<void> {
@@ -822,8 +928,31 @@ export class SimulationEngine {
     return () => this.configListeners.delete(listener);
   }
 
-  private hasInflowAxis(): boolean {
-    return this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
+  getObstacles(): ParametricObstacle[] {
+    return cloneObstacles(this.obstacles);
+  }
+
+  /**
+   * Synchronously checks whether adding `obstacle` respects `MAX_OBSTACLES` and keeps the
+   * fluid domain 1-connected and unsealed (used by interactive Obstacle clicks).
+   */
+  canAddObstacle(obstacle: ParametricObstacle): boolean {
+    if (this.obstacles.length >= MAX_OBSTACLES) return false;
+    try {
+      validateObstacle(obstacle, 'obstacle');
+    } catch {
+      return false;
+    }
+    const n = this.grid.n;
+    const candidate = new Float32Array(n * n);
+    rasterizeObstacles(
+      [...this.obstacles, normalizeObstacle(obstacle)],
+      candidate,
+      n,
+      this.config.bcX,
+      this.config.bcY,
+    );
+    return isDomainConnectedAndUnsealed(candidate, n, this.config.bcX, this.config.bcY);
   }
 
   private markStateDirty(): void {
@@ -1081,19 +1210,24 @@ export class SimulationEngine {
       const windowShrunk = this.config.lfmWindow < prevLfmWindow;
 
       if (bcChanged || inflowChanged) {
-        const finalizedObstacle = this.pendingObstacleFinalize;
-        if (finalizedObstacle) {
-          this.pendingObstacleFinalize = false;
+        if (bcChanged && this.obstacles.length > 0) {
+          const pruned = pruneObstaclesForDomain(
+            this.obstacles,
+            this.solidCpu,
+            this.grid.n,
+            this.config.bcX,
+            this.config.bcY,
+          );
+          this.obstacles = pruned.obstacles;
+          this.solidCount = pruned.solidCount;
+          this.grid.solid.write(this.solidCpu);
           this.solver.markSolidDirty();
-          this.syncRegionsSync(false);
-        } else if (bcChanged) {
-          this.syncRegionsSync(false);
         }
         const encoder = this.gpu.device.createCommandEncoder({ label: 'config:bc-reproject' });
         this.encodeBoundaryAndProject(encoder);
         this.flowMap.resetVelocityWindow(encoder, this.grid);
         this.pendingVelWindowReset = false;
-        if (bcChanged || advectionChanged || finalizedObstacle) {
+        if (bcChanged || advectionChanged) {
           this.flowMap.resetInkMaps(encoder, true, false);
         }
         this.gpu.device.queue.submit([encoder.finish()]);
@@ -1128,11 +1262,9 @@ export class SimulationEngine {
     const oldMetrics = this.metricsCollector;
 
     this.grid = new MacGrid(this.gpu, newRes);
+    this.obstacles = [];
     this.solidCpu = new Float32Array(newRes * newRes);
     this.solidCount = 0;
-    this.fluidRegions = makeOpenFluidRegions(newRes, this.config.bcX, this.config.bcY);
-    this.fluidRegionsDirty = false;
-    this.cellRegionDirty = false;
 
     this.solver = await MultigridSolver.create(this.gpu, this.grid);
     this.metricsCollector = await MetricsCollector.create(this.gpu, this.grid);
@@ -1171,63 +1303,6 @@ export class SimulationEngine {
     }
     this.flowMap.clearBindCaches();
     this.dropSystem.clearBindCaches();
-  }
-
-  /**
-   * Synchronously updates `inflowMask` (and optionally `cellRegion`) from the CPU-authoritative
-   * `solidCpu` mirror with ZERO GPU readbacks. On non-inflow scenes with obstacles, defers BFS
-   * and `cellRegion` upload lazily until a drop actually needs them so wall drags stay fast.
-   */
-  private syncRegionsSync(uploadCellRegionNow: boolean): void {
-    const n = this.grid.n;
-    if (this.solidCount === 0) {
-      this.fluidRegions = makeOpenFluidRegions(n, this.config.bcX, this.config.bcY);
-      this.grid.inflowMask.write(this.fluidRegions.mask);
-      this.fluidRegionsDirty = false;
-      if (uploadCellRegionNow) {
-        this.grid.cellRegion.write(this.fluidRegions.regionId);
-        this.cellRegionDirty = false;
-      } else {
-        this.cellRegionDirty = true;
-      }
-      return;
-    }
-
-    if (this.hasInflowAxis() || uploadCellRegionNow) {
-      this.fluidRegions = computeFluidRegions(this.solidCpu, n, this.config.bcX, this.config.bcY);
-      this.grid.inflowMask.write(this.fluidRegions.mask);
-      this.fluidRegionsDirty = false;
-      if (uploadCellRegionNow) {
-        this.grid.cellRegion.write(this.fluidRegions.regionId);
-        this.cellRegionDirty = false;
-      } else {
-        this.cellRegionDirty = true;
-      }
-    } else {
-      // Non-inflow scene with obstacles: inflowMask is unused, so defer BFS & cellRegion upload until a drop runs
-      this.fluidRegionsDirty = true;
-      this.cellRegionDirty = true;
-    }
-  }
-
-  /**
-   * Lazily computes connected fluid regions from `solidCpu` and uploads `grid.cellRegion`
-   * right before executing a physics drop (zero GPU readback).
-   */
-  private ensureFluidRegionsForDrop(): void {
-    if (this.fluidRegionsDirty) {
-      const n = this.grid.n;
-      this.fluidRegions =
-        this.solidCount === 0
-          ? makeOpenFluidRegions(n, this.config.bcX, this.config.bcY)
-          : computeFluidRegions(this.solidCpu, n, this.config.bcX, this.config.bcY);
-      this.fluidRegionsDirty = false;
-      this.cellRegionDirty = true;
-    }
-    if (this.cellRegionDirty) {
-      this.grid.cellRegion.write(this.fluidRegions.regionId);
-      this.cellRegionDirty = false;
-    }
   }
 
   private writeSimParams(dt: number): void {
@@ -1280,7 +1355,6 @@ export class SimulationEngine {
       fx?: number;
       fy?: number;
       color?: [number, number, number];
-      solidVal?: number;
     },
     target: UniformBuffer = this.interactBuf,
   ): void {
@@ -1299,7 +1373,7 @@ export class SimulationEngine {
     this.interactF32[12] = opts.color?.[0] ?? 1;
     this.interactF32[13] = opts.color?.[1] ?? 1;
     this.interactF32[14] = opts.color?.[2] ?? 1;
-    this.interactF32[15] = opts.solidVal ?? 1;
+    this.interactF32[15] = 0;
     target.write(new Uint8Array(this.interactData));
   }
 
@@ -1333,7 +1407,6 @@ export class SimulationEngine {
     }
 
     this.config.preset = name;
-    this.pendingObstacleFinalize = false;
     this.pendingVelWindowReset = false;
     this.autoPigmentCursor = 0;
     this.paletteSeedCounter = 1;
@@ -1391,8 +1464,9 @@ export class SimulationEngine {
       this.interactInkBuf,
     );
 
-    // Populate CPU-authoritative solid mask (zero GPU readback needed)
-    this.solidCount = initPresetSolidCpu(this.solidCpu, n, name);
+    // Populate CPU-authoritative parametric obstacles & solid mask
+    this.obstacles = getPresetObstacles(name);
+    this.solidCount = rasterizeObstacles(this.obstacles, this.solidCpu, n, this.config.bcX, this.config.bcY);
 
     {
       const encoder = this.gpu.device.createCommandEncoder({ label: `preset:init:${name}` });
@@ -1425,7 +1499,6 @@ export class SimulationEngine {
     if (this.solidCount > 0) {
       this.grid.solid.write(this.solidCpu);
     }
-    this.syncRegionsSync(true);
 
     {
       const encoder = this.gpu.device.createCommandEncoder({ label: `preset:project:${name}` });
@@ -1490,13 +1563,13 @@ export class SimulationEngine {
       const pass = encoder.beginComputePass({ label: 'sim:bc-pre' });
       this.bcKernels.bc_u.dispatch2D(
         pass,
-        [this.simParamsBuf, this.grid.u.read, null, this.grid.solid, this.grid.inflowMask],
+        [this.simParamsBuf, this.grid.u.read, null, this.grid.solid],
         n + 1,
         n,
       );
       this.bcKernels.bc_v.dispatch2D(
         pass,
-        [this.simParamsBuf, null, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
+        [this.simParamsBuf, null, this.grid.v.read, this.grid.solid],
         n,
         n + 1,
       );
@@ -1543,9 +1616,6 @@ export class SimulationEngine {
           null,
           this.grid.p,
           this.grid.solid,
-          null,
-          null,
-          this.grid.inflowMask,
         ],
         n + 1,
         n,
@@ -1558,9 +1628,6 @@ export class SimulationEngine {
           this.grid.v.read,
           this.grid.p,
           this.grid.solid,
-          null,
-          null,
-          this.grid.inflowMask,
         ],
         n,
         n + 1,
@@ -1624,9 +1691,6 @@ export class SimulationEngine {
             null,
             this.grid.p,
             this.grid.solid,
-            null,
-            null,
-            this.grid.inflowMask,
           ],
           n + 1,
           n,
@@ -1639,9 +1703,6 @@ export class SimulationEngine {
             this.grid.v.read,
             this.grid.p,
             this.grid.solid,
-            null,
-            null,
-            this.grid.inflowMask,
           ],
           n,
           n + 1,
@@ -1682,7 +1743,6 @@ export class SimulationEngine {
         this.grid.v.read,
         this.grid.solid,
         this.grid.u.write,
-        this.grid.inflowMask,
       ],
       n + 1,
       n,
@@ -1695,7 +1755,6 @@ export class SimulationEngine {
         this.grid.v.read,
         this.grid.solid,
         this.grid.v.write,
-        this.grid.inflowMask,
       ],
       n,
       n + 1,
@@ -1715,25 +1774,25 @@ export class SimulationEngine {
     for (let it = 0; it < this.viscIters; it++) {
       this.viscKernels.diffuse_u.dispatch2D(
         pass,
-        [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
+        [this.viscParamsRed, this.grid.u.write, this.grid.u.read, this.grid.solid],
         n + 1,
         n,
       );
       this.viscKernels.diffuse_u.dispatch2D(
         pass,
-        [this.viscParamsBlack, this.grid.u.write, this.grid.u.read, this.grid.solid, this.grid.inflowMask],
+        [this.viscParamsBlack, this.grid.u.write, this.grid.u.read, this.grid.solid],
         n + 1,
         n,
       );
       this.viscKernels.diffuse_v.dispatch2D(
         pass,
-        [this.viscParamsRed, this.grid.v.write, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
+        [this.viscParamsRed, this.grid.v.write, this.grid.v.read, this.grid.solid],
         n,
         n + 1,
       );
       this.viscKernels.diffuse_v.dispatch2D(
         pass,
-        [this.viscParamsBlack, this.grid.v.write, this.grid.v.read, this.grid.solid, this.grid.inflowMask],
+        [this.viscParamsBlack, this.grid.v.write, this.grid.v.read, this.grid.solid],
         n,
         n + 1,
       );
@@ -1831,9 +1890,6 @@ export class SimulationEngine {
     if (typeof dt !== 'number' || !Number.isFinite(dt) || dt <= 0) {
       throw new Error(`Invalid step dt "${String(dt)}". Expected a positive finite number.`);
     }
-    if (this.pendingObstacleFinalize) {
-      this.finalizeObstacleUnlocked();
-    }
     const t0 = performance.now();
     const steps = Math.floor(count);
     await this.gpu.runChecked('engine:step', async () => {
@@ -1857,9 +1913,6 @@ export class SimulationEngine {
    * Synchronous non-blocking single frame submit for the interactive rAF loop.
    */
   submitInteractiveStep(): void {
-    if (this.pendingObstacleFinalize) {
-      this.finalizeObstacleUnlocked();
-    }
     const dt = this.config.dt;
     const encoder = this.gpu.device.createCommandEncoder({ label: `frame:${this.stepCount}` });
     this.encodeStep(encoder, dt);
@@ -1918,23 +1971,27 @@ export class SimulationEngine {
   }
 
   /**
-   * Resolves the drop's connected fluid component (lazily from CPU solidCpu) and dispatches a
-   * region-balanced physics drop. Returns false if the drop lands completely inside solid.
+   * Dispatches a divergent-Poisson physics drop over the 1-connected fluid domain.
+   * Returns false if the drop lands deep inside a solid obstacle with no fluid support.
    */
-  private submitRegionPhysicsDrop(drop: PlannedDrop): boolean {
-    this.ensureFluidRegionsForDrop();
-    const { regionId, isClosed } = findDropFluidRegion(
-      this.fluidRegions,
-      this.grid.n,
-      drop.x,
-      drop.y,
-      drop.radius,
-      this.config.bcX,
-      this.config.bcY,
-    );
-    if (regionId === 0) return false;
+  private submitPhysicsDrop(drop: PlannedDrop): boolean {
+    if (
+      this.solidCount > 0 &&
+      !hasFluidNearPoint(
+        this.solidCpu,
+        this.grid.n,
+        drop.x,
+        drop.y,
+        drop.radius,
+        this.config.bcX,
+        this.config.bcY,
+      )
+    ) {
+      return false;
+    }
+    const isClosed = this.config.bcX !== 'inflow' && this.config.bcY !== 'inflow';
     this.dropSystem.submitPhysicsDrop(
-      { ...drop, targetRegion: regionId, isClosed },
+      { ...drop, isClosed },
       this.grid,
       this.solver,
       this.flowMap,
@@ -1997,45 +2054,29 @@ export class SimulationEngine {
     return logged;
   }
 
-  private paintObstacleIntoCpu(op: Extract<RecipeOp, { type: 'set-obstacle' }>): {
-    minRow: number;
-    maxRow: number;
-  } {
+  /**
+   * Validates domain topology, rasterizes `nextObstacles` into `solidCpu` / `grid.solid`,
+   * and re-projects velocity + resets flow maps.
+   */
+  private applyObstaclesUnlocked(nextObstacles: readonly ParametricObstacle[]): void {
+    if (nextObstacles.length > MAX_OBSTACLES) {
+      throw new Error(`Too many obstacles (${nextObstacles.length}). Maximum allowed is ${MAX_OBSTACLES}.`);
+    }
+    const normalized = cloneObstacles(nextObstacles);
     const n = this.grid.n;
-    const res = paintObstacleCpu(
-      this.solidCpu,
-      n,
-      op.x,
-      op.y,
-      op.x1 ?? op.x,
-      op.y1 ?? op.y,
-      op.radius,
-      op.solid ? 1.0 : 0.0,
-      this.config.bcX,
-      this.config.bcY,
-    );
-    this.solidCount = Math.max(0, this.solidCount + res.deltaSolid);
-    return { minRow: res.minRow, maxRow: res.maxRow };
-  }
+    const candidate = new Float32Array(n * n);
+    const nextSolidCount = rasterizeObstacles(normalized, candidate, n, this.config.bcX, this.config.bcY);
+    if (!isDomainConnectedAndUnsealed(candidate, n, this.config.bcX, this.config.bcY)) {
+      throw new Error('Obstacle placement would disconnect the fluid domain or seal an inflow/outflow edge.');
+    }
 
-  private uploadSolidRows(minRow: number, maxRow: number): void {
-    if (minRow > maxRow) return;
-    const n = this.grid.n;
-    const start = minRow * n;
-    const end = (maxRow + 1) * n;
-    this.grid.solid.write(this.solidCpu.subarray(start, end), start * 4);
-  }
-
-  private submitPaintObstacleDispatch(op: Extract<RecipeOp, { type: 'set-obstacle' }>): void {
-    const { minRow, maxRow } = this.paintObstacleIntoCpu(op);
-    this.uploadSolidRows(minRow, maxRow);
-  }
-
-  private finalizeObstacleUnlocked(): void {
-    this.pendingObstacleFinalize = false;
-    this.syncRegionsSync(false);
-    const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacle-project' });
+    this.obstacles = normalized;
+    this.solidCpu.set(candidate);
+    this.solidCount = nextSolidCount;
+    this.grid.solid.write(this.solidCpu);
     this.solver.markSolidDirty();
+
+    const encoder = this.gpu.device.createCommandEncoder({ label: 'op:obstacles-project' });
     this.encodeBoundaryAndProject(encoder);
     this.flowMap.resetVelocityWindow(encoder, this.grid);
     this.flowMap.resetInkMaps(encoder, true, false);
@@ -2049,18 +2090,21 @@ export class SimulationEngine {
 
   /**
    * Executes a batch of ops while coalescing consecutive same-mode interactive stamps
-   * (`stir`, `splat-dye`, `set-obstacle`) into a single inflow-mask refresh + MGPCG solve.
-   * Non-final ops in a coalesced group are recorded with `project: false` so `runRecipe`
-   * replays the exact same solve boundaries bit-for-bit.
+   * (`stir`, `splat-dye`) into a single MGPCG solve. Non-final `stir` ops in a coalesced
+   * group are recorded with `project: false` so `runRecipe` replays exact solve boundaries.
    */
   async applyOpBatch(ops: RecipeOp[], record = true): Promise<void> {
     return this.runExclusive(async () => {
-      await this.applyOpBatchUnlocked(ops, record);
+      await this.applyOpBatchUnlocked(ops, record, false);
       await this.gpu.device.queue.onSubmittedWorkDone();
     });
   }
 
-  private async applyOpBatchUnlocked(ops: RecipeOp[], record: boolean): Promise<void> {
+  private async applyOpBatchUnlocked(
+    ops: RecipeOp[],
+    record: boolean,
+    skipInvalidInteractiveObstacles = false,
+  ): Promise<void> {
     if (!Array.isArray(ops)) {
       throw new Error('Recipe ops must be an array.');
     }
@@ -2076,9 +2120,6 @@ export class SimulationEngine {
       if (op.type === 'stir') {
         explicitBuoyancy = false;
         explicitPalette = { ...NO_EXPLICIT_PALETTE };
-        if (this.pendingObstacleFinalize) {
-          this.finalizeObstacleUnlocked();
-        }
         const runStart = i;
         while (i < ops.length && ops[i].type === 'stir') {
           i++;
@@ -2108,9 +2149,6 @@ export class SimulationEngine {
       if (op.type === 'splat-dye') {
         explicitBuoyancy = false;
         explicitPalette = { ...NO_EXPLICIT_PALETTE };
-        if (this.pendingObstacleFinalize) {
-          this.finalizeObstacleUnlocked();
-        }
         const runStart = i;
         while (i < ops.length && ops[i].type === 'splat-dye') {
           i++;
@@ -2123,44 +2161,20 @@ export class SimulationEngine {
         continue;
       }
 
-      if (op.type === 'set-obstacle') {
-        explicitBuoyancy = false;
-        explicitPalette = { ...NO_EXPLICIT_PALETTE };
-        const targetSolid = op.solid;
-        const runStart = i;
-        while (
-          i < ops.length &&
-          ops[i].type === 'set-obstacle' &&
-          (ops[i] as Extract<RecipeOp, { type: 'set-obstacle' }>).solid === targetSolid
-        ) {
-          i++;
-        }
-        let batchMinRow = this.grid.n;
-        let batchMaxRow = -1;
-        for (let k = runStart; k < i; k++) {
-          const cur = ops[k] as Extract<RecipeOp, { type: 'set-obstacle' }>;
-          const isLast = k === i - 1;
-          const { minRow, maxRow } = this.paintObstacleIntoCpu(cur);
-          if (minRow < batchMinRow) batchMinRow = minRow;
-          if (maxRow > batchMaxRow) batchMaxRow = maxRow;
-          if (record) {
-            const logged = structuredClone(cur);
-            if (!isLast) {
-              logged.project = false;
-            } else {
-              delete logged.project;
-            }
-            this.recipeLog.push(logged);
-          }
-        }
-        this.uploadSolidRows(batchMinRow, batchMaxRow);
-        this.finalizeObstacleUnlocked();
-        continue;
-      }
-
       const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
       const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
-      await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette);
+      if (
+        skipInvalidInteractiveObstacles &&
+        (op.type === 'add-obstacle' || op.type === 'set-obstacles')
+      ) {
+        try {
+          await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette);
+        } catch {
+          // Ignore interactive clicks that would exceed MAX_OBSTACLES or seal the domain
+        }
+      } else {
+        await this.applyOpUnlocked(op, record, preserveBuoyancy, preservePalette);
+      }
       explicitBuoyancy = this.nextExplicitBuoyancy(explicitBuoyancy, op);
       explicitPalette = this.nextExplicitPalette(explicitPalette, op);
       i++;
@@ -2211,15 +2225,6 @@ export class SimulationEngine {
   ): Promise<void> {
     validateRecipeOp(op);
 
-    if (
-      this.pendingObstacleFinalize &&
-      op.type !== 'set-obstacle' &&
-      op.type !== 'clear-obstacles' &&
-      op.type !== 'preset'
-    ) {
-      this.finalizeObstacleUnlocked();
-    }
-
     let loggedOverride: RecipeOp | null = null;
 
     switch (op.type) {
@@ -2252,11 +2257,11 @@ export class SimulationEngine {
             ? (this.config.pigments[pigment]?.surfactant ?? 1.0) * this.config.dropSurfactant
             : this.config.dropSurfactant * 1.15;
         const surfactant = op.surfactant ?? defaultSurf;
-        // Route through the per-region divergent-Poisson solver whenever obstacles exist so ink flows around walls cleanly
+        // Route through the boundary-respecting divergent-Poisson solver whenever obstacles exist so ink flows around them cleanly
         const effectiveMode = this.solidCount > 0 ? 'physics' : mode;
 
         if (effectiveMode === 'physics') {
-          this.submitRegionPhysicsDrop({ x: op.x, y: op.y, radius, thickness, pigment, surfactant });
+          this.submitPhysicsDrop({ x: op.x, y: op.y, radius, thickness, pigment, surfactant });
         } else {
           const meanH = await this.readLiveTotalInkVolume();
           const eff = computeEffectiveDropParams(
@@ -2316,7 +2321,7 @@ export class SimulationEngine {
 
         if (effectiveMode === 'physics') {
           for (const d of nominalDrops) {
-            this.submitRegionPhysicsDrop(d);
+            this.submitPhysicsDrop(d);
           }
         } else {
           let runningH = await this.readLiveTotalInkVolume();
@@ -2395,7 +2400,7 @@ export class SimulationEngine {
             0,
           );
           for (const d of nominalStoneDrops) {
-            this.submitRegionPhysicsDrop(d);
+            this.submitPhysicsDrop(d);
           }
         } else {
           const stoneDrops = generateStoneDrops(
@@ -2473,35 +2478,22 @@ export class SimulationEngine {
         break;
       }
 
-      case 'set-obstacle': {
-        this.submitPaintObstacleDispatch(op);
-        if (op.project === false) {
-          this.pendingObstacleFinalize = true;
-        } else {
-          this.finalizeObstacleUnlocked();
-        }
+      case 'add-obstacle': {
+        const norm = normalizeObstacle(op.obstacle);
+        this.applyObstaclesUnlocked([...this.obstacles, norm]);
+        loggedOverride = { type: 'add-obstacle', obstacle: norm };
+        break;
+      }
+
+      case 'set-obstacles': {
+        const normList = cloneObstacles(op.obstacles);
+        this.applyObstaclesUnlocked(normList);
+        loggedOverride = { type: 'set-obstacles', obstacles: normList };
         break;
       }
 
       case 'clear-obstacles': {
-        this.pendingObstacleFinalize = false;
-        this.solidCpu.fill(0);
-        this.solidCount = 0;
-        {
-          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:clear-obstacles' });
-          this.grid.solid.clear(encoder);
-          this.gpu.device.queue.submit([encoder.finish()]);
-        }
-        this.syncRegionsSync(false);
-        {
-          const encoder = this.gpu.device.createCommandEncoder({ label: 'op:clear-project' });
-          this.solver.markSolidDirty();
-          this.encodeBoundaryAndProject(encoder);
-          this.flowMap.resetVelocityWindow(encoder, this.grid);
-          this.flowMap.resetInkMaps(encoder, true, false);
-          this.pendingVelWindowReset = false;
-          this.gpu.device.queue.submit([encoder.finish()]);
-        }
+        this.applyObstaclesUnlocked([]);
         break;
       }
 
@@ -2542,7 +2534,7 @@ export class SimulationEngine {
         this.recordStep(Math.floor(op.count), op.dt ?? this.config.dt);
       } else {
         const logged = structuredClone(loggedOverride ?? op);
-        if ((logged.type === 'stir' || logged.type === 'set-obstacle') && logged.project === true) {
+        if (logged.type === 'stir' && logged.project === true) {
           delete logged.project;
         }
         this.recipeLog.push(logged);
@@ -2567,9 +2559,6 @@ export class SimulationEngine {
         await this.applyOpUnlocked(op, true, preserveBuoyancy, preservePalette);
         explicitBuoyancy = this.nextExplicitBuoyancy(explicitBuoyancy, op);
         explicitPalette = this.nextExplicitPalette(explicitPalette, op);
-      }
-      if (this.pendingObstacleFinalize) {
-        this.finalizeObstacleUnlocked();
       }
       await this.gpu.device.queue.onSubmittedWorkDone();
       return this.getMetricsUnlocked();

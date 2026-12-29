@@ -1,6 +1,12 @@
 import type { SimulationEngine } from '../sim/engine';
 import { computeEffectiveDropParams } from '../sim/dropMath';
-import { type BoundaryMode, type RecipeOp, type ToolMode } from '../sim/types';
+import { OBSTACLE_RADIUS_MAX, OBSTACLE_RADIUS_MIN } from '../sim/obstacles';
+import {
+  type BoundaryMode,
+  type ParametricObstacle,
+  type RecipeOp,
+  type ToolMode,
+} from '../sim/types';
 
 export interface TraySegment {
   x0: number;
@@ -272,9 +278,15 @@ export class CanvasViewport {
       trayRadius = cfg.brushRadius;
       this.cursorRing.style.borderColor = pig?.color ?? 'rgba(255, 255, 255, 0.72)';
       this.cursorRing.style.borderStyle = 'solid';
+    } else if (this.tool === 'obstacle') {
+      trayRadius = Math.max(
+        OBSTACLE_RADIUS_MIN,
+        Math.min(OBSTACLE_RADIUS_MAX, cfg.brushRadius * 0.75),
+      );
+      this.cursorRing.style.borderColor = 'rgba(255, 255, 255, 0.72)';
+      this.cursorRing.style.borderStyle = 'solid';
     } else {
-      const radiusScale = this.tool === 'obstacle' ? 0.75 : 1.0;
-      trayRadius = cfg.brushRadius * radiusScale;
+      trayRadius = cfg.brushRadius;
       this.cursorRing.style.borderColor = 'rgba(255, 255, 255, 0.72)';
       this.cursorRing.style.borderStyle = 'solid';
     }
@@ -367,7 +379,29 @@ export class CanvasViewport {
       this.lastCanvasV = v;
       const cfg = this.engine.getConfig();
       const [tx, ty] = mapCanvasPointToTray(u, v, cfg.tiledPreview);
-      this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+      if (this.strokeTool === 'obstacle') {
+        if (this.eraseMode) {
+          this.engine.enqueueInteractiveRemoveObstacleAt(tx, ty);
+        } else {
+          const radius = Math.max(
+            OBSTACLE_RADIUS_MIN,
+            Math.min(OBSTACLE_RADIUS_MAX, cfg.brushRadius * 0.75),
+          );
+          const obstacle: ParametricObstacle =
+            cfg.obstacleShape === 'circle'
+              ? { shape: 'circle', x: tx, y: ty, radius }
+              : {
+                  shape: cfg.obstacleShape,
+                  x: tx,
+                  y: ty,
+                  radius,
+                  angle: (cfg.obstacleAngle * Math.PI) / 180,
+                };
+          this.engine.enqueueInteractiveAddObstacle(obstacle);
+        }
+      } else {
+        this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
+      }
       if (e.pointerType !== 'touch') {
         this.updateCursorRing(e.clientX, e.clientY, true);
       }
@@ -456,15 +490,8 @@ export class CanvasViewport {
       ];
     }
     if (tool === 'obstacle') {
-      return [
-        {
-          type: 'set-obstacle',
-          x,
-          y,
-          radius: cfg.brushRadius * 0.75,
-          solid: !eraseMode,
-        },
-      ];
+      // Handled atomically in pointerdown via engine.enqueueInteractiveAddObstacle/RemoveObstacleAt
+      return [];
     }
     if (tool === 'drop') {
       const pigment = eraseMode ? -1 : this.engine.consumeNextDropPigment();
@@ -501,7 +528,7 @@ export class CanvasViewport {
   private buildDragOps(
     segments: TraySegment[],
     tool: ToolMode,
-    eraseMode: boolean,
+    _eraseMode: boolean,
     cfg: ReturnType<SimulationEngine['getConfig']>,
   ): RecipeOp[] {
     const ops: RecipeOp[] = [];
@@ -526,16 +553,6 @@ export class CanvasViewport {
           y1: seg.y1,
           radius: cfg.brushRadius,
           pigment: this.strokePigment,
-        });
-      } else if (tool === 'obstacle') {
-        ops.push({
-          type: 'set-obstacle',
-          x: seg.x0,
-          y: seg.y0,
-          x1: seg.x1,
-          y1: seg.y1,
-          radius: cfg.brushRadius * 0.75,
-          solid: !eraseMode,
         });
       }
     }

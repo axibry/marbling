@@ -831,7 +831,10 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
         maxPDiff = Math.max(maxPDiff, Math.abs(pBefore[i] - pAfter[i]));
       }
 
-      await window.__marbling!.applyOp({ type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.2, solid: true });
+      await window.__marbling!.applyOp({
+        type: 'add-obstacle',
+        obstacle: { shape: 'circle', x: 0.5, y: 0.5, radius: 0.2 },
+      });
       const volPreObsDrop = (await window.__marbling!.getMetrics()).totalInkVolume;
       await window.__marbling!.applyOp({
         type: 'drop',
@@ -910,11 +913,11 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
     expect(res.maxReplayDiff).toBeLessThan(1e-5);
   });
 
-  it('handles divided-tray and closed-box physics drops, preserves physics in refreshColors, protects live palette in splat-dye, keeps getMetrics pure for analytic replay, and conserves volume for analytic drops near obstacles', async () => {
+  it('enforces parametric obstacle topology & BC pruning, conserves volume for physics & analytic drops around obstacles, preserves physics in refreshColors, protects live palette in splat-dye, and keeps getMetrics pure for analytic replay', async () => {
     const res = await page.evaluate(async () => {
       const expectedDropVol = (r: number, h: number) => Math.PI * r * r * h;
 
-      // 1a. Full-height dividing wall: physics drop on left balances strictly inside left chamber & leaves right chamber untouched
+      // 1a. Rejects dividing walls under walled/walled and prunes periodic-only walls when switching to inflow
       await window.__marbling!.runRecipe([
         {
           type: 'config',
@@ -929,79 +932,56 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
         },
         { type: 'preset', name: 'stone', keepBoundaries: true },
         { type: 'clear-ink' },
-        { type: 'set-obstacle', x: 0.5, y: 0.0, x1: 0.5, y1: 1.0, radius: 0.045, solid: true },
-        // Reference drop in right chamber
-        { type: 'drop', x: 0.75, y: 0.5, radius: 0.06, thickness: 0.8, pigment: 1, mode: 'physics' },
       ]);
-      const rightBeforeWallDrop = await window.__marbling!.readField('thickness', {
-        x: 78,
-        y: 0,
-        width: 50,
-        height: 128,
-      });
-      const volBeforeLeftDrop = (await window.__marbling!.getMetrics()).totalInkVolume;
-      await window.__marbling!.applyOp({
-        type: 'drop',
-        x: 0.25,
-        y: 0.4,
-        radius: 0.065,
-        thickness: 0.6,
-        pigment: 0,
-        mode: 'physics',
-      });
-      const wallDropMetrics = await window.__marbling!.getMetrics();
-      const rightAfterWallDrop = await window.__marbling!.readField('thickness', {
-        x: 78,
-        y: 0,
-        width: 50,
-        height: 128,
-      });
-      let maxRightChamberDiff = 0;
-      for (let i = 0; i < rightBeforeWallDrop.length; i++) {
-        maxRightChamberDiff = Math.max(maxRightChamberDiff, Math.abs(rightBeforeWallDrop[i] - rightAfterWallDrop[i]));
+      let rejectedDividingWall = false;
+      try {
+        await window.__marbling!.applyOp({
+          type: 'set-obstacles',
+          obstacles: [
+            { shape: 'ellipse', x: 0.5, y: 0.25, radius: 0.25, aspect: 0.2, angle: Math.PI / 2 },
+            { shape: 'ellipse', x: 0.5, y: 0.75, radius: 0.25, aspect: 0.2, angle: Math.PI / 2 },
+          ],
+        });
+      } catch {
+        rejectedDividingWall = true;
       }
-      const wallLeftVolAdded = wallDropMetrics.totalInkVolume - volBeforeLeftDrop;
-      const wallLeftVolExpected = expectedDropVol(0.065, 0.6);
 
-      // 1b. Closed interior box: physics drop inside box balances strictly inside box & leaves outer region untouched
-      await window.__marbling!.runRecipe([
-        { type: 'clear-obstacles' },
-        { type: 'clear-ink' },
-        { type: 'set-obstacle', x: 0.3, y: 0.3, x1: 0.7, y1: 0.3, radius: 0.035, solid: true, project: false },
-        { type: 'set-obstacle', x: 0.3, y: 0.7, x1: 0.7, y1: 0.7, radius: 0.035, solid: true, project: false },
-        { type: 'set-obstacle', x: 0.3, y: 0.3, x1: 0.3, y1: 0.7, radius: 0.035, solid: true, project: false },
-        { type: 'set-obstacle', x: 0.7, y: 0.3, x1: 0.7, y1: 0.7, radius: 0.035, solid: true },
-        { type: 'drop', x: 0.14, y: 0.5, radius: 0.055, thickness: 0.7, pigment: 2, mode: 'physics' },
-      ]);
-      const outerBeforeBoxDrop = await window.__marbling!.readField('thickness', {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 128,
-      });
-      const volBeforeBoxDrop = (await window.__marbling!.getMetrics()).totalInkVolume;
+      // Valid under periodic X, pruned to 1 obstacle when switching bcX to inflow
+      await window.__marbling!.setConfig({ bcX: 'periodic', bcY: 'walled' });
       await window.__marbling!.applyOp({
-        type: 'drop',
-        x: 0.5,
-        y: 0.5,
-        radius: 0.065,
-        thickness: 0.6,
-        pigment: 0,
-        mode: 'physics',
+        type: 'set-obstacles',
+        obstacles: [
+          { shape: 'ellipse', x: 0.5, y: 0.25, radius: 0.25, aspect: 0.2, angle: Math.PI / 2 },
+          { shape: 'ellipse', x: 0.5, y: 0.75, radius: 0.25, aspect: 0.2, angle: Math.PI / 2 },
+        ],
       });
-      const boxDropMetrics = await window.__marbling!.getMetrics();
-      const outerAfterBoxDrop = await window.__marbling!.readField('thickness', {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 128,
+      const prePruneCount = window.__marbling!.getObstacles().length;
+      await window.__marbling!.setConfig({ bcX: 'inflow' });
+      const postPruneCount = window.__marbling!.getObstacles().length;
+
+      // 1b. Physics drops in a walled tray with ellipse + tilted airfoil conserve volume < 2% with zero NaNs
+      await window.__marbling!.runRecipe([
+        { type: 'config', patch: { bcX: 'walled', bcY: 'walled', dropMode: 'physics', surfacePressure: 0 } },
+        { type: 'clear-ink' },
+        {
+          type: 'set-obstacles',
+          obstacles: [
+            { shape: 'ellipse', x: 0.65, y: 0.35, radius: 0.12, aspect: 0.4, angle: 0.4 },
+            { shape: 'airfoil', x: 0.6, y: 0.72, radius: 0.14, aspect: 0.24, angle: -0.25 },
+          ],
+        },
+        { type: 'drop', x: 0.25, y: 0.5, radius: 0.08, thickness: 0.7, pigment: 0, mode: 'physics' },
+        { type: 'drop', x: 0.32, y: 0.42, radius: 0.065, thickness: 0.6, pigment: 1, mode: 'physics' },
+      ]);
+      const paraDropMetrics = await window.__marbling!.getMetrics();
+      const paraDropVolExpected = expectedDropVol(0.08, 0.7) + expectedDropVol(0.065, 0.6);
+      const foilCenterThick = await window.__marbling!.readField('thickness', {
+        x: Math.floor(0.6 * 128),
+        y: Math.floor(0.72 * 128),
+        width: 1,
+        height: 1,
       });
-      let maxOuterBoxDiff = 0;
-      for (let i = 0; i < outerBeforeBoxDrop.length; i++) {
-        maxOuterBoxDiff = Math.max(maxOuterBoxDiff, Math.abs(outerBeforeBoxDrop[i] - outerAfterBoxDrop[i]));
-      }
-      const boxVolAdded = boxDropMetrics.totalInkVolume - volBeforeBoxDrop;
-      const boxVolExpected = expectedDropVol(0.065, 0.6);
+      const maxFoilCenterInk = Math.max(...foilCenterThick);
 
       // 2. refreshColors() preserves Rayleigh-Taylor densities & custom surfactant
       await window.__marbling!.loadPreset('rayleigh-taylor');
@@ -1112,7 +1092,7 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
         },
         { type: 'preset', name: 'stone', keepBoundaries: true },
         { type: 'clear-ink' },
-        { type: 'set-obstacle', x: 0.5, y: 0.5, radius: 0.12, solid: true },
+        { type: 'add-obstacle', obstacle: { shape: 'circle', x: 0.5, y: 0.5, radius: 0.12 } },
       ]);
       for (let k = 0; k < 8; k++) {
         await window.__marbling!.applyOp({
@@ -1145,12 +1125,12 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
       }
 
       return {
-        wallDropNans: wallDropMetrics.nanCount,
-        wallLeftRelErr: Math.abs(wallLeftVolAdded - wallLeftVolExpected) / wallLeftVolExpected,
-        maxRightChamberDiff,
-        boxDropNans: boxDropMetrics.nanCount,
-        boxRelErr: Math.abs(boxVolAdded - boxVolExpected) / boxVolExpected,
-        maxOuterBoxDiff,
+        rejectedDividingWall,
+        prePruneCount,
+        postPruneCount,
+        paraDropNans: paraDropMetrics.nanCount,
+        paraDropRelErr: Math.abs(paraDropMetrics.totalInkVolume - paraDropVolExpected) / paraDropVolExpected,
+        maxFoilCenterInk,
         rtColorChanged: rtPostCfg.pigments[0].color !== rtPreColors[0] || rtPostCfg.pigments[1].color !== rtPreColors[1],
         rtDens0: rtPostCfg.pigments[0].density,
         rtDens1: rtPostCfg.pigments[1].density,
@@ -1174,14 +1154,14 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
     expect(res.errors).toEqual([]);
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
-    // 1a. Full-height wall
-    expect(res.wallDropNans).toBe(0);
-    expect(res.wallLeftRelErr).toBeLessThan(0.02);
-    expect(res.maxRightChamberDiff).toBe(0);
-    // 1b. Closed box
-    expect(res.boxDropNans).toBe(0);
-    expect(res.boxRelErr).toBeLessThan(0.02);
-    expect(res.maxOuterBoxDiff).toBe(0);
+    // 1a. Rejects dividing wall & prunes periodic-only wall on inflow switch
+    expect(res.rejectedDividingWall).toBe(true);
+    expect(res.prePruneCount).toBe(2);
+    expect(res.postPruneCount).toBe(1);
+    // 1b. Physics drops around ellipse + airfoil conserve volume & keep obstacle interior clear
+    expect(res.paraDropNans).toBe(0);
+    expect(res.paraDropRelErr).toBeLessThan(0.02);
+    expect(res.maxFoilCenterInk).toBeLessThan(1e-6);
     // 2. refreshColors preserves RT physics & surfactant
     expect(res.rtColorChanged).toBe(true);
     expect(res.rtDens0).toBe(-1);

@@ -24,16 +24,15 @@ const SOLID_EPOCH_BIT: u32 = 0x40000000u;
 @group(0) @binding(1) var<storage, read> u_in: array<f32>;
 @group(0) @binding(2) var<storage, read> v_in: array<f32>;
 @group(0) @binding(3) var<storage, read> solid: array<f32>;
-@group(0) @binding(4) var<storage, read> inflowMask: array<f32>;
-@group(0) @binding(5) var<storage, read> map_in: array<vec2<f32>>;
-@group(0) @binding(6) var<storage, read_write> map_out: array<vec2<f32>>;
-@group(0) @binding(7) var<storage, read> epoch_in: array<u32>;
-@group(0) @binding(8) var<storage, read_write> epoch_out: array<u32>;
-@group(0) @binding(9) var<storage, read> dye_in: array<vec4<f32>>;
-@group(0) @binding(10) var<storage, read_write> dye_out: array<vec4<f32>>;
-@group(0) @binding(11) var<storage, read> tileEpoch: array<u32>;
-@group(0) @binding(12) var<storage, read> dye_base: array<vec4<f32>>;
-@group(0) @binding(13) var<storage, read_write> phi_base_rw: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read> map_in: array<vec2<f32>>;
+@group(0) @binding(5) var<storage, read_write> map_out: array<vec2<f32>>;
+@group(0) @binding(6) var<storage, read> epoch_in: array<u32>;
+@group(0) @binding(7) var<storage, read_write> epoch_out: array<u32>;
+@group(0) @binding(8) var<storage, read> dye_in: array<vec4<f32>>;
+@group(0) @binding(9) var<storage, read_write> dye_out: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read> tileEpoch: array<u32>;
+@group(0) @binding(11) var<storage, read> dye_base: array<vec4<f32>>;
+@group(0) @binding(12) var<storage, read_write> phi_base_rw: array<vec2<f32>>;
 
 struct Ink8 {
   h0: vec4<f32>,
@@ -126,7 +125,7 @@ fn sample_u_grid(px: f32, py: f32) -> f32 {
   let ni = i32(n);
   if (params.bcX == 2u && px <= 0.0) {
     let jRow = inflow_edge_index(py, params.bcY, n);
-    let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5 && inflowMask[jRow] > 0.5;
+    let inflowOpen = solid[idx_cell(0u, jRow, n)] < 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
   var i0: u32;
@@ -173,7 +172,7 @@ fn sample_v_grid(px: f32, py: f32) -> f32 {
   let ni = i32(n);
   if (params.bcY == 2u && py <= 0.0) {
     let iCol = inflow_edge_index(px, params.bcX, n);
-    let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5 && inflowMask[n + iCol] > 0.5;
+    let inflowOpen = solid[idx_cell(iCol, 0u, n)] < 0.5;
     return select(0.0, params.inflowSpeed, inflowOpen);
   }
   let fx = px - 0.5;
@@ -238,7 +237,7 @@ fn inflow_band_ink(coord01: f32, periodic: bool) -> Ink8 {
 // Advect backward ink displacement map d_psi(x) = psi(x) - x by one RK4 backward step.
 // Uses clamped Catmull-Rom bicubic interpolation when all 4x4 stencil cells share the same
 // epoch and are non-solid; falls back to same-epoch non-solid bilinear at epoch/solid seams.
-// Bindings: 0..8 (8 storage buffers)
+// Bindings: 0..7 (7 storage buffers)
 @compute @workgroup_size(8, 8)
 fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.inkRes;
@@ -273,7 +272,7 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (crossX && (!crossY || txCross <= tyCross)) {
     let pyCross = mix(pos.y, prev.y, clamp(txCross, 0.0, 1.0));
     let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
-    if (inflowMask[jRow] > 0.5) {
+    if (solid[idx_cell(0u, jRow, n)] < 0.5) {
       let entryY = select(clamp(pyCross, 0.0, 1.0), pyCross, perY);
       map_out[cid] = vec2<f32>(-pos.x, entryY - pos.y);
       epoch_out[cid] = INFLOW_EPOCH_BIT | 0u;
@@ -283,7 +282,7 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (crossY) {
     let pxCross = mix(pos.x, prev.x, clamp(tyCross, 0.0, 1.0));
     let iCol = inflow_edge_index(pxCross * nf, params.bcX, n);
-    if (inflowMask[n + iCol] > 0.5) {
+    if (solid[idx_cell(iCol, 0u, n)] < 0.5) {
       let entryX = select(clamp(pxCross, 0.0, 1.0), pxCross, perX);
       map_out[cid] = vec2<f32>(entryX - pos.x, -pos.y);
       epoch_out[cid] = INFLOW_EPOCH_BIT | 1u;
@@ -293,7 +292,7 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (crossX && crossY && tyCross < txCross) {
     let pyCross = mix(pos.y, prev.y, clamp(txCross, 0.0, 1.0));
     let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
-    if (inflowMask[jRow] > 0.5) {
+    if (solid[idx_cell(0u, jRow, n)] < 0.5) {
       let entryY = select(clamp(pyCross, 0.0, 1.0), pyCross, perY);
       map_out[cid] = vec2<f32>(-pos.x, entryY - pos.y);
       epoch_out[cid] = INFLOW_EPOCH_BIT | 0u;
@@ -427,7 +426,7 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (accCrossX && (!accCrossY || txAcc <= tyAcc)) {
     let pyCross = mix(prevClamped.y, src.y, txAcc);
     let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
-    if (inflowMask[jRow] > 0.5) {
+    if (solid[idx_cell(0u, jRow, n)] < 0.5) {
       let entryY = select(clamp(pyCross, 0.0, 1.0), pyCross, perY);
       map_out[cid] = vec2<f32>(-pos.x, entryY - pos.y);
       epoch_out[cid] = INFLOW_EPOCH_BIT | 0u;
@@ -437,7 +436,7 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (accCrossY) {
     let pxCross = mix(prevClamped.x, src.x, tyAcc);
     let iCol = inflow_edge_index(pxCross * nf, params.bcX, n);
-    if (inflowMask[n + iCol] > 0.5) {
+    if (solid[idx_cell(iCol, 0u, n)] < 0.5) {
       let entryX = select(clamp(pxCross, 0.0, 1.0), pxCross, perX);
       map_out[cid] = vec2<f32>(entryX - pos.x, -pos.y);
       epoch_out[cid] = INFLOW_EPOCH_BIT | 1u;
@@ -447,7 +446,7 @@ fn ink_advect_psi(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (accCrossX && accCrossY && tyAcc < txAcc) {
     let pyCross = mix(prevClamped.y, src.y, txAcc);
     let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
-    if (inflowMask[jRow] > 0.5) {
+    if (solid[idx_cell(0u, jRow, n)] < 0.5) {
       let entryY = select(clamp(pyCross, 0.0, 1.0), pyCross, perY);
       map_out[cid] = vec2<f32>(-pos.x, entryY - pos.y);
       epoch_out[cid] = INFLOW_EPOCH_BIT | 0u;
@@ -489,7 +488,7 @@ fn step_phi_displacement(pos: vec2<f32>, dOld: vec2<f32>) -> vec2<f32> {
 
 // Purely Lagrangian in-place RK4 forward update of epoch-0 phi_base_rw and local tile phi (zero map blur!).
 // Epoch-0 tiles share phi == phi_base_rw with a single RK4 trace; locally reinitialized tiles also advance phi.
-// Bindings: 0, 1, 2, 3, 4, 6 (phi rw), 11 (tileEpoch r), 13 (phi_base_rw rw) (7 storage buffers)
+// Bindings: 0, 1, 2, 3, 5 (phi rw), 10 (tileEpoch r), 12 (phi_base_rw rw) (6 storage buffers)
 @compute @workgroup_size(8, 8)
 fn ink_advect_phi(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.inkRes;
@@ -520,7 +519,7 @@ fn ink_advect_phi(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Reconstruct 8-channel ink thickness at inkRes from immutable inkBase (epoch 0) or mutable inkInit (local epochs > 0)
 // via clamped Catmull-Rom bicubic sampling at x + d_psi(x).
-// Bindings: 0, 3 (solid), 5 (psi_in), 7 (epoch_in), 9 (inkInit), 10 (ink_out), 11 (tileEpoch), 12 (inkBase) (7 storage buffers)
+// Bindings: 0, 3 (solid), 4 (psi_in), 6 (epoch_in), 8 (inkInit), 9 (ink_out), 10 (tileEpoch), 11 (inkBase) (7 storage buffers)
 @compute @workgroup_size(8, 8)
 fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.inkRes;
@@ -646,7 +645,7 @@ fn ink_reconstruct_dye(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // Baseline Semi-Lagrangian 8-channel ink advection at decoupled inkRes.
-// Bindings: 0, 1, 2, 3, 4, 9 (ink_in), 10 (ink_out) (6 storage buffers)
+// Bindings: 0, 1, 2, 3, 8 (ink_in), 9 (ink_out) (5 storage buffers)
 @compute @workgroup_size(8, 8)
 fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = params.inkRes;
@@ -678,7 +677,7 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (crossX && (!crossY || txCross <= tyCross)) {
     let pyCross = mix(pos.y, prev.y, clamp(txCross, 0.0, 1.0));
     let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
-    if (inflowMask[jRow] > 0.5) {
+    if (solid[idx_cell(0u, jRow, n)] < 0.5) {
       write_out_ink(cid, inflow_band_ink(pyCross, params.bcY == 0u));
       return;
     }
@@ -686,7 +685,7 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (crossY) {
     let pxCross = mix(pos.x, prev.x, clamp(tyCross, 0.0, 1.0));
     let iCol = inflow_edge_index(pxCross * nf, params.bcX, n);
-    if (inflowMask[n + iCol] > 0.5) {
+    if (solid[idx_cell(iCol, 0u, n)] < 0.5) {
       write_out_ink(cid, inflow_band_ink(pxCross, params.bcX == 0u));
       return;
     }
@@ -694,7 +693,7 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (crossX && crossY && tyCross < txCross) {
     let pyCross = mix(pos.y, prev.y, clamp(txCross, 0.0, 1.0));
     let jRow = inflow_edge_index(pyCross * nf, params.bcY, n);
-    if (inflowMask[jRow] > 0.5) {
+    if (solid[idx_cell(0u, jRow, n)] < 0.5) {
       write_out_ink(cid, inflow_band_ink(pyCross, params.bcY == 0u));
       return;
     }
@@ -739,9 +738,9 @@ fn ink_advect_sl(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let halfCell = 0.5 / mf;
   let nearX = params.bcX == 2u && prev.x >= 0.0 && prev.x < halfCell &&
-    inflowMask[inflow_edge_index(prev.y * nf, params.bcY, n)] > 0.5;
+    solid[idx_cell(0u, inflow_edge_index(prev.y * nf, params.bcY, n), n)] < 0.5;
   let nearY = params.bcY == 2u && prev.y >= 0.0 && prev.y < halfCell &&
-    inflowMask[n + inflow_edge_index(prev.x * nf, params.bcX, n)] > 0.5;
+    solid[idx_cell(inflow_edge_index(prev.x * nf, params.bcX, n), 0u, n)] < 0.5;
   if (nearX && (!nearY || prev.x <= prev.y)) {
     let alpha = clamp(prev.x * mf * 2.0, 0.0, 1.0);
     let inf = inflow_band_ink(prev.y, perY);
