@@ -2,10 +2,14 @@ import './style.css';
 import { GpuContext, type GpuDiagnosticError } from './gpu/context';
 import { SimulationEngine } from './sim/engine';
 import { attachDebugApi } from './sim/debugApi';
+import { RECIPE_STATE_KEYS } from './sim/recipeLog';
 import { parseUrlState } from './sim/urlParams';
+import type { SimConfig } from './sim/types';
 import { CanvasViewport } from './ui/viewport';
 import { createToolbar } from './ui/toolbar';
 import { createControlPane } from './ui/pane';
+
+const WORKFLOW_RECIPE_OVERRIDE_KEYS = new Set<string>([...RECIPE_STATE_KEYS, 'bcX', 'bcY']);
 
 function showFallback(message: string): void {
   const overlay = document.getElementById('fallback-overlay');
@@ -70,12 +74,51 @@ async function bootstrap(): Promise<void> {
   gpu.onError(() => showErrorBanner(gpu.getErrors()));
 
   const urlState = parseUrlState(window.location.search);
-  const initialConfig = {
-    ...urlState.configPatch,
-    ...(urlState.bcOverride.bcX ? { bcX: urlState.bcOverride.bcX } : {}),
-    ...(urlState.bcOverride.bcY ? { bcY: urlState.bcOverride.bcY } : {}),
-  };
-  const engine = await SimulationEngine.create(gpu, initialConfig);
+  let engine: SimulationEngine;
+  if (urlState.workflow) {
+    const bootPatch: Partial<SimConfig> = {
+      ...(urlState.configPatch.simRes !== undefined ? { simRes: urlState.configPatch.simRes } : {}),
+      ...(urlState.configPatch.inkRes !== undefined ? { inkRes: urlState.configPatch.inkRes } : {}),
+      ...(urlState.configPatch.seed !== undefined ? { seed: urlState.configPatch.seed } : {}),
+    };
+    engine = await SimulationEngine.create(gpu, bootPatch);
+
+    const wfOverrides: Partial<SimConfig> = {
+      ...urlState.configPatch,
+      ...(urlState.bcOverride.bcX ? { bcX: urlState.bcOverride.bcX } : {}),
+      ...(urlState.bcOverride.bcY ? { bcY: urlState.bcOverride.bcY } : {}),
+    };
+    delete wfOverrides.simRes;
+    delete wfOverrides.inkRes;
+    delete wfOverrides.seed;
+    delete wfOverrides.preset;
+
+    // Keep UI/display-only URL parameters (e.g. viewMode, viewGain, tiledPreview, exportDpi,
+    // obstacleAspect) out of workflow.overrides so exported recipes stay purely physical.
+    const uiOnlyPatch: Partial<SimConfig> = {};
+    for (const key of Object.keys(wfOverrides)) {
+      if (!WORKFLOW_RECIPE_OVERRIDE_KEYS.has(key)) {
+        (uiOnlyPatch as Record<string, unknown>)[key] = (wfOverrides as Record<string, unknown>)[key];
+        delete (wfOverrides as Record<string, unknown>)[key];
+      }
+    }
+
+    await engine.applyWorkflow(urlState.workflow, {
+      seed: urlState.configPatch.seed,
+      overrides: Object.keys(wfOverrides).length > 0 ? wfOverrides : undefined,
+      recordUndo: false,
+    });
+    if (Object.keys(uiOnlyPatch).length > 0) {
+      await engine.setConfig(uiOnlyPatch, false);
+    }
+  } else {
+    const initialConfig = {
+      ...urlState.configPatch,
+      ...(urlState.bcOverride.bcX ? { bcX: urlState.bcOverride.bcX } : {}),
+      ...(urlState.bcOverride.bcY ? { bcY: urlState.bcOverride.bcY } : {}),
+    };
+    engine = await SimulationEngine.create(gpu, initialConfig);
+  }
 
   if (urlState.paused) {
     engine.pause();

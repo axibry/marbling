@@ -112,7 +112,13 @@ export function createToolbar(
 
   addButton('stir', 'Stir', '1', () => selectTool('stir'));
   addButton('dye', 'Dye', '2', () => selectTool('dye'));
-  addButton('obstacle', 'Obstacle', '3', () => selectTool('obstacle'));
+  addButton(
+    'obstacle',
+    'Obstacle',
+    '3',
+    () => selectTool('obstacle'),
+    'Click to place obstacle, drag existing obstacle to move, Alt/Right-click to remove (3)',
+  );
   addButton('drop', 'Drop', '4', () => selectTool('drop'));
   addButton('suminagashi', 'Sumi', '5', () => selectTool('suminagashi'));
   addButton('comb', 'Comb', '6', () => selectTool('comb'));

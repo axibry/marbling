@@ -65,6 +65,7 @@ export class FlowMapSystem {
   // Ink flow-map state
   private nextEpoch = 1;
   private inkMapsIdentity = true;
+  private inkMapsStale = false;
   private inkNanDirty = true;
 
   // Pre-allocated uniform buffers (never overwritten twice in one command encoder)
@@ -100,7 +101,7 @@ export class FlowMapSystem {
     ComputeKernel
   >;
   private readonly inkKernels: Record<
-    'ink_advect_psi' | 'ink_advect_phi' | 'ink_reconstruct_dye' | 'ink_advect_sl',
+    'ink_advect_psi' | 'ink_advect_phi' | 'ink_reconstruct_dye' | 'ink_advect_sl' | 'ink_advect_catmull',
     ComputeKernel
   >;
   private readonly reinitKernels: Record<
@@ -181,6 +182,7 @@ export class FlowMapSystem {
         'ink_advect_phi',
         'ink_reconstruct_dye',
         'ink_advect_sl',
+        'ink_advect_catmull',
       ] as const),
       ComputeKernel.createMany(gpu, 'ink_reinit.wgsl', inkReinitWgsl, [
         'measure_tile_distortion',
@@ -309,6 +311,7 @@ export class FlowMapSystem {
     this.tileReinit = next.tileReinit;
     this.nextEpoch = 1;
     this.inkMapsIdentity = true;
+    this.inkMapsStale = false;
     this.inkNanDirty = true;
     this.clearBindCaches();
 
@@ -431,6 +434,7 @@ export class FlowMapSystem {
     }
     this.nextEpoch = 1;
     this.inkMapsIdentity = true;
+    this.inkMapsStale = false;
     this.inkNanDirty = true;
   }
 
@@ -644,16 +648,76 @@ export class FlowMapSystem {
   }
 
   /**
+   * Direct single-step 8-channel ink advection at `inkRes` (RK4 + clamped Catmull-Rom in `'lfm'`
+   * mode, or RK2 bilinear in `'semi-lagrangian'` mode), used before controlled physical pigment
+   * diffusion `D * laplacian(h_k)`. Marks bidirectional flow maps stale so turning diffusion back
+   * to 0 resumes crisp flow maps seamlessly from the current diffused state.
+   */
+  encodeInkDirectAdvect(encoder: GPUCommandEncoder, grid: MacGrid, cfg: SimConfig, dt: number): void {
+    const m = this._inkRes;
+    this.writeInkMapUniform(cfg, dt);
+    const kernel =
+      cfg.advectionMode === 'lfm' ? this.inkKernels.ink_advect_catmull : this.inkKernels.ink_advect_sl;
+    const pass = encoder.beginComputePass({ label: 'ink:direct-advect' });
+    kernel.dispatch2D(
+      pass,
+      [
+        this.inkMapUniform,
+        grid.u.read,
+        grid.v.read,
+        grid.solid,
+        null,
+        null,
+        null,
+        null,
+        this._dye.read,
+        this._dye.write,
+      ],
+      m,
+      m,
+    );
+    pass.end();
+    this._dye.swap();
+    this.inkMapsIdentity = false;
+    this.inkMapsStale = true;
+  }
+
+  /**
+   * Updates `mapStats.inkNanCount` and `mapStats.totalVolBits` while zeroing distortion/reinit
+   * fields (used after Semi-Lagrangian or diffused direct-advect steps).
+   */
+  encodeInkSlStats(encoder: GPUCommandEncoder, cfg: SimConfig): void {
+    const m = this._inkRes;
+    this.writeInkReinitUniform(this.inkReinitSlUniform, cfg, 2);
+    const nanPass = encoder.beginComputePass({ label: 'ink:sl-nan' });
+    this.reinitKernels.measure_ink_nan_sl.dispatch2D(
+      nanPass,
+      [this.inkReinitSlUniform, null, null, null, null, this.tileDist, this.tileReinit, null, this._dye.read],
+      m,
+      m,
+      16,
+      16,
+    );
+    this.reinitKernels.finalize_tile_reinit.dispatch1D(
+      nanPass,
+      [this.inkReinitSlUniform, null, null, null, null, this.tileDist, this.tileReinit, this.mapStats],
+      256,
+      256,
+    );
+    nanPass.end();
+    this.inkNanDirty = false;
+  }
+
+  /**
    * Advances ink at `inkRes` using either bidirectional flow maps + clamped Catmull-Rom + adaptive
    * per-tile/global reinitialization (`advectionMode === 'lfm'`) or decoupled RK2 Semi-Lagrangian
    * (`advectionMode === 'semi-lagrangian'`).
    */
   encodeInkStep(encoder: GPUCommandEncoder, grid: MacGrid, cfg: SimConfig, dt: number): void {
     const m = this._inkRes;
-    this.writeInkMapUniform(cfg, dt);
 
     if (cfg.advectionMode === 'semi-lagrangian') {
-      this.writeInkReinitUniform(this.inkReinitSlUniform, cfg, 2);
+      this.writeInkMapUniform(cfg, dt);
       const pass = encoder.beginComputePass({ label: 'ink:sl-step' });
       this.inkKernels.ink_advect_sl.dispatch2D(
         pass,
@@ -674,27 +738,17 @@ export class FlowMapSystem {
       );
       pass.end();
       this._dye.swap();
-
-      // Update inkNanCount & zero distortion in mapStats
-      const nanPass = encoder.beginComputePass({ label: 'ink:sl-nan' });
-      this.reinitKernels.measure_ink_nan_sl.dispatch2D(
-        nanPass,
-        [this.inkReinitSlUniform, null, null, null, null, this.tileDist, this.tileReinit, null, this._dye.read],
-        m,
-        m,
-        16,
-        16,
-      );
-      this.reinitKernels.finalize_tile_reinit.dispatch1D(
-        nanPass,
-        [this.inkReinitSlUniform, null, null, null, null, this.tileDist, this.tileReinit, this.mapStats],
-        256,
-        256,
-      );
-      nanPass.end();
-      this.inkNanDirty = false;
+      this.inkMapsIdentity = false;
+      this.inkMapsStale = true;
+      this.encodeInkSlStats(encoder, cfg);
       return;
     }
+
+    // If previous steps bypassed bidirectional flow maps (e.g. inkDiffusion > 0 or SL), rebase maps cleanly
+    if (this.inkMapsStale) {
+      this.resetInkMaps(encoder, true, false);
+    }
+    this.writeInkMapUniform(cfg, dt);
 
     // Bidirectional flow-map mode (LFM)
     this.writeInkReinitUniform(this.inkReinitUniform, cfg, 0);

@@ -7,10 +7,14 @@ import {
 } from '../sim/presets';
 import {
   NO_EXPLICIT_PALETTE,
+  NO_EXPLICIT_TURBULENCE,
+  RECIPE_STATE_KEYS,
   RecipeLog,
   buildInitialRecipe,
+  buildWorkflowInitialRecipe,
   nextExplicitBuoyancy,
   nextExplicitPalette,
+  nextExplicitTurbulence,
 } from '../sim/recipeLog';
 import {
   DEFAULT_SIM_CONFIG,
@@ -213,6 +217,63 @@ describe('validation.ts — config, pigment, obstacle, and recipe op validation'
       }),
     ).toThrow(/curl-noise\.strength/);
   });
+
+  it('validates Milestone 5 turbulence, rheology, obstacleAspect, and workflow fields/ops', () => {
+    expect(() =>
+      validateConfigPatch({
+        shearJetStrength: 0.85,
+        shearJetBands: 3,
+        thicknessViscosity: 0.002,
+        inkDiffusion: 0.0005,
+        obstacleAspect: 0.35,
+      }),
+    ).not.toThrow();
+
+    expect(() => validateConfigPatch({ shearJetStrength: -0.1 })).toThrow(/Invalid shearJetStrength/);
+    expect(() => validateConfigPatch({ shearJetStrength: 99 })).toThrow(/Invalid shearJetStrength/);
+    expect(() => validateConfigPatch({ shearJetBands: 0 })).toThrow(/Invalid shearJetBands/);
+    expect(() => validateConfigPatch({ shearJetBands: 9 })).toThrow(/Invalid shearJetBands/);
+    expect(() => validateConfigPatch({ shearJetBands: 2.5 })).toThrow(/Invalid shearJetBands/);
+    expect(() => validateConfigPatch({ thicknessViscosity: -0.001 })).toThrow(/Invalid thicknessViscosity/);
+    expect(() => validateConfigPatch({ inkDiffusion: -0.0001 })).toThrow(/Invalid inkDiffusion/);
+    expect(() => validateConfigPatch({ obstacleAspect: 0.05 })).toThrow(/Invalid obstacleAspect/);
+    expect(() => validateConfigPatch({ obstacleAspect: 1.5 })).toThrow(/Invalid obstacleAspect/);
+
+    expect(() => validateRecipeOp({ type: 'workflow', name: 'jovian-bands', seed: 99 })).not.toThrow();
+    expect(() =>
+      validateRecipeOp({
+        type: 'workflow',
+        name: 'traditional-marbling',
+        seed: 42,
+        overrides: { numDrops: 5, dropRadius: 0.04, bcX: 'periodic' },
+      }),
+    ).not.toThrow();
+    expect(() => validateRecipeOp({ type: 'workflow', name: 'bogus' as 'jovian-bands' })).toThrow(/workflow\.name/);
+    expect(() => validateRecipeOp({ type: 'workflow', name: 'jovian-bands', seed: Number.NaN })).toThrow(
+      /workflow\.seed/,
+    );
+    expect(() =>
+      validateRecipeOp({
+        type: 'workflow',
+        name: 'traditional-marbling',
+        overrides: { simRes: 128 },
+      }),
+    ).toThrow(/workflow\.overrides/);
+    expect(() =>
+      validateRecipeOp({
+        type: 'workflow',
+        name: 'traditional-marbling',
+        overrides: { numDrops: 0 },
+      }),
+    ).toThrow(/Invalid numDrops/);
+    expect(() =>
+      validateRecipeOp({
+        type: 'preset',
+        name: 'stone',
+        keepTurbulence: 'yes' as unknown as boolean,
+      }),
+    ).toThrow(/keepTurbulence/);
+  });
 });
 
 describe('recipeLog.ts — canonical history, step coalescing, and explicit flag tracking', () => {
@@ -228,6 +289,7 @@ describe('recipeLog.ts — canonical history, step coalescing, and explicit flag
       keepBoundaries: true,
       keepBuoyancy: true,
       keepPalette: true,
+      keepTurbulence: true,
     });
     // Mutating source config pigments does not mutate the initial snapshot
     cfg.pigments[0].color = '#000000';
@@ -301,28 +363,35 @@ describe('recipeLog.ts — canonical history, step coalescing, and explicit flag
     expect((log.export()[2] as Extract<RecipeOp, { type: 'step' }>).count).toBe(7);
   });
 
-  it('tracks explicit buoyancy and palette flags across multi-phase recipe ops without leaking', () => {
+  it('tracks explicit buoyancy, palette, and turbulence flags across multi-phase recipe ops without leaking', () => {
     let buoy = false;
     let pal = { ...NO_EXPLICIT_PALETTE };
+    let turb = { ...NO_EXPLICIT_TURBULENCE };
 
     buoy = nextExplicitBuoyancy(buoy, { type: 'config', patch: { buoyancy: 2.5 } });
     pal = nextExplicitPalette(pal, { type: 'config', patch: { paperColor: '#112233' } });
+    turb = nextExplicitTurbulence(turb, { type: 'config', patch: { shearJetStrength: 0.75 } });
     expect(buoy).toBe(true);
     expect(pal).toEqual({ pigments: false, paperColor: true, numColors: false });
+    expect(turb).toEqual({ shearJetStrength: true, thicknessViscosity: false, inkDiffusion: false });
 
     // Non-preset config preserves flags
     buoy = nextExplicitBuoyancy(buoy, { type: 'config', patch: { dt: 1 / 120 } });
     pal = nextExplicitPalette(pal, { type: 'config', patch: { numColors: 4 } });
+    turb = nextExplicitTurbulence(turb, { type: 'config', patch: { inkDiffusion: 0.0001 } });
     expect(buoy).toBe(true);
     expect(pal).toEqual({ pigments: false, paperColor: true, numColors: true });
+    expect(turb).toEqual({ shearJetStrength: true, thicknessViscosity: false, inkDiffusion: true });
 
-    // A config op switching preset without buoyancy/palette clears previous explicit flags
+    // A config op switching preset without buoyancy/palette/turbulence clears previous explicit flags
     buoy = nextExplicitBuoyancy(buoy, { type: 'config', patch: { preset: 'swirl' } });
     pal = nextExplicitPalette(pal, { type: 'config', patch: { preset: 'swirl' } });
+    turb = nextExplicitTurbulence(turb, { type: 'config', patch: { preset: 'swirl' } });
     expect(buoy).toBe(false);
     expect(pal).toEqual(NO_EXPLICIT_PALETTE);
+    expect(turb).toEqual(NO_EXPLICIT_TURBULENCE);
 
-    // set-palette marks pigments explicit, and any non-config/non-palette op resets both
+    // set-palette marks pigments explicit, and any non-config/non-palette op resets all three
     pal = nextExplicitPalette(pal, {
       type: 'set-palette',
       pigments: clonePigments(DEFAULT_SIM_CONFIG.pigments),
@@ -330,6 +399,42 @@ describe('recipeLog.ts — canonical history, step coalescing, and explicit flag
     expect(pal.pigments).toBe(true);
     expect(nextExplicitPalette(pal, { type: 'step', count: 1 })).toEqual(NO_EXPLICIT_PALETTE);
     expect(nextExplicitBuoyancy(true, { type: 'step', count: 1 })).toBe(false);
+    expect(
+      nextExplicitTurbulence(
+        { shearJetStrength: true, thicknessViscosity: true, inkDiffusion: true },
+        { type: 'step', count: 1 },
+      ),
+    ).toEqual(NO_EXPLICIT_TURBULENCE);
+  });
+
+  it('captures all RECIPE_STATE_KEYS in buildWorkflowInitialRecipe and excludes UI-only obstacleAspect', () => {
+    expect((RECIPE_STATE_KEYS as readonly string[]).includes('obstacleAspect')).toBe(false);
+    const cfg = resolveInitialConfig({ preset: 'stone', simRes: 128, inkRes: 512 });
+    cfg.surfacePressure = 0.35;
+    cfg.combWakeStrength = 2.4;
+    const wf = buildWorkflowInitialRecipe(cfg, 'jovian-bands', 77);
+    expect(wf).toHaveLength(2);
+    expect(wf[0].type).toBe('config');
+    expect(wf[1]).toEqual({ type: 'workflow', name: 'jovian-bands', seed: 77 });
+    const patch = (wf[0] as Extract<RecipeOp, { type: 'config' }>).patch;
+    for (const key of RECIPE_STATE_KEYS) {
+      expect(key in patch, `missing key ${key}`).toBe(true);
+    }
+    expect(patch.surfacePressure).toBe(0.35);
+    expect(patch.combWakeStrength).toBe(2.4);
+    expect(patch.seed).toBe(77);
+
+    const wfWithOv = buildWorkflowInitialRecipe(cfg, 'traditional-marbling', 42, {
+      numDrops: 5,
+      dropRadius: 0.04,
+      simRes: 512,
+    });
+    expect(wfWithOv[1]).toEqual({
+      type: 'workflow',
+      name: 'traditional-marbling',
+      seed: 42,
+      overrides: { numDrops: 5, dropRadius: 0.04 },
+    });
   });
 });
 
@@ -350,38 +455,67 @@ describe('presets.ts — initial config and preset default resolution', () => {
     expect(rtCustom.buoyancy).toBe(0);
   });
 
-  it('respects partial palette preservation and guards same-preset no-ops in preset default helpers', () => {
+  it('respects partial palette/turbulence preservation and resets workflow turbulence on preset switches', () => {
     const cfg = resolveInitialConfig({ preset: 'swirl' });
     const swirlColor0 = cfg.pigments[0].color;
     cfg.paperColor = '#123456';
     cfg.numColors = 3;
+    cfg.shearJetStrength = 0.75;
+    cfg.thicknessViscosity = 0.00012;
+    cfg.inkDiffusion = 0.00003;
 
     // Same-preset patch is a strict no-op (never clobbers custom fields)
     applyPresetSwitchDefaults(cfg, { preset: 'swirl' });
     expect(cfg.paperColor).toBe('#123456');
     expect(cfg.numColors).toBe(3);
+    expect(cfg.shearJetStrength).toBe(0.75);
 
-    applyPresetConfigDefaults(cfg, 'rayleigh-taylor', true, true, {
-      pigments: true,
-      paperColor: false,
-      numColors: false,
-    });
+    applyPresetConfigDefaults(
+      cfg,
+      'rayleigh-taylor',
+      true,
+      true,
+      {
+        pigments: true,
+        paperColor: false,
+        numColors: false,
+      },
+      {
+        shearJetStrength: true,
+        thicknessViscosity: false,
+        inkDiffusion: true,
+      },
+    );
     expect(cfg.bcY).toBe('walled');
     expect(cfg.buoyancy).toBe(1.8);
     expect(cfg.pigments[0].color).not.toBe(swirlColor0);
     expect(cfg.paperColor).toBe('#123456');
     expect(cfg.numColors).toBe(3);
+    expect(cfg.shearJetStrength).toBe(0);
+    expect(cfg.thicknessViscosity).toBeCloseTo(0.00012, 7);
+    expect(cfg.inkDiffusion).toBe(0);
 
-    // Reset bcY to periodic before switching to channel-obstacle so bcY update is actively verified
+    // Reset bcY to periodic and restore turbulence before switching to channel-obstacle
     const rtColor0 = cfg.pigments[0].color;
     cfg.preset = 'rayleigh-taylor';
     cfg.bcY = 'periodic';
-    applyPresetSwitchDefaults(cfg, { preset: 'channel-obstacle', bcX: 'periodic', paperColor: '#abcdef' });
+    cfg.shearJetStrength = 0.8;
+    cfg.thicknessViscosity = 0.0005;
+    cfg.inkDiffusion = 0.0001;
+    applyPresetSwitchDefaults(cfg, {
+      preset: 'channel-obstacle',
+      bcX: 'periodic',
+      paperColor: '#abcdef',
+      inkDiffusion: 0.0002,
+    });
     expect(cfg.bcX).toBe('periodic'); // untouched because patch supplied bcX
     expect(cfg.bcY).toBe('walled'); // updated from periodic -> channel-obstacle default
     expect(cfg.buoyancy).toBe(0); // updated from 1.8 -> channel-obstacle default
     expect(cfg.numColors).toBe(2); // updated from 3 -> channel-obstacle default
     expect(cfg.pigments[0].color).not.toBe(rtColor0); // updated to channel-obstacle palette
     expect(cfg.paperColor).toBe('#123456'); // untouched because patch supplied paperColor (awaiting Object.assign)
+    expect(cfg.shearJetStrength).toBe(0); // reset on preset switch
+    expect(cfg.thicknessViscosity).toBe(0); // reset on preset switch
+    expect(cfg.inkDiffusion).toBe(0.0001); // untouched because patch supplied inkDiffusion (awaiting Object.assign)
   });
 });

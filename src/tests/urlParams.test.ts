@@ -84,10 +84,25 @@ describe('parseUrlState', () => {
     });
   });
 
+  it('parses Milestone 5 workflow, zonal shear jet, variable viscosity, ink diffusion, and obstacleAspect params', () => {
+    const parsed = parseUrlState(
+      '?workflow=jovian-bands&shearJetStrength=0.9&shearJetBands=3&thicknessViscosity=0.0015&inkDiffusion=0.0002&obstacleAspect=0.35',
+    );
+    expect(parsed.workflow).toBe('jovian-bands');
+    expect(parsed.configPatch).toEqual({
+      shearJetStrength: 0.9,
+      shearJetBands: 3,
+      thicknessViscosity: 0.0015,
+      inkDiffusion: 0.0002,
+      obstacleAspect: 0.35,
+    });
+  });
+
   it('ignores invalid or out-of-range parameters safely', () => {
     const parsed = parseUrlState(
-      '?preset=bogus&simRes=300&inkRes=999&advection=bogus&lfmWindow=99&reinitThreshold=-1&buoyancy=NaN&optical=bogus&dropMode=bogus&numDrops=0&paperColor=xyz&combMode=bogus&combPattern=bogus&combTines=0&curlNoiseScale=0&exportDpi=5&bcX=nope&steps=-5&dt=99&view=nope',
+      '?preset=bogus&workflow=bogus&simRes=300&inkRes=999&advection=bogus&lfmWindow=99&reinitThreshold=-1&buoyancy=NaN&optical=bogus&dropMode=bogus&numDrops=0&paperColor=xyz&combMode=bogus&combPattern=bogus&combTines=0&curlNoiseScale=0&exportDpi=5&shearJetStrength=-1&shearJetBands=0&thicknessViscosity=-1&inkDiffusion=-1&obstacleAspect=0.01&bcX=nope&steps=-5&dt=99&view=nope',
     );
+    expect(parsed.workflow).toBeUndefined();
     expect(parsed.configPatch).toEqual({});
     expect(parsed.bcOverride).toEqual({});
     expect(parsed.steps).toBe(0);

@@ -51,6 +51,15 @@ export type DropMode = (typeof VALID_DROP_MODES)[number];
 export const VALID_OBSTACLE_SHAPES = ['circle', 'ellipse', 'airfoil'] as const;
 export type ObstacleShape = (typeof VALID_OBSTACLE_SHAPES)[number];
 
+export const VALID_WORKFLOWS = [
+  'traditional-marbling',
+  'suminagashi-pond',
+  'rayleigh-taylor-plumes',
+  'jovian-bands',
+  'von-karman-vortex-street',
+] as const;
+export type WorkflowName = (typeof VALID_WORKFLOWS)[number];
+
 export const MAX_OBSTACLES = 8;
 export const MAX_LFM_WINDOW = 16;
 
@@ -129,6 +138,10 @@ export function isValidObstacleShape(value: unknown): value is ObstacleShape {
   return typeof value === 'string' && (VALID_OBSTACLE_SHAPES as readonly string[]).includes(value);
 }
 
+export function isValidWorkflow(value: unknown): value is WorkflowName {
+  return typeof value === 'string' && (VALID_WORKFLOWS as readonly string[]).includes(value);
+}
+
 export function getDefaultBoundaryModes(preset: PresetName): {
   bcX: BoundaryMode;
   bcY: BoundaryMode;
@@ -200,9 +213,17 @@ export interface SimConfig {
   reinitThreshold: number;
   localReinit: boolean;
   buoyancy: number;
+  /** Zonal shear-jet forcing peak velocity in [0, 5] (0 disables sustained jet forcing). */
+  shearJetStrength: number;
+  /** Number of sinusoidal zonal jet band pairs across Y in [1, 8]. */
+  shearJetBands: number;
   dt: number;
   damping: number;
   viscosity: number;
+  /** Additive thickness-coupled viscosity coefficient nu_ink in nu_eff = nu + nu_ink * clamp(sum w_k h_k, 0, 4). */
+  thicknessViscosity: number;
+  /** Controlled sub-grid 8-channel pigment diffusivity D in D * laplacian(h_k) (0 = sharp immiscible flow maps). */
+  inkDiffusion: number;
   bcX: BoundaryMode;
   bcY: BoundaryMode;
   wallSlip: WallSlipMode;
@@ -220,6 +241,8 @@ export interface SimConfig {
   obstacleShape: ObstacleShape;
   /** Orientation angle in degrees for UI obstacle placement (converted to radians for ParametricObstacle.angle). */
   obstacleAngle: number;
+  /** Thickness-to-length ratio in [0.1, 1.0] for UI ellipse/airfoil obstacle placement. */
+  obstacleAspect: number;
   paperColor: string;
   numColors: number;
   activePigment: number;
@@ -253,9 +276,13 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   reinitThreshold: 0.5,
   localReinit: true,
   buoyancy: 0.0,
+  shearJetStrength: 0.0,
+  shearJetBands: 2,
   dt: 1 / 60,
   damping: 0.02,
   viscosity: 0.0,
+  thicknessViscosity: 0.0,
+  inkDiffusion: 0.0,
   bcX: 'periodic',
   bcY: 'periodic',
   wallSlip: 'free-slip',
@@ -272,6 +299,7 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   stirStrength: 1.6,
   obstacleShape: 'circle',
   obstacleAngle: 0,
+  obstacleAspect: 0.5,
   paperColor: '#f4efe6',
   numColors: 5,
   activePigment: -1,
@@ -405,6 +433,13 @@ export type RecipeOp =
       keepBoundaries?: boolean;
       keepBuoyancy?: boolean;
       keepPalette?: boolean;
+      keepTurbulence?: boolean;
+    }
+  | {
+      type: 'workflow';
+      name: WorkflowName;
+      seed?: number;
+      overrides?: Partial<SimConfig>;
     };
 
 export interface SimMetrics {

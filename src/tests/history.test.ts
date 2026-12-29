@@ -213,27 +213,39 @@ describe('UndoHistory GPU snapshot stack (Milestone 4)', () => {
       viscosity: 0.003,
     });
 
-    // 4. Preset scope reverts preset/BCs/buoyancy/palette while preserving unrelated combTines/viscosity
+    // 4. Preset scope reverts preset/BCs/buoyancy/turbulence/palette while preserving unrelated combTines/viscosity
+    const snapJovian = extractUndoConfigSnapshot({
+      ...snapBase,
+      shearJetStrength: 0.75,
+      thicknessViscosity: 0.00012,
+      inkDiffusion: 0.00003,
+    });
     const livePreset = {
       ...snapBase,
       preset: 'vortex-pair' as const,
       bcX: 'periodic' as const,
       bcY: 'periodic' as const,
       buoyancy: 2.0,
+      shearJetStrength: 0,
+      thicknessViscosity: 0,
+      inkDiffusion: 0,
       paperColor: '#0c1018',
       combTines: 12,
       viscosity: 0.001,
       pigments: clonePigments(snapBase.pigments),
     };
-    applyScopedUndoConfig(livePreset, snap, 'preset', false);
+    applyScopedUndoConfig(livePreset, snapJovian, 'preset', false);
     expect(livePreset.preset).toBe('stone');
     expect(livePreset.bcX).toBe('walled');
     expect(livePreset.bcY).toBe('walled');
     expect(livePreset.buoyancy).toBe(snapBase.buoyancy);
+    expect(livePreset.shearJetStrength).toBeCloseTo(0.75, 6);
+    expect(livePreset.thicknessViscosity).toBeCloseTo(0.00012, 7);
+    expect(livePreset.inkDiffusion).toBeCloseTo(0.00003, 7);
     expect(livePreset.paperColor).toBe('#f4efe6');
     expect(livePreset.combTines).toBe(12);
     expect(livePreset.viscosity).toBe(0.001);
-    expect(diffUndoKeptRecipeConfig(snap, livePreset)).toEqual({
+    expect(diffUndoKeptRecipeConfig(snapJovian, livePreset)).toEqual({
       combTines: 12,
       viscosity: 0.001,
     });
@@ -247,6 +259,44 @@ describe('UndoHistory GPU snapshot stack (Milestone 4)', () => {
     const viscDiff = diffUndoKeptRecipeConfig(snap, viscEdited);
     expect(viscDiff.pigments).toBeDefined();
     expect(viscDiff.pigments![0].viscosity).toBe(1.75);
+
+    // 6. Workflow scope reverts all workflow-owned turbulence, rheology, optical, boundary, and override params
+    const liveWorkflow = {
+      ...snapBase,
+      preset: 'shear-jet' as const,
+      bcX: 'periodic' as const,
+      bcY: 'walled' as const,
+      shearJetStrength: 0.85,
+      shearJetBands: 3,
+      thicknessViscosity: 0.002,
+      inkDiffusion: 0.0002,
+      opticalMode: 'turbulent' as const,
+      damping: 0.01,
+      viscosity: 0.00004,
+      curlNoiseStrength: 0.0,
+      curlNoiseScale: 9,
+      dt: 0.008,
+      combTines: 14, // user comb setting not overwritten by workflow undo
+      pigments: clonePigments(snapBase.pigments),
+    };
+    applyScopedUndoConfig(liveWorkflow, snap, 'workflow', false, [
+      'curlNoiseStrength',
+      'curlNoiseScale',
+      'dt',
+    ]);
+    expect(liveWorkflow.preset).toBe('stone');
+    expect(liveWorkflow.bcX).toBe('walled');
+    expect(liveWorkflow.shearJetStrength).toBe(0);
+    expect(liveWorkflow.thicknessViscosity).toBe(0);
+    expect(liveWorkflow.inkDiffusion).toBe(0);
+    expect(liveWorkflow.opticalMode).toBe('marbling');
+    expect(liveWorkflow.curlNoiseStrength).toBe(snapBase.curlNoiseStrength);
+    expect(liveWorkflow.curlNoiseScale).toBe(snapBase.curlNoiseScale);
+    expect(liveWorkflow.dt).toBe(snapBase.dt);
+    expect(liveWorkflow.combTines).toBe(14);
+    expect(diffUndoKeptRecipeConfig(snap, liveWorkflow)).toEqual({
+      combTines: 14,
+    });
   });
 
   it('pushes, restores bit-identical GPU buffers & deep-cloned metadata, and never schedules GPU destroy before release()', async () => {
