@@ -1,0 +1,996 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
+import type { Page } from 'playwright-core';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { launchHeadlessWebGpu, type HeadlessWebGpuHarness } from '../../../scripts/webgpuBrowser';
+import { dataUrlToBytes, readPngDpi } from '../../sim/pngMetadata';
+import {
+  defaultMaxDivergenceLimit,
+  type CombPass,
+  type CombPatternName,
+} from '../../sim/types';
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+
+function decodePngRgba(dataUrl: string): { width: number; height: number; rgba: Uint8Array } {
+  const bytes = dataUrlToBytes(dataUrl);
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  const idatChunks: Buffer[] = [];
+  while (offset + 8 <= buf.length) {
+    const len = buf.readUInt32BE(offset);
+    const type = buf.toString('ascii', offset + 4, offset + 8);
+    const data = buf.subarray(offset + 8, offset + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idatChunks));
+  const stride = width * 4;
+  const rgba = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const rowStart = y * (stride + 1) + 1;
+    const dstStart = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const cur = raw[rowStart + x];
+      const a = x >= 4 ? rgba[dstStart + x - 4] : 0;
+      const b = y > 0 ? rgba[dstStart - stride + x] : 0;
+      const c = x >= 4 && y > 0 ? rgba[dstStart - stride + x - 4] : 0;
+      let val = cur;
+      if (filter === 1) val = (cur + a) & 0xff;
+      else if (filter === 2) val = (cur + b) & 0xff;
+      else if (filter === 3) val = (cur + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        val = (cur + pr) & 0xff;
+      }
+      rgba[dstStart + x] = val;
+    }
+  }
+  return { width, height, rgba };
+}
+
+describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & High-DPI export suite', () => {
+  let harness: HeadlessWebGpuHarness;
+  let page: Page;
+  let consoleErrors: string[];
+  let pageErrors: string[];
+
+  beforeAll(async () => {
+    harness = await launchHeadlessWebGpu(ROOT_DIR);
+    const opened = await harness.openPage('preset=stone&simRes=64&inkRes=128&paused=1', {
+      viewport: { width: 1280, height: 800 },
+    });
+    page = opened.page;
+    consoleErrors = opened.consoleErrors;
+    pageErrors = opened.pageErrors;
+  });
+
+  beforeEach(async () => {
+    consoleErrors.length = 0;
+    pageErrors.length = 0;
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.evaluate(async () => {
+      const m = window.__marbling!;
+      m.pause();
+      m.clearErrors();
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 128,
+            numDrops: 30,
+            dropRadius: 0.075,
+            dropThickness: 0.65,
+            combMode: 'analytic',
+            combTines: 8,
+            combSpacing: 0.08,
+            combTineRadius: 0.012,
+            combTineWidthScale: 1.0,
+            combWakeStrength: 1.5,
+            curlNoiseStrength: 1.0,
+            curlNoiseScale: 4,
+            tiledPreview: false,
+            damping: 0.05,
+            viscosity: 0,
+            buoyancy: 0,
+            mgpcgIters: 10,
+          },
+        },
+        { type: 'preset', name: 'stone' },
+      ]);
+    });
+  });
+
+  afterAll(async () => {
+    await page?.close();
+    await harness?.close();
+  });
+
+  it('conserves ink volume < 1.5%, retains L2 sharpness, and leaves fluid velocity zero across all 8 analytic Mixwell patterns on periodic (incl. infinite-line GPU fast path) and walled domains', async () => {
+    const patterns: CombPatternName[] = [
+      'bouquet',
+      'bouquet2way',
+      'birdwing',
+      'birdwing2way',
+      'dovetail',
+      'chrysanthemum',
+      'spiked',
+      'brushed',
+    ];
+
+    const res = await page.evaluate(async (patternList) => {
+      const m = window.__marbling!;
+      const out: Array<{
+        name: string;
+        relVolErr: number;
+        l2Retention: number;
+        maxSpeed: number;
+        nanCount: number;
+        meanPixelDiff: number;
+        minThickness: number;
+        gpuErrors: number;
+      }> = [];
+
+      // Keep periodic boundaries across loadPreset('stone') so infinite-line passes hit apply_comb_infinite_pass
+      await m.runRecipe([
+        { type: 'config', patch: { bcX: 'periodic', bcY: 'periodic', seed: 42 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      const periodicCfg = m.getConfig();
+      const baseMetrics = await m.getMetrics();
+      const baseThick = await m.readField('thickness');
+      const baseVol = baseMetrics.totalInkVolume;
+      let baseL2 = 0;
+      for (let i = 0; i < baseThick.length; i++) baseL2 += baseThick[i] * baseThick[i];
+
+      for (const name of patternList) {
+        await m.applyCombPattern(name, { mode: 'analytic' });
+        const afterMetrics = await m.getMetrics();
+        const afterThick = await m.readField('thickness');
+
+        let absDiffSum = 0;
+        let afterL2 = 0;
+        let minThick = Infinity;
+        for (let i = 0; i < afterThick.length; i++) {
+          const v = afterThick[i];
+          absDiffSum += Math.abs(v - baseThick[i]);
+          afterL2 += v * v;
+          if (v < minThick) minThick = v;
+        }
+
+        out.push({
+          name,
+          relVolErr: Math.abs(afterMetrics.totalInkVolume - baseVol) / Math.max(baseVol, 1e-6),
+          l2Retention: afterL2 / Math.max(baseL2, 1e-9),
+          maxSpeed: afterMetrics.maxSpeed,
+          nanCount: afterMetrics.nanCount,
+          meanPixelDiff: absDiffSum / (128 * 128),
+          minThickness: minThick,
+          gpuErrors: m.getErrors().length,
+        });
+
+        const undone = await m.undo();
+        if (!undone) throw new Error(`Expected undo after pattern ${name}`);
+      }
+
+      // Also verify walled domain Mixwell combing (method-of-images finite pullback)
+      await m.runRecipe([
+        { type: 'config', patch: { bcX: 'walled', bcY: 'walled', seed: 42 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      const walledBaseVol = (await m.getMetrics()).totalInkVolume;
+      await m.applyCombPattern('bouquet2way', { mode: 'analytic' });
+      const walledMetrics = await m.getMetrics();
+      const walledRelVolErr =
+        Math.abs(walledMetrics.totalInkVolume - walledBaseVol) / Math.max(walledBaseVol, 1e-6);
+
+      return {
+        periodicBc: `${periodicCfg.bcX}/${periodicCfg.bcY}`,
+        results: out,
+        walledRelVolErr,
+        walledNanCount: walledMetrics.nanCount,
+        walledMaxSpeed: walledMetrics.maxSpeed,
+        walledGpuErrors: m.getErrors().length,
+      };
+    }, patterns);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(res.periodicBc).toBe('periodic/periodic');
+    expect(res.results).toHaveLength(8);
+    for (const r of res.results) {
+      expect(r.gpuErrors, `${r.name} GPU errors`).toBe(0);
+      expect(r.nanCount, `${r.name} NaNs`).toBe(0);
+      expect(r.maxSpeed, `${r.name} analytic velocity`).toBe(0);
+      expect(r.minThickness, `${r.name} non-negative thickness`).toBeGreaterThanOrEqual(-1e-6);
+      expect(r.relVolErr, `${r.name} volume drift`).toBeLessThan(0.015);
+      expect(r.meanPixelDiff, `${r.name} ink deformation`).toBeGreaterThan(0.015);
+      // Area-preserving pullback retains L2 ink energy (dense multi-pass brushed has slight 128² sub-pixel filtering)
+      const minL2 = r.name === 'brushed' ? 0.65 : 0.8;
+      expect(r.l2Retention, `${r.name} L2 sharpness retention`).toBeGreaterThan(minL2);
+    }
+    expect(res.walledGpuErrors).toBe(0);
+    expect(res.walledNanCount).toBe(0);
+    expect(res.walledMaxSpeed).toBe(0);
+    expect(res.walledRelVolErr).toBeLessThan(0.015);
+  });
+
+  it('executes analytic, hybrid (with full-span periodic wake), and physical moving-tine modes cleanly on the same periodic CombPass', async () => {
+    const pass: CombPass = {
+      strokes: [
+        { points: [[0.05, 0.3], [0.95, 0.3]], radius: 0.018 },
+        { points: [[0.05, 0.7], [0.95, 0.7]], radius: 0.018 },
+      ],
+      speed: 1.0,
+    };
+
+    const res = await page.evaluate(async (combPass) => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: { bcX: 'periodic', bcY: 'periodic', combWakeStrength: 1.6, damping: 0.02 },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      const cfg = m.getConfig();
+      const baseVol = (await m.getMetrics()).totalInkVolume;
+      const baseThick = await m.readField('thickness');
+
+      const diffFromBase = (thick: number[]) => {
+        let sum = 0;
+        for (let i = 0; i < thick.length; i++) sum += Math.abs(thick[i] - baseThick[i]);
+        return sum / (128 * 128);
+      };
+
+      // 1. Analytic mode
+      await m.applyCombPass(combPass, 'analytic');
+      const mAnalytic = await m.getMetrics();
+      const diffAnalytic = diffFromBase(await m.readField('thickness'));
+      await m.undo();
+
+      // 2. Hybrid mode (Mixwell RDF + periodic midpoint-wrapped MAC wake across full span)
+      await m.applyCombPass(combPass, 'hybrid');
+      const mHybrid0 = await m.getMetrics();
+      const uField = await m.readField('u');
+      const n = 64;
+      const rowY = Math.round(0.3 * n);
+      // Sample leading half (x = 0.25) and trailing half (x = 0.75) along stroke y = 0.3
+      const uLead = uField[rowY * (n + 1) + Math.round(0.25 * n)];
+      const uTrail = uField[rowY * (n + 1) + Math.round(0.75 * n)];
+      const mHybridStep = await m.step(8);
+      const diffHybrid = diffFromBase(await m.readField('thickness'));
+      await m.undo();
+
+      // 3. Physical mode (immersed-boundary moving tines stepping through the periodic fluid solver)
+      await m.applyCombPass(combPass, 'physical');
+      const mPhys = await m.getMetrics();
+      const diffPhys = diffFromBase(await m.readField('thickness'));
+
+      return {
+        bc: `${cfg.bcX}/${cfg.bcY}`,
+        baseVol,
+        mAnalytic,
+        diffAnalytic,
+        mHybrid0,
+        uLead,
+        uTrail,
+        mHybridStep,
+        diffHybrid,
+        mPhys,
+        diffPhys,
+        gpuErrors: m.getErrors().length,
+      };
+    }, pass);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(res.gpuErrors).toBe(0);
+    expect(res.bc).toBe('periodic/periodic');
+
+    // Analytic
+    expect(res.mAnalytic.maxSpeed).toBe(0);
+    expect(res.mAnalytic.nanCount).toBe(0);
+    expect(res.diffAnalytic).toBeGreaterThan(0.015);
+    expect(Math.abs(res.mAnalytic.totalInkVolume - res.baseVol) / res.baseVol).toBeLessThan(0.015);
+
+    // Hybrid: positive forward wake in BOTH leading and trailing halves of full-span periodic stroke
+    expect(res.mHybrid0.maxSpeed).toBeGreaterThan(0.05);
+    expect(res.uLead).toBeGreaterThan(0.05);
+    expect(res.uTrail).toBeGreaterThan(0.05);
+    expect(res.mHybrid0.maxDivergence).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(64, res.mHybrid0.maxSpeed),
+    );
+    expect(res.mHybridStep.nanCount).toBe(0);
+    expect(res.mHybridStep.maxDivergence).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(64, res.mHybridStep.maxSpeed),
+    );
+    expect(res.diffHybrid).toBeGreaterThan(0.015);
+
+    // Physical: runs solver substeps, generates vorticity/enstrophy, stays divergence-free
+    expect(res.mPhys.step).toBeGreaterThan(0);
+    expect(res.mPhys.enstrophy).toBeGreaterThan(0.01);
+    expect(res.mPhys.nanCount).toBe(0);
+    expect(res.mPhys.maxDivergence).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(64, res.mPhys.maxSpeed),
+    );
+    expect(res.diffPhys).toBeGreaterThan(0.015);
+  });
+
+  it('injects divergence-free 2D Curl Noise across periodic, walled, and inflow BCs (preserving inlet & obstacle faces) and via the D hotkey', async () => {
+    const bcResults = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      const cases: Array<{ bcX: 'periodic' | 'walled' | 'inflow'; bcY: 'periodic' | 'walled' }> = [
+        { bcX: 'periodic', bcY: 'periodic' },
+        { bcX: 'walled', bcY: 'walled' },
+        { bcX: 'inflow', bcY: 'walled' },
+      ];
+      const out: Array<{
+        label: string;
+        ke: number;
+        maxVelDelta: number;
+        maxSpeed: number;
+        maxDiv: number;
+        nanCount: number;
+        maxBoundaryErr: number;
+        gpuErrors: number;
+      }> = [];
+
+      for (const c of cases) {
+        if (c.bcX === 'inflow') {
+          await m.runRecipe([{ type: 'preset', name: 'channel-obstacle' }]);
+        } else {
+          await m.runRecipe([
+            { type: 'config', patch: { bcX: c.bcX, bcY: c.bcY } },
+            { type: 'preset', name: 'stone', keepBoundaries: true },
+          ]);
+        }
+
+        const n = 64;
+        const uBefore = await m.readField('u');
+        const vBefore = await m.readField('v');
+        const inflowSpeed = m.getConfig().inflowSpeed;
+
+        await m.applyCurlNoise({ strength: 1.0, scale: 4, seed: 123, steps: 2 });
+        const metrics = await m.getMetrics();
+        const u = await m.readField('u');
+        const v = await m.readField('v');
+        const solid = await m.readField('solid');
+
+        let maxVelDelta = 0;
+        for (let i = 0; i < u.length; i++) {
+          maxVelDelta = Math.max(maxVelDelta, Math.abs(u[i] - uBefore[i]));
+        }
+        for (let i = 0; i < v.length; i++) {
+          maxVelDelta = Math.max(maxVelDelta, Math.abs(v[i] - vBefore[i]));
+        }
+
+        let maxBoundaryErr = 0;
+        if (c.bcX === 'walled' && c.bcY === 'walled') {
+          for (let j = 0; j < n; j++) {
+            maxBoundaryErr = Math.max(
+              maxBoundaryErr,
+              Math.abs(u[j * (n + 1)]),
+              Math.abs(u[j * (n + 1) + n]),
+            );
+          }
+          for (let i = 0; i < n; i++) {
+            maxBoundaryErr = Math.max(maxBoundaryErr, Math.abs(v[i]), Math.abs(v[n * n + i]));
+          }
+        } else if (c.bcX === 'inflow') {
+          // Dirichlet inlet faces must match inflowSpeed (or 0 if solid) and obstacle faces must stay 0
+          for (let j = 0; j < n; j++) {
+            const expectedInlet = solid[j * n] > 0.5 ? 0 : inflowSpeed;
+            maxBoundaryErr = Math.max(maxBoundaryErr, Math.abs(u[j * (n + 1)] - expectedInlet));
+          }
+          for (let j = 0; j < n; j++) {
+            for (let i = 1; i < n; i++) {
+              if (solid[j * n + (i - 1)] > 0.5 || solid[j * n + i] > 0.5) {
+                maxBoundaryErr = Math.max(maxBoundaryErr, Math.abs(u[j * (n + 1) + i]));
+              }
+            }
+          }
+          for (let j = 1; j < n; j++) {
+            for (let i = 0; i < n; i++) {
+              if (solid[(j - 1) * n + i] > 0.5 || solid[j * n + i] > 0.5) {
+                maxBoundaryErr = Math.max(maxBoundaryErr, Math.abs(v[j * n + i]));
+              }
+            }
+          }
+        }
+
+        out.push({
+          label: `${c.bcX}/${c.bcY}`,
+          ke: metrics.kineticEnergy,
+          maxVelDelta,
+          maxSpeed: metrics.maxSpeed,
+          maxDiv: metrics.maxDivergence,
+          nanCount: metrics.nanCount,
+          maxBoundaryErr,
+          gpuErrors: m.getErrors().length,
+        });
+      }
+      return out;
+    });
+
+    for (const r of bcResults) {
+      expect(r.gpuErrors, r.label).toBe(0);
+      expect(r.nanCount, r.label).toBe(0);
+      expect(r.ke, r.label).toBeGreaterThan(1e-4);
+      expect(r.maxVelDelta, `${r.label} curl-noise perturbation`).toBeGreaterThan(0.05);
+      expect(r.maxDiv, r.label).toBeLessThanOrEqual(defaultMaxDivergenceLimit(64, r.maxSpeed));
+      expect(r.maxBoundaryErr, `${r.label} boundary & obstacle face constraints`).toBeLessThan(1e-5);
+    }
+
+    // Verify D hotkey triggers Curl Noise distortion from a clean undo stack while paused
+    const beforeRecipeLen = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([{ type: 'preset', name: 'stone' }]);
+      m.pause();
+      return m.exportRecipe().length;
+    });
+    await page.keyboard.press('d');
+    await page.waitForFunction(
+      (prevLen) => window.__marbling!.exportRecipe().length > prevLen,
+      beforeRecipeLen,
+    );
+    const afterHotkey = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      const metrics = await m.getMetrics();
+      return {
+        ke: metrics.kineticEnergy,
+        maxDiv: metrics.maxDivergence,
+        maxSpeed: metrics.maxSpeed,
+        nanCount: metrics.nanCount,
+        step: metrics.step,
+        undoDepth: m.getUndoDepth(),
+        gpuErrors: m.getErrors().length,
+      };
+    });
+    expect(afterHotkey.gpuErrors).toBe(0);
+    expect(afterHotkey.nanCount).toBe(0);
+    expect(afterHotkey.ke).toBeGreaterThan(1e-4);
+    expect(afterHotkey.step).toBe(2);
+    expect(afterHotkey.undoDepth).toBe(1);
+    expect(afterHotkey.maxDiv).toBeLessThanOrEqual(
+      defaultMaxDivergenceLimit(64, afterHotkey.maxSpeed),
+    );
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  it('imports multi-layer SVGs (<g>, <line>, <polyline>, Bézier <path>, stroke-width, transform, data-mode) and replays identically via JSON recipe', async () => {
+    const sampleSvg = `
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+        <g id="pass1" stroke-width="6">
+          <line x1="15" y1="60" x2="185" y2="60" />
+          <line x1="185" y1="140" x2="15" y2="140" />
+        </g>
+        <g id="pass2" data-mode="hybrid" data-speed="1.2" transform="translate(0, 10)" stroke-width="4">
+          <path d="M 30 20 C 80 80, 120 100, 170 160" />
+          <polyline points="170,20 120,90 30,160" />
+        </g>
+      </svg>
+    `;
+
+    const res = await page.evaluate(async (svgText) => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128, numDrops: 30, combWakeStrength: 1.5 } },
+        { type: 'preset', name: 'stone' },
+      ]);
+      const thickBefore = await m.readField('thickness');
+      const depthBefore = m.getUndoDepth();
+
+      const passes = await m.importSvgPattern(svgText);
+      const metricsAfter = await m.getMetrics();
+      const thickAfter = await m.readField('thickness');
+      const uAfter = await m.readField('u');
+      const depthAfter = m.getUndoDepth();
+      const recipe = m.exportRecipe();
+      const recipeJson = JSON.stringify(recipe);
+
+      let diffBeforeAfter = 0;
+      for (let i = 0; i < thickAfter.length; i++) {
+        diffBeforeAfter += Math.abs(thickAfter[i] - thickBefore[i]);
+      }
+
+      // Single undo must revert BOTH SVG passes (ink AND hybrid wake velocity) atomically
+      const undone = await m.undo();
+      const metricsUndone = await m.getMetrics();
+      const thickUndone = await m.readField('thickness');
+      let maxUndoDiff = 0;
+      for (let i = 0; i < thickBefore.length; i++) {
+        maxUndoDiff = Math.max(maxUndoDiff, Math.abs(thickUndone[i] - thickBefore[i]));
+      }
+
+      // Replay exported JSON recipe and verify bit-consistent reproduction
+      await m.importRecipeJson(recipeJson);
+      const thickReplayed = await m.readField('thickness');
+      const uReplayed = await m.readField('u');
+      let maxReplayThickDiff = 0;
+      let maxReplayUDiff = 0;
+      for (let i = 0; i < thickAfter.length; i++) {
+        maxReplayThickDiff = Math.max(maxReplayThickDiff, Math.abs(thickReplayed[i] - thickAfter[i]));
+      }
+      for (let i = 0; i < uAfter.length; i++) {
+        maxReplayUDiff = Math.max(maxReplayUDiff, Math.abs(uReplayed[i] - uAfter[i]));
+      }
+
+      return {
+        passCount: passes.length,
+        pass0Strokes: passes[0].strokes.length,
+        pass0Radius: passes[0].strokes[0].radius,
+        pass1Strokes: passes[1].strokes.length,
+        pass1Radius: passes[1].strokes[0].radius,
+        pass1Mode: passes[1].mode,
+        pass1Speed: passes[1].speed,
+        pass1StartY: passes[1].strokes[0].points[0][1],
+        depthDelta: depthAfter - depthBefore,
+        undone,
+        undoneMaxSpeed: metricsUndone.maxSpeed,
+        maxUndoDiff,
+        meanPixelDiff: diffBeforeAfter / (128 * 128),
+        maxSpeed: metricsAfter.maxSpeed,
+        maxDiv: metricsAfter.maxDivergence,
+        nanCount: metricsAfter.nanCount,
+        combPassOps: recipe.filter((o) => o.type === 'comb-pass').length,
+        maxReplayThickDiff,
+        maxReplayUDiff,
+        gpuErrors: m.getErrors().length,
+      };
+    }, sampleSvg);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(res.gpuErrors).toBe(0);
+    expect(res.nanCount).toBe(0);
+    expect(res.passCount).toBe(2);
+    expect(res.pass0Strokes).toBe(2);
+    expect(res.pass0Radius).toBeCloseTo(0.015, 5); // stroke-width 6 / viewBox 200 / 2
+    expect(res.pass1Strokes).toBe(2);
+    expect(res.pass1Radius).toBeCloseTo(0.01, 5); // stroke-width 4 / viewBox 200 / 2
+    expect(res.pass1Mode).toBe('hybrid');
+    expect(res.pass1Speed).toBeCloseTo(1.2, 5);
+    expect(res.pass1StartY).toBeCloseTo(1 - (20 + 10) / 200, 5); // translate(0, 10) + Y-flip
+    expect(res.combPassOps).toBe(2);
+    expect(res.depthDelta).toBe(1);
+    expect(res.undone).toBe(true);
+    expect(res.undoneMaxSpeed).toBe(0);
+    expect(res.maxUndoDiff).toBe(0);
+    expect(res.meanPixelDiff).toBeGreaterThan(0.015);
+    expect(res.maxSpeed).toBeGreaterThan(0.02);
+    expect(res.maxDiv).toBeLessThanOrEqual(defaultMaxDivergenceLimit(64, res.maxSpeed));
+    expect(res.maxReplayThickDiff).toBeLessThan(1e-5);
+    expect(res.maxReplayUDiff).toBeLessThan(1e-5);
+  });
+
+  it('restores ink, velocity, BCs, preset, and recipe bit-for-bit across multi-step undo (>= 10 levels) and clears cleanly on resize', async () => {
+    const res = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128, numDrops: 25, bcX: 'walled', bcY: 'walled' } },
+        { type: 'preset', name: 'stone' },
+      ]);
+
+      const undoBtn = document.querySelector<HTMLButtonElement>('[data-tool-id="undo"]');
+      const initialDisabled = undoBtn?.disabled ?? false;
+      const initialDepth = m.getUndoDepth();
+      const initialCanUndo = m.canUndo();
+
+      const thick0 = await m.readField('thickness');
+      const u0 = await m.readField('u');
+      const cfg0 = m.getConfig();
+      const recipeLen0 = m.exportRecipe().length;
+
+      // 4 heterogeneous mutations: comb-pattern, curl-noise, preset switch, resetMarbling
+      await m.applyCombPattern('bouquet', { mode: 'analytic' });
+      const depth1 = m.getUndoDepth();
+      const enabledAfterPush = !(undoBtn?.disabled ?? true);
+
+      await m.applyCurlNoise({ strength: 0.9, scale: 4, seed: 7, steps: 2 });
+      const depth2 = m.getUndoDepth();
+
+      await m.setConfig({ preset: 'vortex-pair' });
+      const depth3 = m.getUndoDepth();
+      const presetDuring = m.getConfig().preset;
+
+      await m.resetMarbling();
+      const depth4 = m.getUndoDepth();
+
+      // Undo all 4 steps back to exact baseline
+      const uOk = [await m.undo(), await m.undo(), await m.undo(), await m.undo()];
+      const thickRestored = await m.readField('thickness');
+      const uRestored = await m.readField('u');
+      const cfgRestored = m.getConfig();
+      const recipeLenRestored = m.exportRecipe().length;
+
+      let maxThickDiff = 0;
+      for (let i = 0; i < thick0.length; i++) {
+        maxThickDiff = Math.max(maxThickDiff, Math.abs(thickRestored[i] - thick0[i]));
+      }
+      let maxUDiff = 0;
+      for (let i = 0; i < u0.length; i++) {
+        maxUDiff = Math.max(maxUDiff, Math.abs(uRestored[i] - u0[i]));
+      }
+
+      // Multi-step undo depth (>= 10 levels)
+      for (let k = 0; k < 12; k++) {
+        await m.applyOp({
+          type: 'drop',
+          x: 0.2 + 0.05 * k,
+          y: 0.5,
+          radius: 0.04,
+          pigment: k % 5,
+          mode: 'analytic',
+        });
+      }
+      const deepDepth = m.getUndoDepth();
+      let poppedCount = 0;
+      while (await m.undo()) poppedCount++;
+
+      // Resize clears undo stack cleanly
+      await m.applyOp({
+        type: 'drop',
+        x: 0.5,
+        y: 0.5,
+        radius: 0.05,
+        pigment: 0,
+        mode: 'analytic',
+      });
+      const depthBeforeResize = m.getUndoDepth();
+      await m.setConfig({ inkRes: 64 });
+      const depthAfterResize = m.getUndoDepth();
+
+      return {
+        initialDisabled,
+        initialDepth,
+        initialCanUndo,
+        depths: [depth1, depth2, depth3, depth4],
+        enabledAfterPush,
+        presetDuring,
+        uOk,
+        maxThickDiff,
+        maxUDiff,
+        presetRestored: cfgRestored.preset,
+        presetExpected: cfg0.preset,
+        bcRestored: `${cfgRestored.bcX}/${cfgRestored.bcY}`,
+        bcExpected: `${cfg0.bcX}/${cfg0.bcY}`,
+        recipeLenRestored,
+        recipeLen0,
+        finalDisabled: undoBtn?.disabled ?? false,
+        deepDepth,
+        poppedCount,
+        depthBeforeResize,
+        depthAfterResize,
+        gpuErrors: m.getErrors().length,
+      };
+    });
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(res.gpuErrors).toBe(0);
+    expect(res.initialDisabled).toBe(true);
+    expect(res.initialDepth).toBe(0);
+    expect(res.initialCanUndo).toBe(false);
+    expect(res.depths).toEqual([1, 2, 3, 4]);
+    expect(res.enabledAfterPush).toBe(true);
+    expect(res.presetDuring).toBe('vortex-pair');
+    expect(res.uOk).toEqual([true, true, true, true]);
+    expect(res.maxThickDiff).toBe(0);
+    expect(res.maxUDiff).toBe(0);
+    expect(res.presetRestored).toBe(res.presetExpected);
+    expect(res.bcRestored).toBe(res.bcExpected);
+    expect(res.recipeLenRestored).toBe(res.recipeLen0);
+    expect(res.finalDisabled).toBe(true);
+    expect(res.deepDepth).toBe(12);
+    expect(res.poppedCount).toBe(12);
+    expect(res.depthBeforeResize).toBe(1);
+    expect(res.depthAfterResize).toBe(0);
+  });
+
+  it('embeds exact pHYs DPI metadata in 2x2 tiled periodic High-DPI PNG exports and round-trips JSON recipes safely', async () => {
+    const res = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        { type: 'config', patch: { bcX: 'periodic', bcY: 'periodic', seed: 99 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+      const bc = `${m.getConfig().bcX}/${m.getConfig().bcY}`;
+      await m.applyCombPattern('dovetail', { mode: 'analytic' });
+      await m.applyCurlNoise({ strength: 0.6, scale: 3, seed: 55, steps: 2 });
+
+      const png300 = await m.capturePNG({ size: 128, dpi: 300, tiled: true });
+      const thickOrig = await m.readField('thickness');
+      const recipeJson = JSON.stringify(m.exportRecipe());
+
+      // Corrupt active state then restore from JSON recipe
+      await m.applyOp({ type: 'clear-ink' });
+      await m.importRecipeJson(recipeJson);
+      const thickRestored = await m.readField('thickness');
+      const depthAfterImport = m.getUndoDepth();
+
+      let maxDiff = 0;
+      for (let i = 0; i < thickOrig.length; i++) {
+        maxDiff = Math.max(maxDiff, Math.abs(thickRestored[i] - thickOrig[i]));
+      }
+
+      // Invalid recipe JSON must throw without mutating live ink
+      let invalidThrew = false;
+      try {
+        await m.importRecipeJson('[{"type":"not-a-real-op"}]');
+      } catch {
+        invalidThrew = true;
+      }
+      const thickAfterInvalid = await m.readField('thickness');
+      let invalidMutationDiff = 0;
+      for (let i = 0; i < thickRestored.length; i++) {
+        invalidMutationDiff = Math.max(
+          invalidMutationDiff,
+          Math.abs(thickAfterInvalid[i] - thickRestored[i]),
+        );
+      }
+
+      return {
+        bc,
+        png300,
+        maxDiff,
+        depthAfterImport,
+        invalidThrew,
+        invalidMutationDiff,
+        gpuErrors: m.getErrors().length,
+      };
+    });
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(res.gpuErrors).toBe(0);
+    expect(res.bc).toBe('periodic/periodic');
+    expect(res.maxDiff).toBeLessThan(1e-5);
+    expect(res.depthAfterImport).toBe(0);
+    expect(res.invalidThrew).toBe(true);
+    expect(res.invalidMutationDiff).toBe(0);
+
+    // Verify pHYs 300 DPI metadata and full 4-quadrant 2x2 tiled pixel symmetry + non-blank contrast
+    const pngBytes = dataUrlToBytes(res.png300);
+    const dpi = readPngDpi(pngBytes);
+    expect(dpi).not.toBeNull();
+    expect(dpi!.unit).toBe(1);
+    expect(dpi!.dpiX).toBeCloseTo(300, 1);
+    expect(dpi!.dpiY).toBeCloseTo(300, 1);
+
+    const decoded = decodePngRgba(res.png300);
+    expect(decoded.width).toBe(128);
+    expect(decoded.height).toBe(128);
+    let maxTileDiff = 0;
+    let minRgb = 255;
+    let maxRgb = 0;
+    for (let y = 0; y < 64; y++) {
+      for (let x = 0; x < 64; x++) {
+        const i00 = (y * 128 + x) * 4;
+        const i10 = (y * 128 + (x + 64)) * 4;
+        const i01 = ((y + 64) * 128 + x) * 4;
+        const i11 = ((y + 64) * 128 + (x + 64)) * 4;
+        for (let c = 0; c < 3; c++) {
+          const v00 = decoded.rgba[i00 + c];
+          minRgb = Math.min(minRgb, v00);
+          maxRgb = Math.max(maxRgb, v00);
+          maxTileDiff = Math.max(
+            maxTileDiff,
+            Math.abs(v00 - decoded.rgba[i10 + c]),
+            Math.abs(v00 - decoded.rgba[i01 + c]),
+            Math.abs(v00 - decoded.rgba[i11 + c]),
+          );
+        }
+      }
+    }
+    expect(maxRgb - minRgb).toBeGreaterThan(30);
+    expect(maxTileDiff).toBeLessThanOrEqual(2);
+  });
+
+  it('supports interactive Comb tool preview & dragging (including 2x2 walled cross-seam), Ctrl+Z undo, checkbox-safe hotkeys, and mobile toolbar layout', async () => {
+    await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 128,
+            numDrops: 25,
+            bcX: 'walled',
+            bcY: 'walled',
+            combTines: 6,
+            combSpacing: 0.08,
+            combTineRadius: 0.014,
+            combMode: 'analytic',
+            tiledPreview: false,
+          },
+        },
+        { type: 'preset', name: 'stone' },
+      ]);
+      m.pause();
+    });
+
+    // Focus a visible Tweakpane checkbox (2×2 Tiled) and verify pressing '6' still selects Comb!
+    const checkboxFocused = await page.evaluate(() => {
+      const cbs = Array.from(
+        document.querySelectorAll<HTMLInputElement>('#pane-host input[type="checkbox"]'),
+      );
+      const cb = cbs.find((el) => el.offsetParent !== null) ?? cbs.at(-1);
+      if (!cb) return false;
+      cb.focus();
+      return document.activeElement === cb;
+    });
+    expect(checkboxFocused).toBe(true);
+    await page.keyboard.press('6');
+
+    const combBtnActive = await page.evaluate(() =>
+      document.querySelector('[data-tool-id="comb"]')?.classList.contains('active') ?? false,
+    );
+    expect(combBtnActive).toBe(true);
+
+    const canvasBox = await page.locator('#marbling-canvas').boundingBox();
+    expect(canvasBox).not.toBeNull();
+    const bx = canvasBox!.x;
+    const by = canvasBox!.y;
+    const bw = canvasBox!.width;
+    const bh = canvasBox!.height;
+
+    // Hover over canvas to verify live 6-tine SVG comb preview
+    await page.mouse.move(bx + bw * 0.25, by + bh * 0.5);
+    const previewInfo = await page.evaluate(() => {
+      const svg = document.querySelector<SVGSVGElement>('#cursor-ring .cursor-comb-svg');
+      const ring = document.getElementById('cursor-ring');
+      return {
+        ringDisplay: ring ? getComputedStyle(ring).display : 'none',
+        svgDisplay: svg ? getComputedStyle(svg).display : 'none',
+        tineCount: svg?.dataset.tineCount ?? '',
+      };
+    });
+    expect(previewInfo.ringDisplay).toBe('block');
+    expect(previewInfo.svgDisplay).toBe('block');
+    expect(previewInfo.tineCount).toBe('6');
+
+    // Drag a curved interactive comb pass across the single-tile walled Stone base
+    const thickBefore = await page.evaluate(() => window.__marbling!.readField('thickness'));
+    await page.mouse.down();
+    await page.mouse.move(bx + bw * 0.5, by + bh * 0.42, { steps: 6 });
+    await page.mouse.move(bx + bw * 0.78, by + bh * 0.58, { steps: 6 });
+    await page.mouse.up();
+
+    // Wait deterministically for the queued interactive comb pass to commit
+    await page.waitForFunction(() => window.__marbling!.getUndoDepth() >= 1);
+    const afterDrag = await page.evaluate(async (prevThick) => {
+      const m = window.__marbling!;
+      const metrics = await m.getMetrics();
+      const curThick = await m.readField('thickness');
+      let sum = 0;
+      for (let i = 0; i < curThick.length; i++) sum += Math.abs(curThick[i] - prevThick[i]);
+      return {
+        meanPixelDiff: sum / (128 * 128),
+        nanCount: metrics.nanCount,
+        depth: m.getUndoDepth(),
+        gpuErrors: m.getErrors().length,
+      };
+    }, thickBefore);
+    expect(afterDrag.gpuErrors).toBe(0);
+    expect(afterDrag.nanCount).toBe(0);
+    expect(afterDrag.meanPixelDiff).toBeGreaterThan(0.01);
+
+    // Ctrl+Z undoes the interactive comb drag cleanly back to exact baseline
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => window.__marbling!.getUndoDepth() === 0);
+    const maxUndoDiff = await page.evaluate(async (prevThick) => {
+      const cur = await window.__marbling!.readField('thickness');
+      let maxD = 0;
+      for (let i = 0; i < cur.length; i++) maxD = Math.max(maxD, Math.abs(cur[i] - prevThick[i]));
+      return maxD;
+    }, thickBefore);
+    expect(maxUndoDiff).toBe(0);
+
+    // 2×2 tiled walled cross-seam Comb drag: dragging u = 0.35 -> 0.65 must deform BOTH right (x > 0.75) and left (x < 0.25) edges
+    await page.evaluate(async () => {
+      await window.__marbling!.setConfig({ tiledPreview: true, combTines: 3, combSpacing: 0.08 });
+    });
+    const thickBeforeTiled = await page.evaluate(() => window.__marbling!.readField('thickness'));
+    await page.mouse.move(bx + bw * 0.35, by + bh * 0.25);
+    await page.mouse.down();
+    await page.mouse.move(bx + bw * 0.65, by + bh * 0.25, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForFunction(() => window.__marbling!.getUndoDepth() >= 1);
+
+    const tiledSeam = await page.evaluate(async (prevThick) => {
+      const m = window.__marbling!;
+      const cur = await m.readField('thickness');
+      const res = 128;
+      let leftDiff = 0;
+      let rightDiff = 0;
+      for (let j = 0; j < res; j++) {
+        for (let i = 0; i < res; i++) {
+          const base = (j * res + i) * 8;
+          let cellDiff = 0;
+          for (let c = 0; c < 8; c++) {
+            cellDiff += Math.abs(cur[base + c] - prevThick[base + c]);
+          }
+          if (i < Math.floor(res * 0.25)) leftDiff += cellDiff;
+          if (i >= Math.floor(res * 0.75)) rightDiff += cellDiff;
+        }
+      }
+      return {
+        leftDiff,
+        rightDiff,
+        nanCount: (await m.getMetrics()).nanCount,
+        gpuErrors: m.getErrors().length,
+      };
+    }, thickBeforeTiled);
+    expect(tiledSeam.gpuErrors).toBe(0);
+    expect(tiledSeam.nanCount).toBe(0);
+    expect(tiledSeam.leftDiff).toBeGreaterThan(1.0);
+    expect(tiledSeam.rightDiff).toBeGreaterThan(1.0);
+
+    // Mobile layout check (390×844): 13-button toolbar must wrap cleanly without overflowing viewport or collapsing canvas
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+      const mobileLayout = await page.evaluate(() => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const tb = document.getElementById('toolbar')!.getBoundingClientRect();
+        const tbEl = document.getElementById('toolbar')!;
+        const hud = document.getElementById('hud-top-left')!.getBoundingClientRect();
+        const canvas = document.getElementById('marbling-canvas')!.getBoundingClientRect();
+        return {
+          vw,
+          vh,
+          tbLeft: tb.left,
+          tbRight: tb.right,
+          tbTop: tb.top,
+          tbBottom: tb.bottom,
+          tbScrollW: tbEl.scrollWidth,
+          tbClientW: tbEl.clientWidth,
+          hudBottom: hud.bottom,
+          canvasTop: canvas.top,
+          canvasBottom: canvas.bottom,
+          canvasLeft: canvas.left,
+          canvasRight: canvas.right,
+        };
+      });
+      expect(mobileLayout.tbLeft).toBeGreaterThanOrEqual(-1);
+      expect(mobileLayout.tbRight).toBeLessThanOrEqual(mobileLayout.vw + 1);
+      expect(mobileLayout.tbBottom).toBeLessThanOrEqual(mobileLayout.vh + 1);
+      expect(mobileLayout.tbScrollW).toBeLessThanOrEqual(mobileLayout.tbClientW + 1);
+      expect(mobileLayout.canvasTop).toBeGreaterThanOrEqual(mobileLayout.hudBottom - 1);
+      expect(mobileLayout.canvasBottom).toBeLessThanOrEqual(mobileLayout.tbTop + 1);
+      expect(mobileLayout.canvasBottom - mobileLayout.canvasTop).toBeGreaterThanOrEqual(80);
+      expect(mobileLayout.canvasLeft).toBeGreaterThanOrEqual(-1);
+      expect(mobileLayout.canvasRight).toBeLessThanOrEqual(mobileLayout.vw + 1);
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 800 });
+    }
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+});

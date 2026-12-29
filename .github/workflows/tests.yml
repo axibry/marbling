@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [simulator, invariants, benchmarks, flowMap, inkThickness]
+        suite: [simulator, invariants, benchmarks, flowMap, inkThickness, combing]
     steps:
       - name: Checkout
         uses: actions/checkout@v4

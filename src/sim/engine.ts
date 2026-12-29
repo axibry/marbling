@@ -2675,7 +2675,10 @@ export class SimulationEngine {
     if (mode === 'hybrid') {
       this.combSystem.submitAnalyticCombPass(pass, this.grid, this.flowMap, this.config);
       this.combSystem.submitHybridWakeImpulse(pass, this.grid, this.config, (encoder) => {
-        this.encodeBoundaryAndProject(encoder);
+        // 2-iter residual polish eliminates the f32 cancellation / rho0*1e-12 stopping floor
+        // caused by strong localized source/sink divergence at comb stroke endpoints.
+        const polish = this.config.mgpcgIters > 0 ? Math.min(2, this.config.mgpcgIters) : 0;
+        this.encodeBoundaryAndProject(encoder, this.config.mgpcgIters, polish);
         this.flowMap.resetVelocityWindow(encoder, this.grid);
         this.pendingVelWindowReset = false;
       });
