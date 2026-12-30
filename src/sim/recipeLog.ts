@@ -305,3 +305,69 @@ export class RecipeLog {
     return this.ops.map((op) => structuredClone(op));
   }
 }
+
+/** Number of fluid timesteps executed per progress/yield chunk during recipe and timeline replays. */
+export const RECIPE_REPLAY_STEP_CHUNK = 8;
+
+/**
+ * Computes total progress work units for a recipe replay, splitting long `step` ops into
+ * `stepChunkSize` slices so loading bars advance smoothly and GPU queues drain regularly.
+ */
+export function countRecipeProgressUnits(
+  ops: readonly RecipeOp[],
+  stepChunkSize = RECIPE_REPLAY_STEP_CHUNK,
+): number {
+  const chunk = Math.max(1, Math.floor(stepChunkSize));
+  let total = 0;
+  for (const op of ops) {
+    total += op.type === 'step' ? Math.max(1, Math.ceil(Math.floor(op.count) / chunk)) : 1;
+  }
+  return total;
+}
+
+/** Returns a concise user-facing label describing the active recipe operation during loading. */
+export function describeRecipeOpProgress(op: RecipeOp): string {
+  switch (op.type) {
+    case 'config':
+      return 'Applying settings';
+    case 'preset':
+      return `Initializing ${op.name} scene`;
+    case 'workflow':
+      return `Loading ${op.name} workflow`;
+    case 'comb-pass': {
+      const n = op.pass.strokes.length;
+      return `Applying comb pass (${n} ${n === 1 ? 'tine' : 'tines'})`;
+    }
+    case 'comb-pattern':
+      return `Applying ${op.name} comb pattern`;
+    case 'generate-stone':
+      return `Generating stone drops${op.numDrops !== undefined ? ` (${Math.round(op.numDrops)})` : ''}`;
+    case 'suminagashi':
+      return 'Applying Suminagashi rings';
+    case 'drop':
+      return 'Applying ink drop';
+    case 'splat-dye':
+      return 'Applying paint stroke';
+    case 'stir':
+      return 'Applying stir stroke';
+    case 'velocity-brush':
+      return 'Applying velocity brush';
+    case 'apply-velocity-field':
+      return 'Applying velocity field';
+    case 'curl-noise':
+      return 'Applying curl noise';
+    case 'set-palette':
+      return 'Applying palette';
+    case 'clear-ink':
+      return 'Clearing ink';
+    case 'add-obstacle':
+    case 'set-obstacles':
+    case 'clear-obstacles':
+      return 'Updating obstacles';
+    case 'step': {
+      const n = Math.max(0, Math.floor(op.count));
+      return `Replaying ${n} simulation step${n === 1 ? '' : 's'}`;
+    }
+  }
+}
+

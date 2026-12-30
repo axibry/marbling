@@ -27,8 +27,16 @@ export interface PaneController {
   dispose(): void;
 }
 
+export interface LoadingOverlayController {
+  show(title: string, opts?: { detail?: string; onCancel?: () => void }): void;
+  update(done: number, total: number, detail?: string): void;
+  setCancelling(detail?: string): void;
+  hide(): void;
+}
+
 export interface PaneOptions {
   onTogglePalette?: () => void;
+  loadingOverlay?: LoadingOverlayController;
 }
 
 const TOOL_TITLES: Record<ToolMode, string> = {
@@ -586,17 +594,63 @@ export function createControlPane(
     }
   });
 
-  viewFolder.addButton({ title: 'Import Recipe JSON' }).on('click', () => {
+  const importRecipeBtn = viewFolder.addButton({ title: 'Import Recipe JSON' });
+  let recipeAbortController: AbortController | null = null;
+  let disposed = false;
+  importRecipeBtn.on('click', () => {
+    if (disposed || recipeAbortController !== null || engine.gpu.isLost) return;
     promptTextFile(
       '.json,application/json',
       async (jsonText, filename) => {
-        await engine.importRecipeJson(jsonText);
-        viewport.resetSumiAlternation();
-        engine.render();
-        syncFromEngine();
-        onNotice?.(`Loaded recipe ${filename}.`);
+        if (disposed || recipeAbortController !== null || engine.gpu.isLost) return;
+        const controller = new AbortController();
+        recipeAbortController = controller;
+        importRecipeBtn.disabled = true;
+        importRecipeBtn.title = 'Loading Recipe…';
+        options?.loadingOverlay?.show(`Loading ${filename}`, {
+          detail: 'Validating recipe…',
+          onCancel: () => {
+            controller.abort();
+            options?.loadingOverlay?.setCancelling('Cancelling & restoring previous state…');
+          },
+        });
+        try {
+          await engine.importRecipeJson(jsonText, {
+            signal: controller.signal,
+            onProgress: (done, total, detail) => {
+              if (disposed || controller.signal.aborted) return;
+              options?.loadingOverlay?.update(done, total, detail);
+            },
+          });
+          if (disposed) return;
+          viewport.resetSumiAlternation();
+          if (!engine.isBusy() && !engine.gpu.isLost) {
+            engine.render();
+          }
+          syncFromEngine();
+          onNotice?.(`Loaded recipe ${filename}.`);
+        } catch (err) {
+          if (disposed) return;
+          if (!engine.isBusy() && !engine.gpu.isLost) {
+            engine.render();
+          }
+          syncFromEngine();
+          if (controller.signal.aborted) {
+            onNotice?.('Recipe import cancelled.');
+          } else {
+            onNotice?.(`Recipe import failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        } finally {
+          recipeAbortController = null;
+          if (!disposed) {
+            importRecipeBtn.title = 'Import Recipe JSON';
+            importRecipeBtn.disabled = false;
+          }
+          options?.loadingOverlay?.hide();
+        }
       },
       (err) => {
+        if (disposed) return;
         onNotice?.(`Recipe import failed: ${err instanceof Error ? err.message : String(err)}`);
       },
     );
@@ -933,6 +987,10 @@ export function createControlPane(
     syncUndoState,
     updateDiagnostics,
     dispose: () => {
+      disposed = true;
+      recipeAbortController?.abort();
+      printAbortController?.abort();
+      options?.loadingOverlay?.hide();
       unsubTool();
       unsubSumi();
       pane.dispose();

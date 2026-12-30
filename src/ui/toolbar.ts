@@ -234,6 +234,7 @@ export function createToolbar(
 
   window.addEventListener('keydown', (e) => {
     if (isTypingTarget(e.target)) return;
+    if (document.getElementById('loading-overlay')?.hidden === false) return;
 
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
       e.preventDefault();

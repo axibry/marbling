@@ -37,8 +37,20 @@ export interface MarblingDebugApi {
     opts?: { seed?: number; overrides?: Partial<SimConfig> },
   ): Promise<void>;
   applyOp(op: RecipeOp): Promise<void>;
-  runRecipe(ops: RecipeOp[]): Promise<SimMetrics>;
-  importRecipeJson(jsonText: string): Promise<SimMetrics>;
+  runRecipe(
+    ops: RecipeOp[],
+    opts?: {
+      signal?: AbortSignal;
+      onProgress?: (done: number, total: number, detail?: string) => void;
+    },
+  ): Promise<SimMetrics>;
+  importRecipeJson(
+    jsonText: string,
+    opts?: {
+      signal?: AbortSignal;
+      onProgress?: (done: number, total: number, detail?: string) => void;
+    },
+  ): Promise<SimMetrics>;
   exportRecipe(): RecipeOp[];
   getTimeline(): TimelineSnapshot;
   editTimelineOp(
@@ -192,14 +204,14 @@ export function attachDebugApi(
       engine.render();
       onUiSync();
     },
-    async runRecipe(ops: RecipeOp[]) {
-      const m = await engine.runRecipe(ops);
+    async runRecipe(ops: RecipeOp[], opts) {
+      const m = await engine.runRecipe(ops, opts);
       engine.render();
       onUiSync();
       return m;
     },
-    async importRecipeJson(jsonText: string) {
-      const m = await engine.importRecipeJson(jsonText);
+    async importRecipeJson(jsonText: string, opts) {
+      const m = await engine.importRecipeJson(jsonText, opts);
       engine.render();
       onUiSync();
       return m;

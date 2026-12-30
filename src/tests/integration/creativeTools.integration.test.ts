@@ -1192,5 +1192,156 @@ describe('WebGPU Milestone 6: Creative tooling extensions suite', () => {
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  it('shows a cancellable progress overlay and rolls back cleanly during JSON recipe import', async () => {
+    const { page, consoleErrors, pageErrors } = await harness.openPage(
+      '?simRes=64&inkRes=64&paused=1&seed=19',
+    );
+
+    // 1. Direct API: chunked onProgress + bit-exact coalesced step log
+    const apiProgress = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      const recipe = [
+        { type: 'config', patch: { simRes: 64, inkRes: 64, numDrops: 6, bcX: 'walled', bcY: 'walled', seed: 19 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'step', count: 20, dt: 1 / 60 },
+      ];
+      const events: Array<{ done: number; total: number; detail?: string }> = [];
+      const metrics = await m.importRecipeJson(JSON.stringify(recipe), {
+        onProgress: (done, total, detail) => {
+          events.push({ done, total, detail });
+        },
+      });
+      const exported = m.exportRecipe();
+      const stepOps = exported.filter((o) => o.type === 'step');
+      return {
+        events,
+        step: metrics.step,
+        nanCount: metrics.nanCount,
+        stepCounts: stepOps.map((o) => o.count),
+      };
+    });
+
+    expect(apiProgress.step).toBe(20);
+    expect(apiProgress.nanCount).toBe(0);
+    expect(apiProgress.stepCounts).toEqual([20]);
+    expect(apiProgress.events.length).toBeGreaterThanOrEqual(5);
+    expect(apiProgress.events[0].done).toBe(0);
+    const lastEv = apiProgress.events[apiProgress.events.length - 1];
+    expect(lastEv.done).toBe(lastEv.total);
+    for (let i = 1; i < apiProgress.events.length; i++) {
+      expect(apiProgress.events[i].done).toBeGreaterThanOrEqual(apiProgress.events[i - 1].done);
+    }
+
+    // 2. AbortSignal mid-replay rolls back dye, step count, and recipe log atomically
+    const rollback = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      const beforeMetrics = await m.getMetrics();
+      const beforeDye = await m.readField('thickness', { x: 0, y: 0, width: 16, height: 16 });
+      const beforeRecipeLen = m.exportRecipe().length;
+
+      const controller = new AbortController();
+      const longRecipe = [
+        { type: 'config', patch: { simRes: 64, inkRes: 64, numDrops: 12, bcX: 'periodic', bcY: 'periodic', seed: 99 } },
+        { type: 'preset', name: 'swirl' },
+        { type: 'step', count: 40, dt: 1 / 60 },
+      ];
+      let caught = '';
+      try {
+        await m.importRecipeJson(JSON.stringify(longRecipe), {
+          signal: controller.signal,
+          onProgress: (done) => {
+            if (done >= 3) controller.abort();
+          },
+        });
+      } catch (err) {
+        caught = err instanceof Error ? err.message : String(err);
+      }
+      const afterMetrics = await m.getMetrics();
+      const afterDye = await m.readField('thickness', { x: 0, y: 0, width: 16, height: 16 });
+      let maxDiff = 0;
+      for (let i = 0; i < beforeDye.length; i++) {
+        maxDiff = Math.max(maxDiff, Math.abs(beforeDye[i] - afterDye[i]));
+      }
+      return {
+        caught,
+        stepBefore: beforeMetrics.step,
+        stepAfter: afterMetrics.step,
+        bcXAfter: m.getConfig().bcX,
+        recipeLenBefore: beforeRecipeLen,
+        recipeLenAfter: m.exportRecipe().length,
+        maxDiff,
+      };
+    });
+
+    expect(rollback.caught).toMatch(/cancelled/i);
+    expect(rollback.stepAfter).toBe(rollback.stepBefore);
+    expect(rollback.bcXAfter).toBe('walled');
+    expect(rollback.recipeLenAfter).toBe(rollback.recipeLenBefore);
+    expect(rollback.maxDiff).toBeLessThan(1e-6);
+
+    // 3. UI Import Recipe JSON button displays #loading-overlay during load and hides on completion
+    const uiRecipe = JSON.stringify([
+      { type: 'config', patch: { simRes: 64, inkRes: 64, numDrops: 8, bcX: 'walled', bcY: 'walled', seed: 77 } },
+      { type: 'preset', name: 'stone', keepBoundaries: true },
+      { type: 'step', count: 24, dt: 1 / 60 },
+    ]);
+    await page.evaluate(() => {
+      const w = window as unknown as { __sawLoadingOverlay?: boolean; __sawNonEmptyDetail?: boolean };
+      w.__sawLoadingOverlay = false;
+      w.__sawNonEmptyDetail = false;
+      const el = document.getElementById('loading-overlay');
+      const detail = document.getElementById('loading-detail');
+      if (el) {
+        const obs = new MutationObserver(() => {
+          if (!el.hidden) {
+            w.__sawLoadingOverlay = true;
+            if ((detail?.textContent ?? '').trim().length > 0) {
+              w.__sawNonEmptyDetail = true;
+            }
+          }
+        });
+        obs.observe(el, { attributes: true, attributeFilter: ['hidden'] });
+      }
+    });
+
+    const importBtn = page.locator('#pane-host button', { hasText: 'Import Recipe JSON' });
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), importBtn.click()]);
+    await chooser.setFiles({
+      name: 'test_marbling_recipe.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(uiRecipe, 'utf8'),
+    });
+
+    await page.waitForFunction(
+      () => {
+        const overlay = document.getElementById('loading-overlay');
+        const toast = document.getElementById('status-toast');
+        return Boolean(overlay?.hidden) && (toast?.textContent ?? '').includes('Loaded recipe test_marbling_recipe.json');
+      },
+      { timeout: 15000 },
+    );
+
+    const uiResult = await page.evaluate(async () => {
+      const w = window as unknown as { __sawLoadingOverlay?: boolean; __sawNonEmptyDetail?: boolean };
+      const metrics = await window.__marbling!.getMetrics();
+      return {
+        sawOverlay: Boolean(w.__sawLoadingOverlay),
+        sawDetail: Boolean(w.__sawNonEmptyDetail),
+        step: metrics.step,
+        seed: window.__marbling!.getConfig().seed,
+      };
+    });
+
+    expect(uiResult.sawOverlay).toBe(true);
+    expect(uiResult.sawDetail).toBe(true);
+    expect(uiResult.step).toBe(24);
+    expect(uiResult.seed).toBe(77);
+
+    expect(await page.evaluate(() => window.__marbling!.getErrors().length)).toBe(0);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });
+
 

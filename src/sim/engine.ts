@@ -75,9 +75,12 @@ import {
 import {
   NO_EXPLICIT_PALETTE,
   NO_EXPLICIT_TURBULENCE,
+  RECIPE_REPLAY_STEP_CHUNK,
   RECIPE_STATE_KEYS,
   RecipeLog,
   TOOL_ONLY_CONFIG_KEYS,
+  countRecipeProgressUnits,
+  describeRecipeOpProgress,
   nextExplicitBuoyancy,
   nextExplicitPalette,
   nextExplicitTurbulence,
@@ -1440,12 +1443,7 @@ export class SimulationEngine {
       onProgress?: (done: number, total: number) => void;
     },
   ): Promise<void> {
-    const REPLAY_STEP_CHUNK = 8;
-    let totalUnits = 0;
-    for (const op of ops) {
-      totalUnits +=
-        op.type === 'step' ? Math.max(1, Math.ceil(Math.floor(op.count) / REPLAY_STEP_CHUNK)) : 1;
-    }
+    const totalUnits = countRecipeProgressUnits(ops, RECIPE_REPLAY_STEP_CHUNK);
     let doneUnits = 0;
     let explicitBuoyancy = false;
     let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
@@ -1467,7 +1465,7 @@ export class SimulationEngine {
             if (opts.signal?.aborted) {
               throw new Error(opts.abortMessage);
             }
-            const chunk = Math.min(remaining, REPLAY_STEP_CHUNK);
+            const chunk = Math.min(remaining, RECIPE_REPLAY_STEP_CHUNK);
             await this.applyOpUnlocked(
               { type: 'step', count: chunk, ...(op.dt !== undefined ? { dt: op.dt } : {}) },
               false,
@@ -1875,9 +1873,15 @@ export class SimulationEngine {
    * Parses, validates, and replays a JSON recipe string. Validation runs completely before any
    * state mutation so invalid JSON never corrupts the active session.
    */
-  async importRecipeJson(jsonText: string): Promise<SimMetrics> {
+  async importRecipeJson(
+    jsonText: string,
+    opts?: {
+      signal?: AbortSignal;
+      onProgress?: (done: number, total: number, detail?: string) => void;
+    },
+  ): Promise<SimMetrics> {
     const ops = parseRecipeJson(jsonText);
-    return this.runRecipe(ops);
+    return this.runRecipe(ops, opts);
   }
 
   async setConfig(patch: Partial<SimConfig>, record = true): Promise<void> {
@@ -4062,8 +4066,17 @@ export class SimulationEngine {
     this.markStateDirty();
   }
 
-  async runRecipe(ops: RecipeOp[]): Promise<SimMetrics> {
+  async runRecipe(
+    ops: RecipeOp[],
+    opts?: {
+      signal?: AbortSignal;
+      onProgress?: (done: number, total: number, detail?: string) => void;
+    },
+  ): Promise<SimMetrics> {
     return this.runExclusive(async () => {
+      if (opts?.signal?.aborted) {
+        throw new Error('Recipe import cancelled.');
+      }
       if (!Array.isArray(ops)) {
         throw new Error('Recipe ops must be an array.');
       }
@@ -4077,12 +4090,13 @@ export class SimulationEngine {
       }
 
       // Capture a standalone GPU + CPU rollback snapshot before mutating any state so a mid-recipe
-      // failure (e.g. > MAX_OBSTACLES or disconnected domain) leaves current artwork & undo intact.
+      // failure or cancellation leaves current artwork, map stats & undo intact.
       const backupConfig = this.getConfig();
       const backupObstacles = cloneObstacles(this.obstacles);
       const backupRecipe = this.recipeLog.export();
       const backupDisabled = new Set(this.timelineDisabledIndices);
       const backupHead = this.timelineHeadIndex;
+      const backupActiveScrubBatchId = this.activeScrubBatchId;
       const backupStepCount = this.stepCount;
       const backupSimTime = this.simTime;
       const backupAutoPigmentCursor = this.autoPigmentCursor;
@@ -4094,46 +4108,142 @@ export class SimulationEngine {
 
       const backupN = this.grid.n;
       const backupM = this.flowMap.inkRes;
-      const backupDye = new StorageBuffer(this.gpu, 'recipe:backup:dye', backupM * backupM * 2, 16);
-      const backupU = new StorageBuffer(this.gpu, 'recipe:backup:u', (backupN + 1) * backupN, 4);
-      const backupV = new StorageBuffer(this.gpu, 'recipe:backup:v', backupN * (backupN + 1), 4);
+      const allocatedBackups: StorageBuffer[] = [];
+      let backupDye: StorageBuffer;
+      let backupU: StorageBuffer;
+      let backupV: StorageBuffer;
+      let backupP: StorageBuffer;
+      let backupMapStats: StorageBuffer;
+      try {
+        backupDye = new StorageBuffer(this.gpu, 'recipe:backup:dye', backupM * backupM * 2, 16);
+        allocatedBackups.push(backupDye);
+        backupU = new StorageBuffer(this.gpu, 'recipe:backup:u', (backupN + 1) * backupN, 4);
+        allocatedBackups.push(backupU);
+        backupV = new StorageBuffer(this.gpu, 'recipe:backup:v', backupN * (backupN + 1), 4);
+        allocatedBackups.push(backupV);
+        backupP = new StorageBuffer(this.gpu, 'recipe:backup:p', backupN * backupN, 4);
+        allocatedBackups.push(backupP);
+        backupMapStats = new StorageBuffer(this.gpu, 'recipe:backup:mapStats', 8, 4);
+        allocatedBackups.push(backupMapStats);
+      } catch (err) {
+        for (const buf of allocatedBackups) buf.destroy();
+        throw err;
+      }
+
       {
         const capEnc = this.gpu.device.createCommandEncoder({ label: 'recipe:backup-capture' });
         backupDye.copyFrom(capEnc, this.flowMap.dye.read);
         backupU.copyFrom(capEnc, this.grid.u.read);
         backupV.copyFrom(capEnc, this.grid.v.read);
+        backupP.copyFrom(capEnc, this.grid.p);
+        this.flowMap.copyMapStatsTo(capEnc, backupMapStats);
         this.gpu.device.queue.submit([capEnc.finish()]);
       }
 
       let backupSynced = false;
       this.suspendUndoReset = true;
+      this.suppressConfigEmit = true;
       try {
+        const totalUnits = countRecipeProgressUnits(ops, RECIPE_REPLAY_STEP_CHUNK);
+        const shouldYield = Boolean(opts?.signal || opts?.onProgress);
+        let doneUnits = 0;
         let explicitBuoyancy = false;
         let explicitPalette: ExplicitPaletteFlags = { ...NO_EXPLICIT_PALETTE };
         let explicitTurbulence: ExplicitTurbulenceFlags = { ...NO_EXPLICIT_TURBULENCE };
+
+        opts?.onProgress?.(0, totalUnits, describeRecipeOpProgress(ops[0]));
+        if (shouldYield) {
+          await this.yieldToEventLoop();
+        }
+
         for (let i = 0; i < ops.length; i++) {
+          if (opts?.signal?.aborted) {
+            throw new Error('Recipe import cancelled.');
+          }
           const op = ops[i];
           const nextOp = ops[i + 1];
-          const skipPresetReload = op.type === 'config' && nextOp?.type === 'preset';
-          const skipStoneDrops =
-            op.type === 'preset' && op.name === 'stone' && nextOp?.type === 'clear-ink';
-          const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
-          const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
-          const preserveTurbulence = op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
-          await this.applyOpUnlocked(
-            op,
-            true,
-            preserveBuoyancy,
-            preservePalette,
-            false,
-            preserveTurbulence,
-            skipPresetReload,
-            false,
-            skipStoneDrops,
-          );
+
+          if (op.type === 'step') {
+            const totalSteps = Math.floor(op.count);
+            let remaining = totalSteps;
+            if (remaining <= 0) {
+              doneUnits++;
+              opts?.onProgress?.(doneUnits, totalUnits, 'Replaying steps');
+            } else {
+              let stepsDone = 0;
+              if (shouldYield && i > 0) {
+                opts?.onProgress?.(doneUnits, totalUnits, `Replaying steps (0/${totalSteps})`);
+                await this.yieldToEventLoop();
+              }
+              while (remaining > 0) {
+                if (opts?.signal?.aborted) {
+                  throw new Error('Recipe import cancelled.');
+                }
+                const chunk = Math.min(remaining, RECIPE_REPLAY_STEP_CHUNK);
+                await this.applyOpUnlocked(
+                  { type: 'step', count: chunk, ...(op.dt !== undefined ? { dt: op.dt } : {}) },
+                  true,
+                  false,
+                  NO_EXPLICIT_PALETTE,
+                  false,
+                  NO_EXPLICIT_TURBULENCE,
+                  false,
+                  true,
+                );
+                stepsDone += chunk;
+                remaining -= chunk;
+                doneUnits++;
+                opts?.onProgress?.(
+                  doneUnits,
+                  totalUnits,
+                  `Replaying steps (${stepsDone}/${totalSteps})`,
+                );
+                if (shouldYield) {
+                  await this.yieldToEventLoop();
+                }
+              }
+            }
+          } else {
+            const detail = describeRecipeOpProgress(op);
+            if (shouldYield && i > 0) {
+              opts?.onProgress?.(doneUnits, totalUnits, detail);
+              await this.yieldToEventLoop();
+              if (opts?.signal?.aborted) {
+                throw new Error('Recipe import cancelled.');
+              }
+            }
+            const skipPresetReload =
+              op.type === 'config' && (nextOp?.type === 'preset' || nextOp?.type === 'workflow');
+            const skipStoneDrops =
+              op.type === 'preset' && op.name === 'stone' && nextOp?.type === 'clear-ink';
+            const preserveBuoyancy = op.type === 'preset' && explicitBuoyancy;
+            const preservePalette = op.type === 'preset' ? explicitPalette : NO_EXPLICIT_PALETTE;
+            const preserveTurbulence =
+              op.type === 'preset' ? explicitTurbulence : NO_EXPLICIT_TURBULENCE;
+            await this.applyOpUnlocked(
+              op,
+              true,
+              preserveBuoyancy,
+              preservePalette,
+              false,
+              preserveTurbulence,
+              skipPresetReload,
+              true,
+              skipStoneDrops,
+            );
+            doneUnits++;
+            opts?.onProgress?.(doneUnits, totalUnits, detail);
+            if (shouldYield) {
+              await this.yieldToEventLoop();
+            }
+          }
           explicitBuoyancy = nextExplicitBuoyancy(explicitBuoyancy, op);
           explicitPalette = nextExplicitPalette(explicitPalette, op);
           explicitTurbulence = nextExplicitTurbulence(explicitTurbulence, op);
+        }
+
+        if (opts?.signal?.aborted) {
+          throw new Error('Recipe import cancelled.');
         }
         await this.gpu.device.queue.onSubmittedWorkDone();
         backupSynced = true;
@@ -4175,6 +4285,8 @@ export class SimulationEngine {
         this.grid.u.read.copyFrom(restoreEnc, backupU);
         this.grid.v.read.copyFrom(restoreEnc, backupV);
         this.encodePostStateRestore(restoreEnc, false);
+        this.grid.p.copyFrom(restoreEnc, backupP);
+        this.flowMap.restoreMapStatsReinitCount(restoreEnc, backupMapStats);
         this.pendingVelWindowReset = backupPendingVelWindowReset;
         this.gpu.device.queue.submit([restoreEnc.finish()]);
 
@@ -4183,6 +4295,7 @@ export class SimulationEngine {
         this.recipeLog.replace(backupRecipe);
         this.timelineDisabledIndices = backupDisabled;
         this.timelineHeadIndex = backupHead;
+        this.activeScrubBatchId = backupActiveScrubBatchId;
         this.autoPigmentCursor = backupAutoPigmentCursor;
         this.paletteSeedCounter = backupPaletteSeedCounter;
         this.stoneSeedCounter = backupStoneSeedCounter;
@@ -4191,6 +4304,7 @@ export class SimulationEngine {
 
         await this.gpu.device.queue.onSubmittedWorkDone();
         backupSynced = true;
+        this.suppressConfigEmit = false;
         this.markStateDirty();
         this.emitNotice('');
         this.emitConfig();
@@ -4198,12 +4312,11 @@ export class SimulationEngine {
         this.emitTimelineChange();
         throw err;
       } finally {
+        this.suppressConfigEmit = false;
         this.suspendUndoReset = false;
         this.clearDragObstacleSession();
         const destroyBackups = () => {
-          backupDye.destroy();
-          backupU.destroy();
-          backupV.destroy();
+          for (const buf of allocatedBackups) buf.destroy();
         };
         if (backupSynced) {
           destroyBackups();
@@ -4220,6 +4333,7 @@ export class SimulationEngine {
       } else {
         this.undoHistory.clear(false);
       }
+      this.emitConfig();
       this.emitUndoChange();
       this.emitTimelineChange();
       return this.getMetricsUnlocked();

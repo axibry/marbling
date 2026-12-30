@@ -8,11 +8,14 @@ import {
 import {
   NO_EXPLICIT_PALETTE,
   NO_EXPLICIT_TURBULENCE,
+  RECIPE_REPLAY_STEP_CHUNK,
   RECIPE_STATE_KEYS,
   RecipeLog,
   TOOL_ONLY_CONFIG_KEYS,
   buildInitialRecipe,
   buildWorkflowInitialRecipe,
+  countRecipeProgressUnits,
+  describeRecipeOpProgress,
   nextExplicitBuoyancy,
   nextExplicitPalette,
   nextExplicitTurbulence,
@@ -607,4 +610,44 @@ describe('presets.ts — initial config and preset default resolution', () => {
       /Maximum allowed/,
     );
   });
+
+  it('counts chunked recipe progress units and describes all recipe op types', () => {
+    expect(RECIPE_REPLAY_STEP_CHUNK).toBe(8);
+    expect(countRecipeProgressUnits([])).toBe(0);
+
+    const sampleOps: RecipeOp[] = [
+      { type: 'config', patch: { simRes: 128 } },
+      { type: 'preset', name: 'stone' },
+      { type: 'step', count: 29, dt: 1 / 60 }, // ceil(29/8) = 4
+      {
+        type: 'comb-pass',
+        mode: 'analytic',
+        pass: {
+          strokes: [
+            { points: [[0.1, 0.2], [0.8, 0.2]], radius: 0.012 },
+            { points: [[0.1, 0.5], [0.8, 0.5]], radius: 0.012 },
+          ],
+        },
+      },
+      { type: 'step', count: 0, dt: 1 / 60 }, // 1 unit minimum
+      { type: 'workflow', name: 'jovian-bands', seed: 7 },
+    ];
+    // 1 + 1 + 4 + 1 + 1 + 1 = 9
+    expect(countRecipeProgressUnits(sampleOps)).toBe(9);
+    expect(countRecipeProgressUnits(sampleOps, 10)).toBe(8); // ceil(29/10) = 3
+
+    expect(describeRecipeOpProgress(sampleOps[0])).toBe('Applying settings');
+    expect(describeRecipeOpProgress(sampleOps[1])).toBe('Initializing stone scene');
+    expect(describeRecipeOpProgress(sampleOps[2])).toBe('Replaying 29 simulation steps');
+    expect(describeRecipeOpProgress(sampleOps[3])).toBe('Applying comb pass (2 tines)');
+    expect(describeRecipeOpProgress(sampleOps[5])).toBe('Loading jovian-bands workflow');
+    expect(describeRecipeOpProgress({ type: 'step', count: 1 })).toBe('Replaying 1 simulation step');
+    expect(describeRecipeOpProgress({ type: 'comb-pattern', name: 'bouquet' })).toBe(
+      'Applying bouquet comb pattern',
+    );
+    expect(describeRecipeOpProgress({ type: 'generate-stone', numDrops: 48 })).toBe(
+      'Generating stone drops (48)',
+    );
+  });
 });
+

@@ -152,6 +152,102 @@ async function bootstrap(): Promise<void> {
     }, 3500);
   };
 
+  const loadingOverlayEl = document.getElementById('loading-overlay');
+  const loadingTitleEl = document.getElementById('loading-title');
+  const loadingDetailEl = document.getElementById('loading-detail');
+  const loadingBarTrackEl = document.getElementById('loading-bar-track');
+  const loadingBarFillEl = document.getElementById('loading-bar-fill');
+  const loadingPercentEl = document.getElementById('loading-percent');
+  const loadingCancelBtn = document.getElementById('loading-cancel-btn') as HTMLButtonElement | null;
+  let activeLoadingCancel: (() => void) | null = null;
+  let previousFocusEl: HTMLElement | null = null;
+  const onLoadingKeyDown = (ev: KeyboardEvent) => {
+    if (!loadingOverlayEl || loadingOverlayEl.hidden) return;
+    if (ev.key === 'Escape' && activeLoadingCancel) {
+      ev.preventDefault();
+      loadingCancelBtn?.click();
+      return;
+    }
+    if (ev.key === 'Tab') {
+      ev.preventDefault();
+      if (loadingCancelBtn && !loadingCancelBtn.hidden && !loadingCancelBtn.disabled) {
+        loadingCancelBtn.focus();
+      } else {
+        loadingOverlayEl.focus();
+      }
+    }
+  };
+  loadingCancelBtn?.addEventListener('click', () => {
+    const cancel = activeLoadingCancel;
+    if (!cancel) return;
+    activeLoadingCancel = null;
+    cancel();
+  });
+  const loadingOverlay = {
+    show(title: string, opts?: { detail?: string; onCancel?: () => void }) {
+      if (!loadingOverlayEl || gpu.isLost) return;
+      previousFocusEl =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      activeLoadingCancel = opts?.onCancel ?? null;
+      if (loadingTitleEl) loadingTitleEl.textContent = title;
+      if (loadingDetailEl) loadingDetailEl.textContent = opts?.detail ?? 'Preparing…';
+      if (loadingBarFillEl) loadingBarFillEl.style.width = '0%';
+      loadingBarTrackEl?.setAttribute('aria-valuenow', '0');
+      if (loadingPercentEl) loadingPercentEl.textContent = '0%';
+      if (loadingCancelBtn) {
+        loadingCancelBtn.hidden = !opts?.onCancel;
+        loadingCancelBtn.disabled = false;
+        loadingCancelBtn.textContent = 'Cancel';
+      }
+      loadingOverlayEl.hidden = false;
+      window.addEventListener('keydown', onLoadingKeyDown);
+      if (loadingCancelBtn && !loadingCancelBtn.hidden) {
+        loadingCancelBtn.focus();
+      } else {
+        loadingOverlayEl.focus();
+      }
+    },
+    update(done: number, total: number, detail?: string) {
+      if (!loadingOverlayEl || loadingOverlayEl.hidden) return;
+      const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((done / total) * 100))) : 0;
+      if (loadingBarFillEl) loadingBarFillEl.style.width = `${pct}%`;
+      loadingBarTrackEl?.setAttribute('aria-valuenow', String(pct));
+      if (loadingPercentEl) {
+        loadingPercentEl.textContent = total > 0 ? `${pct}% (${done}/${total})` : `${pct}%`;
+      }
+      if (detail && loadingDetailEl) {
+        loadingDetailEl.textContent = detail.endsWith('…') ? detail : `${detail}…`;
+      }
+    },
+    setCancelling(detail?: string) {
+      activeLoadingCancel = null;
+      loadingOverlayEl?.focus();
+      if (loadingCancelBtn) {
+        loadingCancelBtn.disabled = true;
+        loadingCancelBtn.textContent = 'Cancelling…';
+      }
+      if (loadingDetailEl) {
+        loadingDetailEl.textContent = detail ?? 'Cancelling…';
+      }
+    },
+    abortAndHide() {
+      const cancel = activeLoadingCancel;
+      activeLoadingCancel = null;
+      cancel?.();
+      this.hide();
+    },
+    hide() {
+      activeLoadingCancel = null;
+      window.removeEventListener('keydown', onLoadingKeyDown);
+      if (loadingOverlayEl) loadingOverlayEl.hidden = true;
+      const prev = previousFocusEl;
+      previousFocusEl = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    },
+  };
+
   const viewport = new CanvasViewport(viewportEl, canvas, cursorRing, engine);
 
   let toolbar: ReturnType<typeof createToolbar>;
@@ -163,6 +259,7 @@ async function bootstrap(): Promise<void> {
   });
   const pane = createControlPane(paneHost, engine, viewport, showNotice, {
     onTogglePalette: () => paletteDock.toggle(),
+    loadingOverlay,
   });
 
   const syncAllUi = () => {
@@ -254,6 +351,7 @@ async function bootstrap(): Promise<void> {
   let deviceLost = false;
   const handleDeviceLost = () => {
     deviceLost = true;
+    loadingOverlay.abortAndHide();
     engine.pause();
     if (statusToast) {
       if (toastTimer !== null) {

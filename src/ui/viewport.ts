@@ -1043,7 +1043,8 @@ export class CanvasViewport {
   private bindEvents(): void {
     window.addEventListener('keydown', (e) => {
       const inLeftRail = e.target instanceof HTMLElement && e.target.closest('#left-rail') !== null;
-      if (e.code === 'Space' && !isTypingTarget(e.target) && !inLeftRail) {
+      const loadingOpen = document.getElementById('loading-overlay')?.hidden === false;
+      if (e.code === 'Space' && !isTypingTarget(e.target) && !inLeftRail && !loadingOpen) {
         // Prevent Space from activating a focused toolbar button or Tweakpane checkbox
         e.preventDefault();
         this.spaceHeld = true;
