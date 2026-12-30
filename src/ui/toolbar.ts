@@ -101,7 +101,6 @@ export function createToolbar(
     void engine
       .reset()
       .then(() => {
-        viewport.resetSumiAlternation();
         engine.render();
         onSync();
       })

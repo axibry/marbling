@@ -306,6 +306,7 @@ async function bootstrap(): Promise<void> {
     timeline.sync(hint);
     if (hint !== 'step-tick') {
       pane.syncToolControls();
+      viewport.syncCursorRing();
     }
   });
 

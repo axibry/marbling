@@ -17,6 +17,7 @@ import {
   buildTimelineRows,
   computeLockedPrefixLength,
   deleteTimelineRange,
+  inferSumiNextIsClearFromOps,
   moveTimelineRow,
   normalizeScrubHeadIndex,
   toggleTimelineRange,
@@ -25,6 +26,7 @@ import {
 } from './timeline';
 import {
   buildWorkflowRecipe,
+  buildWorkflowResetOverrides,
   inferSceneFromPreset,
   isValidScene,
   sanitizeWorkflowOverrides,
@@ -32,6 +34,7 @@ import {
 } from './workflows';
 import {
   UndoHistory,
+  WORKFLOW_UNDO_KEYS,
   applyScopedUndoConfig,
   diffUndoKeptRecipeConfig,
   extractUndoConfigSnapshot,
@@ -194,8 +197,8 @@ export class SimulationEngine {
   private exclusiveChain: Promise<void> = Promise.resolve();
   private busyCount = 0;
   private pendingInteractiveOps: Array<
-    | { kind: 'op'; op: RecipeOp; autoPigmentCursor?: number }
-    | { kind: 'undo-checkpoint'; autoPigmentCursor?: number }
+    | { kind: 'op'; op: RecipeOp; autoPigmentCursor?: number; sumiNextIsClear?: boolean }
+    | { kind: 'undo-checkpoint'; autoPigmentCursor?: number; sumiNextIsClear?: boolean }
     | {
         kind: 'obstacle-pointer-down';
         sessionId: number;
@@ -232,6 +235,7 @@ export class SimulationEngine {
 
   // Milestone 3 & 4 deterministic cursors and UI-only ink volume preview
   private autoPigmentCursor = 0;
+  private sumiNextIsClear = false;
   private paletteSeedCounter = 1;
   private stoneSeedCounter = 1;
   private curlNoiseSeedCounter = 0;
@@ -425,16 +429,26 @@ export class SimulationEngine {
       for (let idx = 0; idx < items.length; idx++) {
         const item = items[idx];
         if (item.kind === 'op') {
-          if (item.autoPigmentCursor !== undefined) {
+          if (item.autoPigmentCursor !== undefined || item.sumiNextIsClear !== undefined) {
             await flushOpBatch();
-            this.pushUndoSnapshotUnlocked('canvas', item.autoPigmentCursor);
+            this.pushUndoSnapshotUnlocked(
+              'canvas',
+              item.autoPigmentCursor,
+              undefined,
+              item.sumiNextIsClear,
+            );
             await this.applyOpUnlocked(item.op, true, false, NO_EXPLICIT_PALETTE, false);
           } else {
             opBatch.push(item.op);
           }
         } else if (item.kind === 'undo-checkpoint') {
           await flushOpBatch();
-          this.pushUndoSnapshotUnlocked('canvas', item.autoPigmentCursor);
+          this.pushUndoSnapshotUnlocked(
+            'canvas',
+            item.autoPigmentCursor,
+            undefined,
+            item.sumiNextIsClear,
+          );
         } else if (item.kind === 'obstacle-pointer-down') {
           await flushOpBatch();
           this.clearDragObstacleSession();
@@ -641,9 +655,13 @@ export class SimulationEngine {
    * Queues a single GPU undo checkpoint in strict FIFO order (used on pointerdown for drag tools
    * so an entire multi-frame stir or dye stroke undoes in one step).
    */
-  enqueueInteractiveUndoCheckpoint(autoPigmentCursor?: number): void {
+  enqueueInteractiveUndoCheckpoint(autoPigmentCursor?: number, sumiNextIsClear?: boolean): void {
     if (this.destroyed || this.gpu.isLost) return;
-    this.pendingInteractiveOps.push({ kind: 'undo-checkpoint', autoPigmentCursor });
+    this.pendingInteractiveOps.push({
+      kind: 'undo-checkpoint',
+      autoPigmentCursor,
+      sumiNextIsClear,
+    });
     this.scheduleInteractiveFlush();
   }
 
@@ -653,13 +671,18 @@ export class SimulationEngine {
    * so reads, steps, or resets never cut in line ahead of a stroke, while GPU backpressure
    * waits outside the lock so interactive stepping never freezes during a drag.
    */
-  enqueueInteractiveOps(ops: RecipeOp[], autoPigmentCursor?: number): void {
+  enqueueInteractiveOps(
+    ops: RecipeOp[],
+    autoPigmentCursor?: number,
+    sumiNextIsClear?: boolean,
+  ): void {
     if (ops.length === 0 || this.destroyed || this.gpu.isLost) return;
     for (let i = 0; i < ops.length; i++) {
       this.pendingInteractiveOps.push({
         kind: 'op',
         op: ops[i],
         autoPigmentCursor: i === 0 ? autoPigmentCursor : undefined,
+        sumiNextIsClear: i === 0 ? sumiNextIsClear : undefined,
       });
     }
     this.scheduleInteractiveFlush();
@@ -953,6 +976,14 @@ export class SimulationEngine {
     return this.autoPigmentCursor;
   }
 
+  getSumiNextIsClear(): boolean {
+    return this.sumiNextIsClear;
+  }
+
+  setSumiNextIsClear(nextIsClear: boolean): void {
+    this.sumiNextIsClear = Boolean(nextIsClear);
+  }
+
   peekNextDropPigment(): number {
     if (this.config.activePigment >= 0) {
       return Math.min(MAX_PIGMENTS - 1, this.config.activePigment);
@@ -1197,12 +1228,12 @@ export class SimulationEngine {
 
   /**
    * Resets marbling strokes/velocity cleanly while preserving the active palette, paper color,
-   * and boundary settings (reloads the current preset base). Undoable via the snapshot stack.
+   * and settings (reloads the active workflow scene or current preset base). Undoable via the
+   * snapshot stack.
    */
   async resetMarbling(): Promise<void> {
     await this.runExclusive(async () => {
-      this.pushUndoSnapshotUnlocked('canvas');
-      await this.loadPresetUnlocked(this.config.preset, true, false, false, false, false);
+      await this.resetActiveSceneUnlocked();
     });
   }
 
@@ -1331,6 +1362,8 @@ export class SimulationEngine {
         this.clearDragObstacleSession();
         this.gpu.device.queue.submit([encoder.finish()]);
         submitted = true;
+        await this.gpu.device.queue.onSubmittedWorkDone();
+        release(true);
 
         this.stepCount = restored.stepCount;
         this.simTime = restored.simTime;
@@ -1357,6 +1390,13 @@ export class SimulationEngine {
           }
         }
         this.autoPigmentCursor = restored.autoPigmentCursor;
+        this.sumiNextIsClear =
+          restored.sumiNextIsClear ??
+          inferSumiNextIsClearFromOps(
+            this.recipeLog.peekOps(),
+            this.timelineDisabledIndices,
+            this.timelineHeadIndex,
+          );
         if (restored.scope !== 'canvas') {
           this.paletteSeedCounter = restored.paletteSeedCounter;
         }
@@ -1364,8 +1404,6 @@ export class SimulationEngine {
         this.curlNoiseSeedCounter = restored.curlNoiseSeedCounter;
         this.uiPreviewInkVolume = restored.uiPreviewInkVolume;
 
-        await this.gpu.device.queue.onSubmittedWorkDone();
-        release(true);
         this.markStateDirty();
         this.emitConfig();
         this.emitTimelineChange();
@@ -1383,6 +1421,7 @@ export class SimulationEngine {
     scope: UndoRestoreScope = 'canvas',
     autoPigmentCursorOverride?: number,
     extraUndoKeys?: readonly (keyof UndoConfigSnapshot)[],
+    sumiNextIsClearOverride?: boolean,
   ): void {
     const encoder = this.gpu.device.createCommandEncoder({ label: 'history:push-snapshot' });
     this.undoHistory.pushSnapshot(
@@ -1399,6 +1438,7 @@ export class SimulationEngine {
         simTime: this.simTime,
         recipeOps: this.recipeLog.export(),
         autoPigmentCursor: autoPigmentCursorOverride ?? this.autoPigmentCursor,
+        sumiNextIsClear: sumiNextIsClearOverride ?? this.sumiNextIsClear,
         paletteSeedCounter: this.paletteSeedCounter,
         stoneSeedCounter: this.stoneSeedCounter,
         curlNoiseSeedCounter: this.curlNoiseSeedCounter,
@@ -1545,6 +1585,7 @@ export class SimulationEngine {
     const backupStepCount = this.stepCount;
     const backupSimTime = this.simTime;
     const backupAutoPigmentCursor = this.autoPigmentCursor;
+    const backupSumiNextIsClear = this.sumiNextIsClear;
     const backupPaletteSeedCounter = this.paletteSeedCounter;
     const backupStoneSeedCounter = this.stoneSeedCounter;
     const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
@@ -1643,6 +1684,7 @@ export class SimulationEngine {
           simTime: backupSimTime,
           recipeOps: backupRecipe,
           autoPigmentCursor: backupAutoPigmentCursor,
+          sumiNextIsClear: backupSumiNextIsClear,
           paletteSeedCounter: backupPaletteSeedCounter,
           stoneSeedCounter: backupStoneSeedCounter,
           curlNoiseSeedCounter: backupCurlNoiseSeedCounter,
@@ -1660,6 +1702,11 @@ export class SimulationEngine {
       this.bumpStrokeIdAbove(nextOps);
       this.timelineDisabledIndices = new Set(nextDisabled);
       this.timelineHeadIndex = nextHead;
+      this.sumiNextIsClear = inferSumiNextIsClearFromOps(
+        nextOps,
+        this.timelineDisabledIndices,
+        this.timelineHeadIndex,
+      );
 
       this.suppressConfigEmit = false;
       this.emitNotice('');
@@ -1717,6 +1764,7 @@ export class SimulationEngine {
       this.timelineDisabledIndices = backupDisabled;
       this.timelineHeadIndex = backupHead;
       this.autoPigmentCursor = backupAutoPigmentCursor;
+      this.sumiNextIsClear = backupSumiNextIsClear;
       this.paletteSeedCounter = backupPaletteSeedCounter;
       this.stoneSeedCounter = backupStoneSeedCounter;
       this.curlNoiseSeedCounter = backupCurlNoiseSeedCounter;
@@ -2255,10 +2303,10 @@ export class SimulationEngine {
   }
 
   /**
-   * Derives the active unified Scene ID directly from the active recipe log and current preset so
-   * scene state stays automatically accurate across workflows, presets, undo, and timeline scrubs.
+   * Returns the active workflow name if the most recent active scene setup op in the recipe log is
+   * a `workflow` op, or `null` if the session was initialized from a standalone `preset` op.
    */
-  getActiveScene(): SceneId {
+  private getActiveWorkflowName(): WorkflowName | null {
     const ops = this.recipeLog.peekOps();
     const limit =
       this.timelineHeadIndex !== null
@@ -2268,6 +2316,26 @@ export class SimulationEngine {
       if (this.timelineDisabledIndices.has(i)) continue;
       const op = ops[i];
       if (op.type === 'workflow') return op.name;
+      if (op.type === 'preset') return null;
+    }
+    return null;
+  }
+
+  /**
+   * Derives the active unified Scene ID directly from the active recipe log and current preset so
+   * scene state stays automatically accurate across workflows, presets, undo, and timeline scrubs.
+   */
+  getActiveScene(): SceneId {
+    const activeWorkflow = this.getActiveWorkflowName();
+    if (activeWorkflow) return activeWorkflow;
+    const ops = this.recipeLog.peekOps();
+    const limit =
+      this.timelineHeadIndex !== null
+        ? Math.min(ops.length - 1, this.timelineHeadIndex)
+        : ops.length - 1;
+    for (let i = limit; i >= 0; i--) {
+      if (this.timelineDisabledIndices.has(i)) continue;
+      const op = ops[i];
       if (op.type === 'preset') return inferSceneFromPreset(op.name);
     }
     return inferSceneFromPreset(this.config.preset);
@@ -2275,10 +2343,10 @@ export class SimulationEngine {
 
   /**
    * Loads any unified scene (curated marbling/turbulent workflow or classic fluid preset).
-   * For non-workflow presets (`swirl`, `vortex-pair`), resets workflow-owned physics/optics
-   * (`damping`, `viscosity`, `opticalMode`, `wallSlip`, `advectionMode`, `lfmWindow`, etc.)
-   * atomically in one `'workflow'` undo step so switching away from Marbling or Jovian never
-   * inherits stale damping or turbulent optics.
+   * For non-workflow presets (`swirl`, `vortex-pair`), resets all workflow-owned settings in
+   * `WORKFLOW_UNDO_KEYS` (leaving `seed` intact and letting the preset set its own boundaries,
+   * buoyancy, and palette) atomically in one `'workflow'` undo step so switching away from
+   * Suminagashi Pond, Traditional Stone, or Jovian never inherits stale drop/comb/flow settings.
    */
   async loadScene(id: SceneId): Promise<void> {
     if (!isValidScene(id)) {
@@ -2290,23 +2358,23 @@ export class SimulationEngine {
     }
     await this.runExclusive(async () => {
       this.pushUndoSnapshotUnlocked('workflow');
-      await this.setConfigUnlocked(
-        {
-          advectionMode: DEFAULT_SIM_CONFIG.advectionMode,
-          lfmWindow: DEFAULT_SIM_CONFIG.lfmWindow,
-          wallSlip: DEFAULT_SIM_CONFIG.wallSlip,
-          damping: DEFAULT_SIM_CONFIG.damping,
-          viscosity: DEFAULT_SIM_CONFIG.viscosity,
-          thicknessViscosity: DEFAULT_SIM_CONFIG.thicknessViscosity,
-          inkDiffusion: DEFAULT_SIM_CONFIG.inkDiffusion,
-          shearJetStrength: DEFAULT_SIM_CONFIG.shearJetStrength,
-          shearJetBands: DEFAULT_SIM_CONFIG.shearJetBands,
-          opticalMode: DEFAULT_SIM_CONFIG.opticalMode,
-        },
-        false,
-        false,
-        true,
-      );
+      const resetPatch: Partial<SimConfig> = {};
+      for (const key of WORKFLOW_UNDO_KEYS) {
+        if (
+          key === 'preset' ||
+          key === 'seed' ||
+          key === 'bcX' ||
+          key === 'bcY' ||
+          key === 'buoyancy' ||
+          key === 'pigments' ||
+          key === 'paperColor' ||
+          key === 'numColors'
+        ) {
+          continue;
+        }
+        (resetPatch as Record<string, unknown>)[key] = DEFAULT_SIM_CONFIG[key];
+      }
+      await this.setConfigUnlocked(resetPatch, false, false, true);
       await this.loadPresetUnlocked(id, true, true, true, true, true);
     });
   }
@@ -2318,6 +2386,7 @@ export class SimulationEngine {
     pushUndo = false,
     overrides?: Partial<SimConfig>,
     skipBackup = false,
+    undoScope: UndoRestoreScope = 'workflow',
   ): Promise<void> {
     if (!isValidWorkflow(name)) {
       throw new Error(`Invalid workflow "${String(name)}". Expected one of: ${VALID_WORKFLOWS.join(', ')}`);
@@ -2389,6 +2458,7 @@ export class SimulationEngine {
     const backupStepCount = this.stepCount;
     const backupSimTime = this.simTime;
     const backupAutoPigmentCursor = this.autoPigmentCursor;
+    const backupSumiNextIsClear = this.sumiNextIsClear;
     const backupPaletteSeedCounter = this.paletteSeedCounter;
     const backupStoneSeedCounter = this.stoneSeedCounter;
     const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
@@ -2439,14 +2509,15 @@ export class SimulationEngine {
       }
 
       if (pushUndo) {
-        const extraKeys = Object.keys(
-          sanitizeWorkflowOverrides(overrides),
-        ) as (keyof UndoConfigSnapshot)[];
+        const extraKeys =
+          undoScope === 'workflow'
+            ? (Object.keys(sanitizeWorkflowOverrides(overrides)) as (keyof UndoConfigSnapshot)[])
+            : [];
         const snapEnc = this.gpu.device.createCommandEncoder({
           label: 'history:push-workflow-snapshot',
         });
         this.undoHistory.pushSnapshot(snapEnc, backupDye, backupU, backupV, {
-          scope: 'workflow',
+          scope: undoScope,
           ...(extraKeys.length > 0 ? { extraUndoKeys: extraKeys } : {}),
           config: extractUndoConfigSnapshot(backupConfig),
           obstacles: backupObstacles,
@@ -2454,6 +2525,7 @@ export class SimulationEngine {
           simTime: backupSimTime,
           recipeOps: backupRecipe,
           autoPigmentCursor: backupAutoPigmentCursor,
+          sumiNextIsClear: backupSumiNextIsClear,
           paletteSeedCounter: backupPaletteSeedCounter,
           stoneSeedCounter: backupStoneSeedCounter,
           curlNoiseSeedCounter: backupCurlNoiseSeedCounter,
@@ -2520,6 +2592,7 @@ export class SimulationEngine {
       this.simTime = backupSimTime;
       this.recipeLog.replace(backupRecipe);
       this.autoPigmentCursor = backupAutoPigmentCursor;
+      this.sumiNextIsClear = backupSumiNextIsClear;
       this.paletteSeedCounter = backupPaletteSeedCounter;
       this.stoneSeedCounter = backupStoneSeedCounter;
       this.curlNoiseSeedCounter = backupCurlNoiseSeedCounter;
@@ -2563,6 +2636,7 @@ export class SimulationEngine {
     this.pendingVelWindowReset = false;
     this.clearDragObstacleSession();
     this.autoPigmentCursor = 0;
+    this.sumiNextIsClear = false;
     this.paletteSeedCounter = 1;
     this.stoneSeedCounter = 1;
     this.curlNoiseSeedCounter = 0;
@@ -2690,10 +2764,28 @@ export class SimulationEngine {
     this.emitConfig();
   }
 
+  private async resetActiveSceneUnlocked(): Promise<void> {
+    const activeWorkflow = this.getActiveWorkflowName();
+    if (activeWorkflow) {
+      const overrides = buildWorkflowResetOverrides(activeWorkflow, this.config.seed, this.config);
+      await this.applyWorkflowUnlocked(
+        activeWorkflow,
+        this.config.seed,
+        true,
+        true,
+        overrides,
+        false,
+        'canvas',
+      );
+      return;
+    }
+    this.pushUndoSnapshotUnlocked('canvas');
+    await this.loadPresetUnlocked(this.config.preset, true, false, false, false, false);
+  }
+
   async reset(): Promise<void> {
     return this.runExclusive(async () => {
-      this.pushUndoSnapshotUnlocked('canvas');
-      await this.loadPresetUnlocked(this.config.preset, true, false, false, false, false);
+      await this.resetActiveSceneUnlocked();
     });
   }
 
@@ -3811,6 +3903,7 @@ export class SimulationEngine {
           this.flowMap.encodeRefreshInkStats(encoder, this.config);
           this.gpu.device.queue.submit([encoder.finish()]);
           this.uiPreviewInkVolume = 0;
+          this.sumiNextIsClear = false;
         } else if (!hasObs) {
           initialMeanH = await this.readLiveTotalInkVolume();
         }
@@ -3978,6 +4071,7 @@ export class SimulationEngine {
         this.gpu.device.queue.submit([encoder.finish()]);
         this.uiPreviewInkVolume = 0;
         this.autoPigmentCursor = 0;
+        this.sumiNextIsClear = false;
         break;
       }
 
@@ -4100,6 +4194,7 @@ export class SimulationEngine {
       const backupStepCount = this.stepCount;
       const backupSimTime = this.simTime;
       const backupAutoPigmentCursor = this.autoPigmentCursor;
+      const backupSumiNextIsClear = this.sumiNextIsClear;
       const backupPaletteSeedCounter = this.paletteSeedCounter;
       const backupStoneSeedCounter = this.stoneSeedCounter;
       const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
@@ -4297,6 +4392,7 @@ export class SimulationEngine {
         this.timelineHeadIndex = backupHead;
         this.activeScrubBatchId = backupActiveScrubBatchId;
         this.autoPigmentCursor = backupAutoPigmentCursor;
+        this.sumiNextIsClear = backupSumiNextIsClear;
         this.paletteSeedCounter = backupPaletteSeedCounter;
         this.stoneSeedCounter = backupStoneSeedCounter;
         this.curlNoiseSeedCounter = backupCurlNoiseSeedCounter;
@@ -4327,7 +4423,9 @@ export class SimulationEngine {
 
       // Recipe succeeded: reset or clear undo stack cleanly for the newly loaded recipe
       this.activeScrubBatchId = 0;
-      this.bumpStrokeIdAbove(this.recipeLog.peekOps());
+      const loadedOps = this.recipeLog.peekOps();
+      this.bumpStrokeIdAbove(loadedOps);
+      this.sumiNextIsClear = inferSumiNextIsClearFromOps(loadedOps);
       if (this.grid.n !== backupN || this.flowMap.inkRes !== backupM) {
         this.undoHistory.resetDimensions(this.grid.n, this.flowMap.inkRes);
       } else {
@@ -4487,6 +4585,7 @@ export class SimulationEngine {
       const backupStepCount = this.stepCount;
       const backupSimTime = this.simTime;
       const backupAutoPigmentCursor = this.autoPigmentCursor;
+      const backupSumiNextIsClear = this.sumiNextIsClear;
       const backupPaletteSeedCounter = this.paletteSeedCounter;
       const backupStoneSeedCounter = this.stoneSeedCounter;
       const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
@@ -4616,6 +4715,7 @@ export class SimulationEngine {
           this.simTime = backupSimTime;
           this.recipeLog.replace(backupRecipe);
           this.autoPigmentCursor = backupAutoPigmentCursor;
+          this.sumiNextIsClear = backupSumiNextIsClear;
           this.paletteSeedCounter = backupPaletteSeedCounter;
           this.stoneSeedCounter = backupStoneSeedCounter;
           this.curlNoiseSeedCounter = backupCurlNoiseSeedCounter;

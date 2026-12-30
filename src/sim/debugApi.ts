@@ -2,6 +2,7 @@ import type { GpuAdapterSummary, GpuDiagnosticError } from '../gpu/context';
 import type { SimulationEngine } from './engine';
 import { bytesToDataUrl } from './pngMetadata';
 import type { TimelineSnapshot } from './timeline';
+import type { SceneId } from './workflows';
 import type {
   CombMode,
   CombPass,
@@ -36,6 +37,8 @@ export interface MarblingDebugApi {
     name: WorkflowName,
     opts?: { seed?: number; overrides?: Partial<SimConfig> },
   ): Promise<void>;
+  loadScene(id: SceneId): Promise<void>;
+  getActiveScene(): SceneId;
   applyOp(op: RecipeOp): Promise<void>;
   runRecipe(
     ops: RecipeOp[],
@@ -197,6 +200,14 @@ export function attachDebugApi(
       await engine.applyWorkflow(name, opts);
       engine.render();
       onUiSync();
+    },
+    async loadScene(id: SceneId) {
+      await engine.loadScene(id);
+      engine.render();
+      onUiSync();
+    },
+    getActiveScene() {
+      return engine.getActiveScene();
     },
     async applyOp(op: RecipeOp) {
       await engine.applyOp(op, true);

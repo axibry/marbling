@@ -126,7 +126,6 @@ export function createControlPane(
       void engine
         .loadScene(ev.value)
         .then(() => {
-          viewport.resetSumiAlternation();
           engine.render();
           syncFromEngine();
         })
@@ -256,7 +255,6 @@ export function createControlPane(
 
   const refreshDropsBtn = toolFolder.addButton({ title: 'Refresh drops' }).on('click', () => {
     void engine.refreshDrops().then(() => {
-      viewport.resetSumiAlternation();
       engine.render();
       syncFromEngine();
     });
@@ -265,7 +263,6 @@ export function createControlPane(
   // Shared Clear Ink button (Paint, Drop, Sumi)
   const clearInkBtn = toolFolder.addButton({ title: 'Clear Ink' }).on('click', () => {
     void engine.applyOp({ type: 'clear-ink' }).then(() => {
-      viewport.resetSumiAlternation();
       engine.render();
       syncFromEngine();
     });
@@ -355,7 +352,6 @@ export function createControlPane(
     void engine
       .resetMarbling()
       .then(() => {
-        viewport.resetSumiAlternation();
         engine.render();
         syncFromEngine();
       })
@@ -623,7 +619,6 @@ export function createControlPane(
             },
           });
           if (disposed) return;
-          viewport.resetSumiAlternation();
           if (!engine.isBusy() && !engine.gpu.isLost) {
             engine.render();
           }

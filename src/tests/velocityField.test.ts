@@ -419,42 +419,136 @@ describe('Velocity-field brush & vector-field image import math (Milestone 6)', 
   it('scales directional velocity brush drags invariant to pointer polling rate and rate-limits vortex/radial stamps', async () => {
     const vf = await import('../sim/velocityField');
     const radius = 0.06;
-    const baseStrength = 1.2;
+    const baseStrength = 1.0;
 
-    // 1. Same total drag length (0.30) broken into 6 vs 60 vs 120 pointermove segments must sum identically
-    const dragLen = 0.3;
-    const sumForSteps = (steps: number) => {
-      let total = 0;
-      const seg = dragLen / steps;
-      for (let i = 0; i < steps; i++) {
-        total += vf.computeDirectionalBrushDragStrength(baseStrength, radius, seg);
+    // 1. Same 0.24-long drag split into 1, 2, 4, 8, 16, or 48 pointer segments must inject the
+    //    same 2D integrated momentum and peak velocity (via <=0.25*r subdivision + exact capsule-area scaling).
+    const dragLen = 0.24;
+    const xStart = 0.38;
+    const gridN = 64;
+    const measureSplit = (segments: number) => {
+      const seg = dragLen / segments;
+      const pieces: Array<{ x0: number; y0: number; x1: number; y1: number; strength: number }> = [];
+      for (let i = 0; i < segments; i++) {
+        const sx0 = xStart + i * seg;
+        const sx1 = sx0 + seg;
+        for (const piece of vf.subdivideDirectionalBrushSegment(sx0, 0.5, sx1, 0.5, radius)) {
+          pieces.push({
+            x0: piece.x0,
+            y0: piece.y0,
+            x1: piece.x1,
+            y1: piece.y1,
+            strength: vf.computeDirectionalBrushDragStrength(baseStrength, radius, piece.length),
+          });
+        }
       }
-      return total;
+      let momentumX = 0;
+      let peakVx = 0;
+      const cellArea = 1 / (gridN * gridN);
+      for (let j = 0; j < gridN; j++) {
+        const py = (j + 0.5) / gridN;
+        for (let i = 0; i < gridN; i++) {
+          const px = (i + 0.5) / gridN;
+          let vx = 0;
+          for (const p of pieces) {
+            const [dvx] = evalVelocityBrushKernel(
+              px,
+              py,
+              p.x0,
+              p.y0,
+              p.x1,
+              p.y1,
+              radius,
+              p.strength,
+              'directional',
+              'walled',
+              'walled',
+            );
+            vx += dvx;
+          }
+          momentumX += vx * cellArea;
+          if (vx > peakVx) peakVx = vx;
+        }
+      }
+      return { momentumX, peakVx, pieceCount: pieces.length };
     };
-    const s6 = sumForSteps(6);
-    const s60 = sumForSteps(60);
-    const s120 = sumForSteps(120);
-    expect(s60).toBeCloseTo(s6, 5);
-    expect(s120).toBeCloseTo(s6, 5);
 
-    // Peak accumulated velocity along the drag center must stay calm (not 60x baseStrength!)
-    let peakVel60 = 0;
-    const seg60 = dragLen / 60;
-    for (let i = 0; i < 60; i++) {
-      const x0 = 0.35 + i * seg60;
-      const x1 = x0 + seg60;
-      const str = vf.computeDirectionalBrushDragStrength(baseStrength, radius, seg60);
-      const [vx] = evalVelocityBrushKernel(0.5, 0.5, x0, 0.5, x1, 0.5, radius, str, 'directional', 'walled', 'walled');
-      peakVel60 += vx;
+    const ref48 = measureSplit(48);
+    expect(ref48.momentumX).toBeGreaterThan(0.012);
+    expect(ref48.momentumX).toBeLessThan(0.02);
+    expect(ref48.peakVx).toBeGreaterThan(0.3);
+    expect(ref48.peakVx).toBeLessThan(1.0);
+
+    for (const segs of [1, 2, 4, 8, 16]) {
+      const m = measureSplit(segs);
+      expect(Math.abs(m.momentumX - ref48.momentumX) / ref48.momentumX).toBeLessThan(0.01);
+      expect(Math.abs(m.peakVx - ref48.peakVx) / ref48.peakVx).toBeLessThan(0.03);
     }
-    expect(peakVel60).toBeGreaterThan(0.3);
-    expect(peakVel60).toBeLessThan(1.5);
+
+    // Smallest UI slider brushRadius (0.01) must also maintain momentum & peak invariance across splits
+    const smallR = 0.01;
+    const measureSmallSplit = (segments: number) => {
+      const len = 0.08;
+      const seg = len / segments;
+      const pieces: Array<{ x0: number; y0: number; x1: number; y1: number; strength: number }> = [];
+      for (let i = 0; i < segments; i++) {
+        const sx0 = 0.46 + i * seg;
+        const sx1 = sx0 + seg;
+        for (const piece of vf.subdivideDirectionalBrushSegment(sx0, 0.5, sx1, 0.5, smallR)) {
+          pieces.push({
+            x0: piece.x0,
+            y0: piece.y0,
+            x1: piece.x1,
+            y1: piece.y1,
+            strength: vf.computeDirectionalBrushDragStrength(baseStrength, smallR, piece.length),
+          });
+        }
+      }
+      const nFine = 128;
+      let momentumX = 0;
+      let peakVx = 0;
+      const cellArea = 1 / (nFine * nFine);
+      for (let j = 54; j <= 74; j++) {
+        const py = (j + 0.5) / nFine;
+        for (let i = 50; i <= 78; i++) {
+          const px = (i + 0.5) / nFine;
+          let vx = 0;
+          for (const p of pieces) {
+            const [dvx] = evalVelocityBrushKernel(
+              px,
+              py,
+              p.x0,
+              p.y0,
+              p.x1,
+              p.y1,
+              smallR,
+              p.strength,
+              'directional',
+              'walled',
+              'walled',
+            );
+            vx += dvx;
+          }
+          momentumX += vx * cellArea;
+          if (vx > peakVx) peakVx = vx;
+        }
+      }
+      return { momentumX, peakVx };
+    };
+    const smallRef96 = measureSmallSplit(96);
+    expect(smallRef96.peakVx).toBeGreaterThan(0.5);
+    for (const segs of [1, 8, 32]) {
+      const m = measureSmallSplit(segs);
+      expect(Math.abs(m.momentumX - smallRef96.momentumX) / smallRef96.momentumX).toBeLessThan(0.01);
+      expect(Math.abs(m.peakVx - smallRef96.peakVx) / smallRef96.peakVx).toBeLessThan(0.03);
+    }
 
     // Huge single-step jump is capped cleanly; negligible jitter yields 0
     expect(vf.computeDirectionalBrushDragStrength(baseStrength, radius, 1e-6)).toBe(0);
     expect(vf.computeDirectionalBrushDragStrength(baseStrength, radius, 0.25)).toBeLessThanOrEqual(
       baseStrength * 0.6 + 1e-9,
     );
+    expect(vf.subdivideDirectionalBrushSegment(0.2, 0.5, 0.2 + 1e-6, 0.5, radius)).toEqual([]);
 
     // 2. Vortex / radial stamps: calm click, gentler drag/hold, and gated by spacing or interval
     const clickStr = vf.computeStampVelocityBrushStrength('click', baseStrength);

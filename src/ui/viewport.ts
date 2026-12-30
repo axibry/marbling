@@ -14,6 +14,7 @@ import {
   computeStampVelocityBrushStrength,
   flipVelocityBrushMode,
   shouldEmitVelocityStamp,
+  subdivideDirectionalBrushSegment,
 } from '../sim/velocityField';
 import {
   DEFAULT_AIRFOIL_ASPECT,
@@ -397,7 +398,6 @@ export class CanvasViewport {
   private velHoldRafId: number | null = null;
   private sumiInputMode: SumiInputMode = 'contact';
   private sumiAlternateClear = true;
-  private sumiNextIsClear = false;
   private sumiHoldTray: [number, number] = [0.5, 0.5];
   private sumiHoldPigment = 0;
   private sumiHoldIsClear = false;
@@ -623,18 +623,22 @@ export class CanvasViewport {
   setSumiAlternateClear(alternate: boolean): void {
     this.sumiAlternateClear = alternate;
     if (!alternate) {
-      this.sumiNextIsClear = false;
+      this.engine.setSumiNextIsClear(false);
     }
     this.syncCursorRing();
     this.emitSumiStateChange();
   }
 
   isSumiNextClear(): boolean {
-    return this.sumiInputMode === 'contact' && this.sumiAlternateClear && this.sumiNextIsClear;
+    return (
+      this.sumiInputMode === 'contact' &&
+      this.sumiAlternateClear &&
+      this.engine.getSumiNextIsClear()
+    );
   }
 
   resetSumiAlternation(): void {
-    this.sumiNextIsClear = false;
+    this.engine.setSumiNextIsClear(false);
     this.syncCursorRing();
     this.emitSumiStateChange();
   }
@@ -793,7 +797,7 @@ export class CanvasViewport {
           : (pig?.color ?? 'rgba(255, 255, 255, 0.85)');
         borderStyle = this.sumiHoldIsClear ? 'dashed' : 'solid';
       } else {
-        const nextClear = this.sumiAlternateClear && this.sumiNextIsClear;
+        const nextClear = this.sumiAlternateClear && this.engine.getSumiNextIsClear();
         const slot = this.engine.peekNextDropPigment();
         const pig = cfg.pigments[slot];
         const initPulse = computeSumiHoldPulse(cfg.dropRadius, 0, 0);
@@ -1005,6 +1009,19 @@ export class CanvasViewport {
     this.sumiHoldRafId = requestAnimationFrame(tick);
   }
 
+  private finalizeSumiContactHold(): void {
+    if (
+      this.isDrawing &&
+      this.strokeTool === 'suminagashi' &&
+      this.sumiInputMode === 'contact' &&
+      this.sumiAlternateClear &&
+      this.sumiHoldPulseIndex > 0
+    ) {
+      this.engine.setSumiNextIsClear(this.eraseMode ? false : !this.sumiHoldIsClear);
+      this.emitSumiStateChange();
+    }
+  }
+
   private cancelActiveStroke(): void {
     if (this.activePointerId !== null) {
       try {
@@ -1015,6 +1032,7 @@ export class CanvasViewport {
         // Ignore if capture was already lost
       }
     }
+    this.finalizeSumiContactHold();
     this.clearObstacleDragState();
     this.stopVelHoldLoop();
     this.stopSumiHoldLoop();
@@ -1197,14 +1215,15 @@ export class CanvasViewport {
         this.engine.enqueueInteractiveUndoCheckpoint(prevAutoPigmentCursor);
         this.enqueueOps(this.buildPointOps(tx, ty, this.strokeTool, this.eraseMode, cfg));
       } else if (this.strokeTool === 'suminagashi' && this.sumiInputMode === 'contact') {
-        const isClear = this.eraseMode || (this.sumiAlternateClear && this.sumiNextIsClear);
+        const prevSumiNextIsClear = this.engine.getSumiNextIsClear();
+        const isClear = this.eraseMode || (this.sumiAlternateClear && prevSumiNextIsClear);
         this.sumiHoldIsClear = isClear;
         this.sumiHoldPigment = isClear ? -1 : this.engine.consumeNextDropPigment();
         this.sumiHoldTray = [tx, ty];
         this.sumiHoldPulseIndex = 0;
         this.sumiHoldAccumArea = 0;
         this.sumiHoldLastPulseTime = performance.now();
-        this.engine.enqueueInteractiveUndoCheckpoint(prevAutoPigmentCursor);
+        this.engine.enqueueInteractiveUndoCheckpoint(prevAutoPigmentCursor, prevSumiNextIsClear);
         this.emitSumiHoldPulse(cfg);
         this.startSumiHoldLoop();
       } else if (this.strokeTool === 'velocity') {
@@ -1362,16 +1381,7 @@ export class CanvasViewport {
         }
       }
 
-      if (
-        commitComb &&
-        this.isDrawing &&
-        this.strokeTool === 'suminagashi' &&
-        this.sumiInputMode === 'contact' &&
-        this.sumiAlternateClear
-      ) {
-        this.sumiNextIsClear = this.eraseMode ? false : !this.sumiHoldIsClear;
-        this.emitSumiStateChange();
-      }
+      this.finalizeSumiContactHold();
 
       this.clearObstacleDragState();
       this.stopVelHoldLoop();
@@ -1510,23 +1520,32 @@ export class CanvasViewport {
         const mode = eraseMode ? flipVelocityBrushMode(cfg.velocityBrushMode) : cfg.velocityBrushMode;
         const segLen = Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0);
         if (mode === 'directional') {
-          const strength = computeDirectionalBrushDragStrength(
-            cfg.velocityFieldStrength,
+          const pieces = subdivideDirectionalBrushSegment(
+            seg.x0,
+            seg.y0,
+            seg.x1,
+            seg.y1,
             cfg.brushRadius,
-            segLen,
           );
-          if (strength <= 0) continue;
-          ops.push({
-            type: 'velocity-brush',
-            x0: seg.x0,
-            y0: seg.y0,
-            x1: seg.x1,
-            y1: seg.y1,
-            radius: cfg.brushRadius,
-            strength,
-            mode,
-            ...strokeMeta,
-          });
+          for (const piece of pieces) {
+            const strength = computeDirectionalBrushDragStrength(
+              cfg.velocityFieldStrength,
+              cfg.brushRadius,
+              piece.length,
+            );
+            if (strength <= 0) continue;
+            ops.push({
+              type: 'velocity-brush',
+              x0: piece.x0,
+              y0: piece.y0,
+              x1: piece.x1,
+              y1: piece.y1,
+              radius: cfg.brushRadius,
+              strength,
+              mode,
+              ...strokeMeta,
+            });
+          }
         } else {
           this.velDragAccumDist += segLen;
           const now = performance.now();

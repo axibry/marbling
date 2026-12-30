@@ -3,8 +3,10 @@ import {
   applyTimelineRowEdit,
   buildActivePlaybackRecipe,
   buildTimelineRows,
+  computeGroupedDropEffectiveRadius,
   computeLockedPrefixLength,
   deleteTimelineRange,
+  inferSumiNextIsClearFromOps,
   moveTimelineRow,
   normalizeScrubHeadIndex,
   toggleTimelineRange,
@@ -324,6 +326,30 @@ describe('Non-destructive operation timeline engine (Milestone 6)', () => {
     expect(sumiRows[3].opCount).toBe(2);
     const mutedSumi = toggleTimelineRange(sumiOps, new Set(), sumiRows[2].startIndex, sumiRows[2].endIndex);
     expect(mutedSumi).toEqual(new Set([2, 4]));
+
+    // Grouped Sumi drop row displays combined area-equivalent radius sqrt(sum(r^2)) and scales pulses proportionally
+    const expectedCombinedR = Math.hypot(0.024, 0.02);
+    expect(computeGroupedDropEffectiveRadius(sumiOps, 2, 4)).toBeCloseTo(expectedCombinedR, 6);
+    const radiusField = sumiRows[2].fields.find((f) => f.key === 'radius');
+    expect(Number(radiusField?.value)).toBeCloseTo(expectedCombinedR, 4);
+    expect(sumiRows[2].summary).toContain(`r=${Number(expectedCombinedR.toFixed(3))}`);
+
+    const editedSumi = applyTimelineRowEdit(sumiOps, 2, 4, 'radius', 0.065);
+    const d0 = editedSumi[2] as Extract<RecipeOp, { type: 'drop' }>;
+    const d1 = editedSumi[4] as Extract<RecipeOp, { type: 'drop' }>;
+    expect(d0.radius / d1.radius).toBeCloseTo(0.024 / 0.02, 5);
+    expect(computeGroupedDropEffectiveRadius(editedSumi, 2, 4)).toBeCloseTo(0.065, 5);
+    // Interleaved step op is untouched
+    expect(editedSumi[3]).toEqual({ type: 'step', count: 1, dt: 1 / 60 });
+
+    // inferSumiNextIsClearFromOps tracks the last active contact Sumi stroke across mutes, scrubs, and clear-ink
+    expect(inferSumiNextIsClearFromOps(sumiOps)).toBe(false); // last stroke (id 10) is clear -> next is ink
+    expect(inferSumiNextIsClearFromOps(sumiOps, new Set(), 4)).toBe(true); // scrubbed to ink stroke -> next is clear
+    expect(inferSumiNextIsClearFromOps(sumiOps, new Set([5, 6]))).toBe(true); // clear stroke muted -> next is clear
+    expect(inferSumiNextIsClearFromOps([...sumiOps.slice(0, 5), { type: 'clear-ink' }])).toBe(false);
+    expect(inferSumiNextIsClearFromOps([...sumiOps.slice(0, 5), { type: 'generate-stone', clearFirst: true }])).toBe(false);
+    expect(inferSumiNextIsClearFromOps([...sumiOps.slice(0, 5), { type: 'generate-stone' }])).toBe(false);
+    expect(inferSumiNextIsClearFromOps([...sumiOps.slice(0, 5), { type: 'generate-stone', clearFirst: false }])).toBe(true);
   });
 });
 

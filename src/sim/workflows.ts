@@ -159,6 +159,65 @@ export function sanitizeWorkflowOverrides(overrides?: Partial<SimConfig>): Parti
   return clean;
 }
 
+function pigmentsMatch(a: readonly SimConfig['pigments'][number][], b: readonly SimConfig['pigments'][number][]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].color !== b[i].color ||
+      a[i].opacity !== b[i].opacity ||
+      a[i].density !== b[i].density ||
+      a[i].surfactant !== b[i].surfactant ||
+      a[i].viscosity !== b[i].viscosity
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Computes the minimal setup overrides needed to reset an active workflow while preserving
+ * any user-modified palette, boundary, physics, or drop settings relative to the workflow's
+ * own defaults. Only keys owned by the workflow's base config patch are compared so unmodified
+ * defaults (e.g. `suminagashi-pond`'s fast analytic seed rings) stay clean.
+ */
+export function buildWorkflowResetOverrides(
+  name: WorkflowName,
+  seed: number,
+  config: SimConfig,
+): Partial<SimConfig> | undefined {
+  const baseOps = buildWorkflowRecipe(name, seed);
+  const first = baseOps[0];
+  if (!first || first.type !== 'config') return undefined;
+
+  const overrides: Partial<SimConfig> = {};
+  for (const [key, defaultVal] of Object.entries(first.patch)) {
+    if (
+      defaultVal === undefined ||
+      key === 'simRes' ||
+      key === 'inkRes' ||
+      key === 'preset' ||
+      key === 'seed'
+    ) {
+      continue;
+    }
+    const liveVal = (config as unknown as Record<string, unknown>)[key];
+    if (liveVal === undefined) continue;
+    if (key === 'pigments') {
+      if (
+        Array.isArray(liveVal) &&
+        Array.isArray(defaultVal) &&
+        !pigmentsMatch(liveVal, defaultVal)
+      ) {
+        overrides.pigments = clonePigments(liveVal);
+      }
+    } else if (liveVal !== defaultVal) {
+      (overrides as Record<string, unknown>)[key] = liveVal;
+    }
+  }
+  return Object.keys(overrides).length > 0 ? overrides : undefined;
+}
+
 /**
  * Builds the canonical, deterministic `RecipeOp[]` setup sequence for any of the curated
  * workflow presets. Intentionally preserves caller `simRes` and `inkRes`, while

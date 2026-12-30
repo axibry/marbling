@@ -1342,6 +1342,244 @@ describe('WebGPU Milestone 6: Creative tooling extensions suite', () => {
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  it('preserves workflow scenes on reset, scales grouped Sumi timeline radius without multiplying ink, restores Sumi alternation on undo, and resets drop settings on Swirl/Vortex Pair scene switch', async () => {
+    const { page, consoleErrors, pageErrors } = await harness.openPage(
+      '?simRes=64&inkRes=128&paused=1&seed=23',
+    );
+
+    // 1. Blank Bath reset() and resetMarbling() must stay empty (0 ink volume), remain 'blank-bath',
+    //    and preserve user-customized palette & dropRadius (never refilling with stone drops).
+    const blankReset = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.loadScene('blank-bath');
+      const m0 = await m.getMetrics();
+      await m.applyOp({ type: 'drop', x: 0.5, y: 0.5, radius: 0.08, pigment: 0, thickness: 0.7, mode: 'analytic' });
+      const mAfterDrop = await m.getMetrics();
+
+      await m.reset();
+      const mAfterReset = await m.getMetrics();
+      const sceneAfterReset = m.getActiveScene();
+      const logAfterReset = m.exportRecipe().map((o) => (o.type === 'workflow' ? `${o.type}:${o.name}` : o.type));
+
+      // Customize palette & dropRadius, add ink, then resetMarbling() -> must preserve custom settings & stay empty
+      await m.setConfig({ paperColor: '#efe7d8', dropRadius: 0.095 });
+      await m.applyOp({ type: 'drop', x: 0.5, y: 0.5, radius: 0.08, pigment: 1, thickness: 0.7, mode: 'analytic' });
+      await m.resetMarbling();
+      const mAfterMarbReset = await m.getMetrics();
+      const cfgAfterMarbReset = m.getConfig();
+      const sceneAfterMarbReset = m.getActiveScene();
+
+      // Undo restores the pre-reset drop cleanly
+      const undone = await m.undo();
+      const mAfterUndo = await m.getMetrics();
+
+      // Suminagashi Pond reset() also stays 'suminagashi-pond' and preserves custom paperColor
+      await m.loadScene('suminagashi-pond');
+      await m.setConfig({ paperColor: '#f8f4ec' });
+      await m.reset();
+      const sumiScene = m.getActiveScene();
+      const sumiPaper = m.getConfig().paperColor;
+      const sumiVol = (await m.getMetrics()).totalInkVolume;
+
+      return {
+        vol0: m0.totalInkVolume,
+        volDrop: mAfterDrop.totalInkVolume,
+        volReset: mAfterReset.totalInkVolume,
+        sceneAfterReset,
+        logAfterReset,
+        volMarbReset: mAfterMarbReset.totalInkVolume,
+        paperAfterMarbReset: cfgAfterMarbReset.paperColor,
+        dropRadiusAfterMarbReset: cfgAfterMarbReset.dropRadius,
+        sceneAfterMarbReset,
+        undone,
+        volAfterUndo: mAfterUndo.totalInkVolume,
+        sumiScene,
+        sumiPaper,
+        sumiVol,
+      };
+    });
+
+    expect(blankReset.vol0).toBeLessThan(1e-5);
+    expect(blankReset.volDrop).toBeGreaterThan(0.008);
+    expect(blankReset.volReset).toBeLessThan(1e-5);
+    expect(blankReset.sceneAfterReset).toBe('blank-bath');
+    expect(blankReset.logAfterReset).toEqual(['config', 'workflow:blank-bath']);
+    expect(blankReset.volMarbReset).toBeLessThan(1e-5);
+    expect(blankReset.paperAfterMarbReset).toBe('#efe7d8');
+    expect(blankReset.dropRadiusAfterMarbReset).toBeCloseTo(0.095, 5);
+    expect(blankReset.sceneAfterMarbReset).toBe('blank-bath');
+    expect(blankReset.undone).toBe(true);
+    expect(blankReset.volAfterUndo).toBeGreaterThan(0.008);
+    expect(blankReset.sumiScene).toBe('suminagashi-pond');
+    expect(blankReset.sumiPaper).toBe('#f8f4ec');
+    expect(blankReset.sumiVol).toBeGreaterThan(0.005);
+
+    // 2. Switching from Suminagashi Pond to Swirl / Vortex Pair via loadScene resets drop & comb settings
+    //    to defaults (keeping seed) and undoes cleanly back to Suminagashi Pond settings.
+    const sceneSwitch = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.loadScene('suminagashi-pond');
+      const before = m.getConfig();
+      await m.loadScene('swirl');
+      const swirlCfg = m.getConfig();
+      await m.undo();
+      const restored = m.getConfig();
+      await m.loadScene('vortex-pair');
+      const vpCfg = m.getConfig();
+      return { before, swirlCfg, restored, vpCfg };
+    });
+
+    expect(sceneSwitch.before.surfacePressure).toBeCloseTo(0.35, 4);
+    expect(sceneSwitch.swirlCfg.surfacePressure).toBeCloseTo(1.0, 4);
+    expect(sceneSwitch.swirlCfg.dropRadius).toBeCloseTo(0.065, 4);
+    expect(sceneSwitch.swirlCfg.dropThickness).toBeCloseTo(0.6, 4);
+    expect(sceneSwitch.swirlCfg.dropSurfactant).toBeCloseTo(1.0, 4);
+    expect(sceneSwitch.swirlCfg.suminagashiRings).toBe(5);
+    expect(sceneSwitch.swirlCfg.dropMode).toBe('physics');
+    expect(sceneSwitch.swirlCfg.combMode).toBe('analytic');
+    expect(sceneSwitch.swirlCfg.seed).toBe(sceneSwitch.before.seed);
+    expect(sceneSwitch.restored.surfacePressure).toBeCloseTo(0.35, 4);
+    expect(sceneSwitch.restored.dropSurfactant).toBeCloseTo(1.35, 4);
+    expect(sceneSwitch.vpCfg.surfacePressure).toBeCloseTo(1.0, 4);
+    expect(sceneSwitch.vpCfg.dropRadius).toBeCloseTo(0.065, 4);
+
+    // 3. Editing Radius on a grouped held Sumi row shows combined sqrt(sum(r^2)) and scales pulses
+    //    proportionally instead of multiplying ink volume by pulse count.
+    const sumiEdit = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.loadScene('blank-bath');
+      await m.setConfig({ dropMode: 'analytic', dropThickness: 0.65, surfacePressure: 0 });
+      const pulses = [0.026, 0.022, 0.022, 0.022, 0.022];
+      for (const r of pulses) {
+        await m.applyOp({
+          type: 'drop',
+          x: 0.5,
+          y: 0.5,
+          radius: r,
+          pigment: 0,
+          thickness: 0.65,
+          mode: 'analytic',
+          strokeId: 77,
+        });
+      }
+      const volBefore = (await m.getMetrics()).totalInkVolume;
+      const tlBefore = m.getTimeline();
+      const rowBefore = tlBefore.rows.find((r) => r.type === 'drop')!;
+      const shownRadiusBefore = Number(rowBefore.fields.find((f) => f.key === 'radius')?.value);
+
+      await m.editTimelineOp(rowBefore.startIndex, rowBefore.endIndex, 'radius', 0.065);
+      const volAfter = (await m.getMetrics()).totalInkVolume;
+      const tlAfter = m.getTimeline();
+      const rowAfter = tlAfter.rows.find((r) => r.type === 'drop')!;
+      const shownRadiusAfter = Number(rowAfter.fields.find((f) => f.key === 'radius')?.value);
+      return { volBefore, volAfter, shownRadiusBefore, shownRadiusAfter };
+    });
+
+    const expectedBeforeR = Math.hypot(0.026, 0.022, 0.022, 0.022, 0.022);
+    const expectedVolAfter = Math.PI * 0.065 * 0.065 * 0.65; // ~0.00863 (NOT 5x = 0.0432!)
+    expect(sumiEdit.shownRadiusBefore).toBeCloseTo(expectedBeforeR, 3);
+    expect(sumiEdit.shownRadiusAfter).toBeCloseTo(0.065, 3);
+    expect(sumiEdit.volAfter).toBeGreaterThan(expectedVolAfter * 0.8);
+    expect(sumiEdit.volAfter).toBeLessThan(expectedVolAfter * 1.25);
+
+    // 4. Undo restores Suminagashi contact ink/clear alternation so redoing an undone ink ring
+    //    deposits ink again instead of clear surfactant.
+    await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.loadScene('blank-bath');
+      await m.setConfig({ dropMode: 'analytic' });
+    });
+    await page.click('[data-tool-id="suminagashi"]');
+    const readNextTouch = () =>
+      page.evaluate(() => {
+        const rows = Array.from(document.querySelectorAll('#pane-host .tp-lblv'));
+        const row = rows.find((r) => r.querySelector('.tp-lblv_l')?.textContent?.trim() === 'Next Touch');
+        const input = row?.querySelector('input, textarea') as HTMLInputElement | HTMLTextAreaElement | null;
+        return (input?.value ?? row?.querySelector('.tp-lblv_v')?.textContent ?? '').trim();
+      });
+
+    expect(await readNextTouch()).toBe('Ink (Solid)');
+    const box = await page.locator('#marbling-canvas').boundingBox();
+    expect(box).not.toBeNull();
+    const cx = box!.x + box!.width * 0.5;
+    const cy = box!.y + box!.height * 0.5;
+
+    // First touch deposits Ink and flips Next Touch -> Clear (Dashed)
+    await page.mouse.move(cx, cy);
+    await page.mouse.down({ button: 'left' });
+    await page.waitForFunction(() => window.__marbling!.getTimeline().ops.some((o) => o.type === 'drop'));
+    await page.mouse.up({ button: 'left' });
+    await page.waitForFunction(() => {
+      const rows = Array.from(document.querySelectorAll('#pane-host .tp-lblv'));
+      const row = rows.find((r) => r.querySelector('.tp-lblv_l')?.textContent?.trim() === 'Next Touch');
+      const input = row?.querySelector('input, textarea') as HTMLInputElement | HTMLTextAreaElement | null;
+      return (input?.value ?? row?.querySelector('.tp-lblv_v')?.textContent ?? '').trim() === 'Clear (Dashed)';
+    });
+    const volAfterFirstTouch = (await page.evaluate(() => window.__marbling!.getMetrics())).totalInkVolume;
+    expect(volAfterFirstTouch).toBeGreaterThan(0.0005);
+
+    // Undo removes the ring AND restores Next Touch -> Ink (Solid)
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !window.__marbling!.getTimeline().ops.some((o) => o.type === 'drop'));
+    await page.waitForFunction(() => {
+      const rows = Array.from(document.querySelectorAll('#pane-host .tp-lblv'));
+      const row = rows.find((r) => r.querySelector('.tp-lblv_l')?.textContent?.trim() === 'Next Touch');
+      const input = row?.querySelector('input, textarea') as HTMLInputElement | HTMLTextAreaElement | null;
+      return (input?.value ?? row?.querySelector('.tp-lblv_v')?.textContent ?? '').trim() === 'Ink (Solid)';
+    });
+
+    // Redoing the touch deposits an INK ring (pigment >= 0), not clear surfactant (pigment -1)
+    await page.mouse.move(cx, cy);
+    await page.mouse.down({ button: 'left' });
+    await page.waitForFunction(() => window.__marbling!.getTimeline().ops.some((o) => o.type === 'drop'));
+    await page.mouse.up({ button: 'left' });
+    const redoCheck = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      const dropOps = m.getTimeline().ops.filter((o) => o.type === 'drop');
+      const metrics = await m.getMetrics();
+      return {
+        pigments: dropOps.map((o) => o.pigment),
+        totalInkVolume: metrics.totalInkVolume,
+      };
+    });
+    expect(redoCheck.pigments.length).toBeGreaterThan(0);
+    expect(redoCheck.pigments.every((p) => p === 0)).toBe(true);
+    expect(redoCheck.totalInkVolume).toBeGreaterThan(0.0005);
+
+    // Explicit snapshot verification (not just log fallback): after Ink touch 1 (Next Touch = Clear),
+    // toggle Alternate Clear off and back on (resets Next Touch -> Ink), deposit Ink touch 2, then
+    // Undo -> must restore Ink (Solid) from the snapshot, NOT Clear (Dashed) from touch 1 in the log.
+    const altCheckbox = page
+      .locator('#pane-host .tp-lblv', { hasText: 'Alt. Clear' })
+      .locator('label.tp-ckbv_l');
+    await altCheckbox.click(); // off -> resets Next Touch to Ink
+    await altCheckbox.click(); // back on -> stays Ink (Solid)
+    expect(await readNextTouch()).toBe('Ink (Solid)');
+
+    await page.mouse.move(cx + 12, cy);
+    await page.mouse.down({ button: 'left' });
+    await page.waitForFunction(
+      () => window.__marbling!.getTimeline().rows.filter((r) => r.type === 'drop').length >= 2,
+    );
+    await page.mouse.up({ button: 'left' });
+    await page.waitForFunction(() => {
+      const rows = Array.from(document.querySelectorAll('#pane-host .tp-lblv'));
+      const row = rows.find((r) => r.querySelector('.tp-lblv_l')?.textContent?.trim() === 'Next Touch');
+      const input = row?.querySelector('input, textarea') as HTMLInputElement | HTMLTextAreaElement | null;
+      return (input?.value ?? row?.querySelector('.tp-lblv_v')?.textContent ?? '').trim() === 'Clear (Dashed)';
+    });
+
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(
+      () => window.__marbling!.getTimeline().rows.filter((r) => r.type === 'drop').length === 1,
+    );
+    expect(await readNextTouch()).toBe('Ink (Solid)');
+
+    expect(await page.evaluate(() => window.__marbling!.getErrors().length)).toBe(0);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });
 
 

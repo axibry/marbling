@@ -101,6 +101,7 @@ export interface UndoMetadata {
   simTime: number;
   recipeOps: RecipeOp[];
   autoPigmentCursor: number;
+  sumiNextIsClear?: boolean;
   paletteSeedCounter: number;
   stoneSeedCounter: number;
   curlNoiseSeedCounter: number;
@@ -290,6 +291,7 @@ function cloneUndoMetadata(meta: UndoMetadata): UndoMetadata {
     simTime: meta.simTime,
     recipeOps: meta.recipeOps.map((op) => structuredClone(op)),
     autoPigmentCursor: meta.autoPigmentCursor,
+    ...(meta.sumiNextIsClear !== undefined ? { sumiNextIsClear: meta.sumiNextIsClear } : {}),
     paletteSeedCounter: meta.paletteSeedCounter,
     stoneSeedCounter: meta.stoneSeedCounter,
     curlNoiseSeedCounter: meta.curlNoiseSeedCounter,

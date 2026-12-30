@@ -134,7 +134,60 @@ function fmt(n: number | undefined, digits = 2): string {
   return Number(n.toFixed(digits)).toString();
 }
 
-function describeOp(op: RecipeOp, opCount: number): { label: string; summary: string } {
+/**
+ * Computes the area-equivalent combined radius `sqrt(sum(r_i^2))` for a grouped concentric `drop`
+ * stroke (e.g. a press-and-hold Suminagashi ring) across `[startIndex, endIndex]`.
+ */
+export function computeGroupedDropEffectiveRadius(
+  ops: readonly RecipeOp[],
+  startIndex: number,
+  endIndex: number,
+): number {
+  let r2Sum = 0;
+  for (let i = startIndex; i <= endIndex; i++) {
+    const op = ops[i];
+    if (op && op.type === 'drop' && Number.isFinite(op.radius) && op.radius > 0) {
+      r2Sum += op.radius * op.radius;
+    }
+  }
+  return Math.sqrt(r2Sum);
+}
+
+/**
+ * Derives whether the next contact Suminagashi touch should deposit clear surfactant (`true`)
+ * or ink (`false`) from the most recent active contact-hold drop stroke in the recipe log.
+ */
+export function inferSumiNextIsClearFromOps(
+  ops: readonly RecipeOp[],
+  disabledIndices: ReadonlySet<number> = new Set(),
+  headIndex: number | null = null,
+): boolean {
+  if (ops.length === 0) return false;
+  const limit =
+    headIndex !== null ? Math.min(ops.length - 1, Math.floor(headIndex)) : ops.length - 1;
+  for (let i = limit; i >= 0; i--) {
+    if (disabledIndices.has(i)) continue;
+    const op = ops[i];
+    if (
+      op.type === 'clear-ink' ||
+      op.type === 'preset' ||
+      op.type === 'workflow' ||
+      (op.type === 'generate-stone' && op.clearFirst !== false)
+    ) {
+      return false;
+    }
+    if (op.type === 'drop' && op.strokeId !== undefined) {
+      return op.pigment >= 0;
+    }
+  }
+  return false;
+}
+
+function describeOp(
+  op: RecipeOp,
+  opCount: number,
+  groupedDropRadius?: number,
+): { label: string; summary: string } {
   const segTag = opCount > 1 ? ` ×${opCount}` : '';
   switch (op.type) {
     case 'config': {
@@ -148,14 +201,16 @@ function describeOp(op: RecipeOp, opCount: number): { label: string; summary: st
       return { label: 'Preset', summary: op.name };
     case 'workflow':
       return { label: 'Workflow', summary: `${op.name}${op.seed !== undefined ? ` #${op.seed}` : ''}` };
-    case 'drop':
+    case 'drop': {
+      const rDisplay = groupedDropRadius !== undefined ? groupedDropRadius : op.radius;
       return {
         label:
           op.pigment < 0
             ? `${opCount > 1 ? 'Sumi Clear' : 'Clear Drop'}${segTag}`
             : `${opCount > 1 ? `Sumi P${op.pigment + 1}` : `Drop P${op.pigment + 1}`}${segTag}`,
-        summary: `(${fmt(op.x)}, ${fmt(op.y)}) r=${fmt(op.radius, 3)}`,
+        summary: `(${fmt(op.x)}, ${fmt(op.y)}) r=${fmt(rDisplay, 3)}`,
       };
+    }
     case 'suminagashi':
       return {
         label: 'Suminagashi',
@@ -257,18 +312,27 @@ function cloneRepresentativeOp(op: RecipeOp, stripVectors: boolean): RecipeOp {
   return structuredClone(op);
 }
 
-function buildFieldSchemas(op: RecipeOp, opCount = 1): TimelineFieldSchema[] {
+function buildFieldSchemas(
+  op: RecipeOp,
+  opCount = 1,
+  groupedDropRadius?: number,
+): TimelineFieldSchema[] {
   switch (op.type) {
-    case 'drop':
+    case 'drop': {
+      const displayRadius =
+        groupedDropRadius !== undefined ? Number(groupedDropRadius.toFixed(4)) : op.radius;
+      const maxRadius =
+        groupedDropRadius !== undefined ? Math.max(0.4, displayRadius) : 0.4;
       return [
         { key: 'x', label: 'X', type: 'number', min: 0, max: 1, step: 0.01, value: op.x },
         { key: 'y', label: 'Y', type: 'number', min: 0, max: 1, step: 0.01, value: op.y },
-        { key: 'radius', label: 'Radius', type: 'number', min: 0.005, max: 0.4, step: 0.005, value: op.radius },
+        { key: 'radius', label: 'Radius', type: 'number', min: 0.005, max: maxRadius, step: 0.005, value: displayRadius },
         { key: 'pigment', label: 'Pigment', type: 'select', options: PIGMENT_OPTIONS, value: op.pigment },
         { key: 'thickness', label: 'Thickness', type: 'number', min: 0, max: 4, step: 0.05, value: op.thickness ?? 0.6 },
         { key: 'surfactant', label: 'Ox-gall', type: 'number', min: 0, max: 3, step: 0.05, value: op.surfactant ?? 1.0 },
         { key: 'mode', label: 'Mode', type: 'select', options: DROP_MODE_OPTIONS, value: op.mode ?? 'physics' },
       ];
+    }
     case 'suminagashi':
       return [
         { key: 'x', label: 'X', type: 'number', min: 0, max: 1, step: 0.01, value: op.x },
@@ -422,8 +486,12 @@ export function buildTimelineRows(
       }
     }
     const active = headIndex === null || endIndex <= headIndex;
-    const fields = buildFieldSchemas(representative, opCount);
-    const { label, summary } = describeOp(representative, opCount);
+    const groupedDropRadius =
+      op.type === 'drop' && opCount > 1
+        ? computeGroupedDropEffectiveRadius(ops, startIndex, endIndex)
+        : undefined;
+    const fields = buildFieldSchemas(representative, opCount, groupedDropRadius);
+    const { label, summary } = describeOp(representative, opCount, groupedDropRadius);
 
     rows.push({
       id: `row-${startIndex}-${endIndex}-${op.type}`,
@@ -483,7 +551,13 @@ export function applyTimelineRowEdit(
       opCount++;
     }
   }
-  const schema = buildFieldSchemas(next[endIndex], opCount).find((f) => f.key === fieldKey);
+  const groupedDropRadius =
+    anchorOp.type === 'drop' && opCount > 1
+      ? computeGroupedDropEffectiveRadius(next, startIndex, endIndex)
+      : undefined;
+  const schema = buildFieldSchemas(next[endIndex], opCount, groupedDropRadius).find(
+    (f) => f.key === fieldKey,
+  );
   if (schema?.type === 'number') {
     const num = asFiniteNumber(value, fieldKey);
     if (schema.min !== undefined && num < schema.min) {
@@ -493,6 +567,12 @@ export function applyTimelineRowEdit(
       throw new Error(`${fieldKey} must be at most ${schema.max} (got ${num}).`);
     }
   }
+  const groupedDropRadiusScale =
+    groupedDropRadius !== undefined && fieldKey === 'radius'
+      ? groupedDropRadius > 1e-8
+        ? asFiniteNumber(value, fieldKey) / groupedDropRadius
+        : 0
+      : undefined;
 
   for (let i = startIndex; i <= endIndex; i++) {
     const op = next[i];
@@ -503,7 +583,18 @@ export function applyTimelineRowEdit(
         else if (fieldKey === 'pigment') op.pigment = Math.round(asFiniteNumber(value, fieldKey));
         else if (fieldKey === 'x') op.x = asFiniteNumber(value, fieldKey);
         else if (fieldKey === 'y') op.y = asFiniteNumber(value, fieldKey);
-        else if (fieldKey === 'radius') op.radius = asFiniteNumber(value, fieldKey);
+        else if (fieldKey === 'radius') {
+          if (groupedDropRadiusScale !== undefined) {
+            const targetR = asFiniteNumber(value, fieldKey);
+            const scaled =
+              groupedDropRadiusScale > 0
+                ? op.radius * groupedDropRadiusScale
+                : targetR / Math.sqrt(Math.max(1, opCount));
+            op.radius = Math.max(1e-4, Math.min(0.45, scaled));
+          } else {
+            op.radius = asFiniteNumber(value, fieldKey);
+          }
+        }
         else if (fieldKey === 'thickness') op.thickness = asFiniteNumber(value, fieldKey);
         else if (fieldKey === 'surfactant') op.surfactant = asFiniteNumber(value, fieldKey);
         else throw new Error(`Unknown drop timeline field "${fieldKey}".`);
