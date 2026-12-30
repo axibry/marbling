@@ -21,6 +21,10 @@ const STROKE_META_BYTES = STROKE_META_FLOATS * 4;
 
 /** Maximum consecutive analytic comb passes composed in continuous float32 before baking into dyeInit. */
 export const MAX_COMB_CHAIN_PASSES = 12;
+/** Maximum consecutive finite RK2 comb passes in one chain (bounds interactive O(k) per-stroke trace cost). */
+export const MAX_FINITE_COMB_CHAIN_PASSES = 4;
+/** Maximum total finite RK2 strokes accumulated across multiple passes in one chain. */
+export const MAX_FINITE_COMB_CHAIN_STROKES = 32;
 /** Maximum total simultaneous strokes accumulated across one deferred analytic comb chain. */
 export const MAX_COMB_CHAIN_STROKES = 96;
 /** Maximum total polyline vertices accumulated across one deferred analytic comb chain. */
@@ -28,22 +32,24 @@ export const MAX_COMB_CHAIN_POINTS = 1024;
 
 /**
  * Chooses vertical row-band height for `apply_comb_chain_pass` so high-resolution (1024²/2048²)
- * dispatches (including both finite multi-tine and infinite periodic passes) never trigger a GPU TDR timeout.
+ * dispatches (including multi-pass finite RK2 chains and infinite periodic passes) never trigger
+ * a GPU TDR timeout.
  */
 export function computeCombBandRows(
   inkRes: number,
   totalFiniteStrokes: number,
   totalInfStrokes: number,
+  finitePassCount = totalFiniteStrokes > 0 ? 1 : 0,
 ): number {
   if (inkRes >= 2048) {
-    return totalFiniteStrokes >= 4 || totalInfStrokes >= 16 ? 128 : 256;
+    return totalFiniteStrokes >= 4 || finitePassCount >= 2 || totalInfStrokes >= 16 ? 128 : 256;
   }
   if (inkRes >= 1024) {
-    if (totalFiniteStrokes >= 24) return 128;
-    if (totalFiniteStrokes >= 4 || totalInfStrokes >= 24) return 256;
+    if (totalFiniteStrokes >= 16 || (finitePassCount >= 3 && totalFiniteStrokes >= 6)) return 128;
+    if (totalFiniteStrokes >= 3 || finitePassCount >= 2 || totalInfStrokes >= 24) return 256;
     return inkRes;
   }
-  if (inkRes >= 512 && totalFiniteStrokes >= 32) {
+  if (inkRes >= 512 && (totalFiniteStrokes >= 24 || (finitePassCount >= 3 && totalFiniteStrokes >= 12))) {
     return 256;
   }
   return inkRes;
@@ -70,6 +76,32 @@ interface PendingCombPass {
   bcX: number;
   bcY: number;
   pointCount: number;
+}
+
+/** Opaque deep-cloned snapshot of a deferred analytic comb chain for lossless undo/rollback restoration. */
+export type CombChainSnapshot = readonly PendingCombPass[];
+
+export function cloneCombChain(chain: readonly PendingCombPass[]): PendingCombPass[] {
+  return chain.map((entry) => ({
+    kind: entry.kind,
+    axis: entry.axis,
+    bcX: entry.bcX,
+    bcY: entry.bcY,
+    pointCount: entry.pointCount,
+    strokes: entry.strokes.map((s) => ({
+      points: s.points.map(([x, y]) => [x, y] as [number, number]),
+      cumLen: [...s.cumLen],
+      totalLen: s.totalLen,
+      radius: s.radius,
+      rMax: s.rMax,
+      speed: s.speed,
+      infinite: s.infinite,
+      minX: s.minX,
+      maxX: s.maxX,
+      minY: s.minY,
+      maxY: s.maxY,
+    })),
+  }));
 }
 
 function prepareGpuStrokes(pass: CombPass, maxSegLen = Infinity): PreparedGpuStroke[] {
@@ -219,6 +251,27 @@ export class CombSystem {
 
   getChainDepth(): number {
     return this.pendingChain.length;
+  }
+
+  /** Returns a deep-cloned snapshot of the active deferred comb chain, or `null` when empty. */
+  snapshotChain(): CombChainSnapshot | null {
+    return this.pendingChain.length > 0 ? cloneCombChain(this.pendingChain) : null;
+  }
+
+  /**
+   * Restores a previously snapshotted deferred comb chain over an already-restored `flowMap.dyeInit`
+   * and re-dispatches it into `flowMap.dye.read` using the chain's original boundary modes.
+   */
+  async restoreAndDispatchChain(
+    chain: CombChainSnapshot,
+    grid: MacGrid,
+    flowMap: FlowMapSystem,
+    cfg: SimConfig,
+  ): Promise<void> {
+    if (chain.length === 0) return;
+    this.pendingChain = cloneCombChain(chain);
+    flowMap.resumeDeferredInk(() => this.clearChain());
+    await this.dispatchPendingChain(grid, flowMap, cfg, chain[0].bcX, chain[0].bcY);
   }
 
   private deferDestroy(buf: StorageBuffer): void {
@@ -402,10 +455,15 @@ export class CombSystem {
     }
 
     let finiteStrokes = 0;
+    let finitePasses = 0;
     let infStrokes = 0;
     for (const e of this.pendingChain) {
-      if (e.kind === 1) infStrokes += e.strokes.length;
-      else finiteStrokes += e.strokes.length;
+      if (e.kind === 1) {
+        infStrokes += e.strokes.length;
+      } else {
+        finiteStrokes += e.strokes.length;
+        finitePasses++;
+      }
     }
     // Upload chain buffers BEFORE building bindings so any capacity resize binds the newly allocated buffers.
     this.uploadCombChain();
@@ -441,7 +499,7 @@ export class CombSystem {
         ];
 
     const m = flowMap.inkRes;
-    const bandRows = computeCombBandRows(m, finiteStrokes, infStrokes);
+    const bandRows = computeCombBandRows(m, finiteStrokes, infStrokes, finitePasses);
 
     this.combU32[0] = m;
     this.combU32[1] = grid.n;
@@ -496,7 +554,7 @@ export class CombSystem {
    * Pure infinite-line chains route to the lightweight `apply_comb_infinite_chain_pass` fast path;
    * general or mixed chains use `apply_comb_chain_pass`. Multi-pass analytic patterns evaluate once
    * per chain segment rather than re-rasterizing intermediate passes. Automatically rebases
-   * `dye.read -> dyeInit` when chain caps or boundary modes change, and commits transparently
+   * `dye.read -> dyeInit` when chain cost caps or boundary modes change, and commits transparently
    * whenever any non-comb ink mutation or fluid step runs.
    */
   async submitAnalyticCombPasses(
@@ -532,18 +590,29 @@ export class CombSystem {
       };
 
       let curStrokes = 0;
+      let curFinitePasses = 0;
+      let curFiniteStrokes = 0;
       let curPoints = 0;
       for (const e of this.pendingChain) {
         curStrokes += e.strokes.length;
         curPoints += e.pointCount;
+        if (e.kind === 0) {
+          curFinitePasses++;
+          curFiniteStrokes += e.strokes.length;
+        }
       }
       const prev = this.pendingChain.length > 0 ? this.pendingChain[this.pendingChain.length - 1] : null;
       const bcMismatch = prev !== null && (prev.bcX !== bcXInt || prev.bcY !== bcYInt);
+      const finiteCapExceeded =
+        entry.kind === 0 &&
+        (curFinitePasses + 1 > MAX_FINITE_COMB_CHAIN_PASSES ||
+          curFiniteStrokes + strokes.length > MAX_FINITE_COMB_CHAIN_STROKES);
       const capExceeded =
         this.pendingChain.length > 0 &&
         (this.pendingChain.length + 1 > MAX_COMB_CHAIN_PASSES ||
           curStrokes + strokes.length > MAX_COMB_CHAIN_STROKES ||
-          curPoints + newPoints > MAX_COMB_CHAIN_POINTS);
+          curPoints + newPoints > MAX_COMB_CHAIN_POINTS ||
+          finiteCapExceeded);
       const forceRebase = bcMismatch || capExceeded;
 
       if (forceRebase) {

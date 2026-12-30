@@ -652,6 +652,72 @@ describe('UndoHistory GPU snapshot stack (Milestone 4)', () => {
     expect(p1?.meta.sumiNextIsClear).toBe(false);
     p1?.release(true);
   });
+
+  it('deep-clones deferred combChain and preserves velDecayUpperBound across pushSnapshot and popAndRestore', () => {
+    const env = createFakeGpuAndState(8, 16);
+    const history = new UndoHistory(
+      env.gpu as unknown as ConstructorParameters<typeof UndoHistory>[0],
+      8,
+      16,
+      env.bufferFactory as unknown as ConstructorParameters<typeof UndoHistory>[3],
+    );
+    const chain = [
+      {
+        kind: 0 as const,
+        axis: 0 as const,
+        bcX: 1,
+        bcY: 1,
+        pointCount: 2,
+        strokes: [
+          {
+            points: [
+              [0.15, 0.5] as [number, number],
+              [0.85, 0.5] as [number, number],
+            ],
+            cumLen: [0, 0.7],
+            totalLen: 0.7,
+            radius: 0.014,
+            rMax: 0.14,
+            speed: 1.0,
+            infinite: false,
+            minX: 0.15,
+            maxX: 0.85,
+            minY: 0.5,
+            maxY: 0.5,
+          },
+        ],
+      },
+    ];
+    history.pushSnapshot(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+      {
+        ...makeMeta(4, '#225588', 'walled'),
+        velocityIdenticallyZero: false,
+        velDecayUpperBound: 1.25,
+        combChain: chain,
+      },
+    );
+    // Mutate caller chain after push to verify snapshot isolation
+    chain[0].strokes[0].points[0][0] = 0.99;
+
+    const peeked = history.peekTopMeta();
+    expect(peeked?.combChain).toHaveLength(1);
+    expect(peeked?.combChain?.[0].strokes[0].points[0][0]).toBe(0.15);
+
+    const popped = history.popAndRestore(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+    );
+    expect(popped?.meta.velDecayUpperBound).toBe(1.25);
+    expect(popped?.meta.combChain).toHaveLength(1);
+    expect(popped?.meta.combChain?.[0].strokes[0].points[0][0]).toBe(0.15);
+    popped?.release(true);
+  });
 });
 
 describe('parseRecipeJson — JSON recipe import validation', () => {

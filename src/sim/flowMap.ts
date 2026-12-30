@@ -499,6 +499,20 @@ export class FlowMapSystem {
     this.onDeferredInkClear = onClear;
   }
 
+  /** Mirrors `dyeInit -> dyeBase` after restoring a deferred comb chain's pre-chain base ink. */
+  syncDyeBaseFromInit(encoder: GPUCommandEncoder): void {
+    this._dyeBase.copyFrom(encoder, this._dyeInit);
+  }
+
+  /**
+   * Marks deferred comb ownership active over an already-restored `dyeInit` without overwriting
+   * `dyeInit` from `dye.read` (used when restoring a snapshotted comb chain on undo or rollback).
+   */
+  resumeDeferredInk(onClear: () => void): void {
+    this.deferredInkActive = true;
+    this.onDeferredInkClear = onClear;
+  }
+
   /**
    * Commits the live deferred comb output (`dye.read`) into `dyeInit`/`dyeBase` and clears the
    * deferred comb chain before any non-comb ink write or fluid advection step runs.

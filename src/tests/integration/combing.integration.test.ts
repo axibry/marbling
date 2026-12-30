@@ -1658,7 +1658,7 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
     expect(res.infConn.smallIslands).toBe(0);
   });
 
-  it('prevents cumulative blur and Taylor-dispersion reach growth across 10 back-and-forth analytic comb passes', async () => {
+  it('prevents cumulative blur in still/quiesced baths and bounds moving-bath softening across 10 back-and-forth analytic comb passes', async () => {
     const res = await page.evaluate(async () => {
       const m = window.__marbling!;
       const measureDrop = (thick: number[], inkRes: number, dropX: number, dropY: number) => {
@@ -1676,7 +1676,16 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
         }
         return { partlyInked, reach };
       };
+      const maxAbsDiff = (a: number[], b: number[]) => {
+        let d = 0;
+        for (let i = 0; i < a.length; i++) d = Math.max(d, Math.abs(a[i] - b[i]));
+        return d;
+      };
 
+      const fwd: CombPass = { strokes: [{ points: [[0.1, 0.5], [0.9, 0.5]], radius: 0.03 }] };
+      const rev: CombPass = { strokes: [{ points: [[0.9, 0.5], [0.1, 0.5]], radius: 0.03 }] };
+
+      // 1. Still bath (10 alternating passes, exercising 4-pass finite chain rebasing cleanly)
       await m.runRecipe([
         {
           type: 'config',
@@ -1688,6 +1697,7 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
             surfacePressure: 0,
             dropMode: 'analytic',
             combMode: 'analytic',
+            advectionMode: 'lfm',
           },
         },
         { type: 'preset', name: 'stone', keepBoundaries: true },
@@ -1698,8 +1708,6 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
       const baseThick = await m.readField('thickness');
       const before = measureDrop(baseThick, 256, 0.35, 0.5);
 
-      const fwd: CombPass = { strokes: [{ points: [[0.1, 0.5], [0.9, 0.5]], radius: 0.03 }] };
-      const rev: CombPass = { strokes: [{ points: [[0.9, 0.5], [0.1, 0.5]], radius: 0.03 }] };
       for (let pair = 0; pair < 5; pair++) {
         await m.applyCombPass(fwd, 'analytic');
         await m.applyCombPass(rev, 'analytic');
@@ -1712,12 +1720,74 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
       for (let i = 0; i < afterThick.length; i++) {
         absDiffSum += Math.abs(afterThick[i] - baseThick[i]);
       }
+
+      // 2. Actively moving bath (tiny corner stir + 1 fluid step after each of 10 combs)
+      await m.runRecipe([
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'drop', x: 0.35, y: 0.5, radius: 0.065, pigment: 0, thickness: 0.7, mode: 'analytic' },
+      ]);
+      await m.applyOp({ type: 'stir', x0: 0.9, y0: 0.9, x1: 0.93, y1: 0.9, radius: 0.04, strength: 0.05 });
+      for (let pair = 0; pair < 5; pair++) {
+        await m.applyCombPass(fwd, 'analytic');
+        await m.step(1);
+        await m.applyCombPass(rev, 'analytic');
+        await m.step(1);
+      }
+      const movingMetrics = await m.getMetrics();
+      const movingAfter = measureDrop(await m.readField('thickness'), 256, 0.35, 0.5);
+
+      // 3. Damping quiescence recovery: after a stir damps out (< 1e-5 bound), still-bath chaining resumes
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 128,
+            bcX: 'walled',
+            bcY: 'walled',
+            damping: 60.0,
+            buoyancy: 0,
+            shearJetStrength: 0,
+            inkDiffusion: 0,
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'drop', x: 0.35, y: 0.5, radius: 0.065, pigment: 0, thickness: 0.7, mode: 'analytic' },
+      ]);
+      const quiescedBefore = measureDrop(await m.readField('thickness'), 128, 0.35, 0.5);
+      await m.applyOp({ type: 'stir', x0: 0.9, y0: 0.9, x1: 0.93, y1: 0.9, radius: 0.04, strength: 0.05 });
+      await m.step(12); // 0.2 sim-s * damping 60.0 => 0.4 * exp(-12) ≈ 2.4e-6 < 1e-5 -> snaps to exact zero
+      const quiescedSpeed = (await m.getMetrics()).maxSpeed;
+      const quiescedBase = await m.readField('thickness');
+      await m.applyCombPass(fwd, 'analytic');
+      await m.step(3);
+      await m.applyCombPass(rev, 'analytic');
+      const quiescedAfterThick = await m.readField('thickness');
+      const quiescedAfter = measureDrop(quiescedAfterThick, 128, 0.35, 0.5);
+      let quiescedDiffSum = 0;
+      for (let i = 0; i < quiescedAfterThick.length; i++) {
+        quiescedDiffSum += Math.abs(quiescedAfterThick[i] - quiescedBase[i]);
+      }
+      const quiescedRecipe = JSON.stringify(m.exportRecipe());
+      await m.importRecipeJson(quiescedRecipe);
+      const quiescedReplayDiff = maxAbsDiff(quiescedAfterThick, await m.readField('thickness'));
+
       return {
         before,
         after,
         meanAbsDiff: absDiffSum / (256 * 256),
         relVolErr: Math.abs(afterMetrics.totalInkVolume - baseVol) / Math.max(baseVol, 1e-6),
         nanCount: afterMetrics.nanCount,
+        movingAfter,
+        movingRelVolErr: Math.abs(movingMetrics.totalInkVolume - baseVol) / Math.max(baseVol, 1e-6),
+        movingNanCount: movingMetrics.nanCount,
+        quiescedBefore,
+        quiescedSpeed,
+        quiescedAfter,
+        quiescedMeanDiff: quiescedDiffSum / (128 * 128),
+        quiescedReplayDiff,
         gpuErrors: m.getErrors().length,
       };
     });
@@ -1731,6 +1801,15 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
     expect(res.after.partlyInked).toBeLessThanOrEqual(res.before.partlyInked + 15);
     expect(Math.abs(res.after.reach - res.before.reach)).toBeLessThan(0.008);
     expect(res.meanAbsDiff).toBeLessThan(0.005);
+    // Moving-bath softening is substantially bounded by the 0.20r core pre-filter (down from +230 to ~+160)
+    expect(res.movingNanCount).toBe(0);
+    expect(res.movingRelVolErr).toBeLessThan(0.015);
+    expect(res.movingAfter.partlyInked).toBeLessThanOrEqual(res.before.partlyInked + 185);
+    // Once damping extinguishes residual velocity, still-bath chaining recovers deterministically
+    expect(res.quiescedSpeed).toBe(0);
+    expect(res.quiescedAfter.partlyInked).toBeLessThanOrEqual(res.quiescedBefore.partlyInked + 15);
+    expect(res.quiescedMeanDiff).toBeLessThan(0.005);
+    expect(res.quiescedReplayDiff).toBeLessThan(1e-5);
   });
 
   it('maintains continuous tendrils across thin angled strokes and matches periodic 1D vs walled finite reach', async () => {
@@ -1796,13 +1875,14 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
         return { at04: countAt(0.04), at01: countAt(0.01) };
       };
 
-      const cases: Array<{ angleDeg: number; radius: number }> = [
+      const cases: Array<{ angleDeg: number; radius: number; checkMoving?: boolean }> = [
         { angleDeg: 15, radius: 0.008 },
         { angleDeg: 25, radius: 0.012 },
-        { angleDeg: 30, radius: 0.008 },
-        { angleDeg: 30, radius: 0.012 },
+        { angleDeg: 30, radius: 0.008, checkMoving: true },
+        { angleDeg: 30, radius: 0.012, checkMoving: true },
         { angleDeg: 45, radius: 0.008 },
         { angleDeg: 55, radius: 0.012 },
+        { angleDeg: 15, radius: 0.03, checkMoving: true },
       ];
       const sweepResults: Array<{
         label: string;
@@ -1850,6 +1930,17 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
           maxDetachedH: stats.at01.maxDetachedH,
           maxDist: stats.at04.maxDist,
         });
+        if (c.checkMoving) {
+          await m.applyOp({ type: 'stir', x0: 0.9, y0: 0.9, x1: 0.93, y1: 0.9, radius: 0.04, strength: 0.05 });
+          await m.step(1);
+          const mStats = analyze(await m.readField('thickness'), 256, 0.5, 0.5);
+          sweepResults.push({
+            label: `${c.angleDeg}deg/r=${c.radius} (moving)`,
+            componentsAt04: mStats.at04.components,
+            maxDetachedH: mStats.at01.maxDetachedH,
+            maxDist: mStats.at04.maxDist,
+          });
+        }
       }
 
       // Compare periodic 1D infinite stroke vs walled finite stroke at identical radius r = 0.014
@@ -2159,6 +2250,149 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
     expect(res.resizeNanCount).toBe(0);
     expect(res.resizeRelVolErr).toBeLessThan(0.015);
     expect(res.resizeCenterDiff).toBeGreaterThan(0.01);
+  });
+
+  it('preserves exact live-vs-recipe-replay parity (maxAbsDiff < 1e-5) across undo, kept-BC undo, and print export mid-comb-chain', async () => {
+    const res = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      const maxAbsDiff = (a: number[], b: number[]) => {
+        let d = 0;
+        for (let i = 0; i < a.length; i++) d = Math.max(d, Math.abs(a[i] - b[i]));
+        return d;
+      };
+
+      const combA: CombPass = { strokes: [{ points: [[0.1, 0.5], [0.9, 0.5]], radius: 0.02 }] };
+      const combB: CombPass = { strokes: [{ points: [[0.5, 0.1], [0.5, 0.9]], radius: 0.02 }] };
+      const combC: CombPass = { strokes: [{ points: [[0.15, 0.35], [0.85, 0.65]], radius: 0.02 }] };
+
+      // 1. drop -> comb A -> comb B -> undo -> comb C -> exportRecipe -> importRecipeJson (256² still bath)
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 256,
+            bcX: 'walled',
+            bcY: 'walled',
+            surfacePressure: 0,
+            dropMode: 'analytic',
+            combMode: 'analytic',
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'drop', x: 0.45, y: 0.5, radius: 0.075, pigment: 0, thickness: 0.7, mode: 'analytic' },
+      ]);
+      await m.applyCombPass(combA, 'analytic');
+      await m.applyCombPass(combB, 'analytic');
+      const undone1 = await m.undo();
+      await m.applyCombPass(combC, 'analytic');
+      const liveAfterUndoC = await m.readField('thickness');
+      const recipe1 = JSON.stringify(m.exportRecipe());
+      await m.importRecipeJson(recipe1);
+      const replayAfterUndoC = await m.readField('thickness');
+      const undoReplayMaxDiff = maxAbsDiff(liveAfterUndoC, replayAfterUndoC);
+
+      // 2. Undo with kept post-snapshot BC change (canvas scope keeps bcX='periodic' & commits restored chain)
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128, bcX: 'walled', bcY: 'walled' } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'drop', x: 0.45, y: 0.5, radius: 0.075, pigment: 0, thickness: 0.7, mode: 'analytic' },
+      ]);
+      await m.applyCombPass(combA, 'analytic');
+      await m.applyCombPass(combB, 'analytic');
+      await m.setConfig({ bcX: 'periodic' });
+      const undone2 = await m.undo();
+      await m.applyCombPass(combC, 'analytic');
+      const liveKeptBc = await m.readField('thickness');
+      const recipe2 = JSON.stringify(m.exportRecipe());
+      await m.importRecipeJson(recipe2);
+      const replayKeptBc = await m.readField('thickness');
+      const keptBcUndoMaxDiff = maxAbsDiff(liveKeptBc, replayKeptBc);
+
+      // 3. Offline print export mid-deferred-comb-chain with replayInkRes !== live inkRes
+      //    must execute the full backup/reallocate/replay/restore path and preserve the live chain losslessly
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128, bcX: 'walled', bcY: 'walled' } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'drop', x: 0.45, y: 0.5, radius: 0.075, pigment: 0, thickness: 0.7, mode: 'analytic' },
+      ]);
+      await m.applyCombPass(combA, 'analytic');
+      const printRes = await m.exportPrintPNG({ size: 256, dpi: 150, replayInkRes: 256 });
+      await m.applyCombPass(combC, 'analytic');
+      const liveAfterPrint = await m.readField('thickness');
+      const recipe3 = JSON.stringify(m.exportRecipe());
+      await m.importRecipeJson(recipe3);
+      const replayAfterPrint = await m.readField('thickness');
+      const printRestoreMaxDiff = maxAbsDiff(liveAfterPrint, replayAfterPrint);
+
+      // 4. Kept-BC undo with a seam-straddling obstacle must evaluate the restored comb chain against
+      //    the snapshot's original BC solid mask before rasterizing the kept periodic solid mask
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128, bcX: 'walled', bcY: 'walled' } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'add-obstacle', obstacle: { shape: 'circle', x: 0.03, y: 0.5, radius: 0.06 } },
+        { type: 'drop', x: 0.92, y: 0.5, radius: 0.09, pigment: 0, thickness: 0.7, mode: 'analytic' },
+      ]);
+      const seamComb: CombPass = { strokes: [{ points: [[0.82, 0.5], [0.99, 0.5]], radius: 0.02 }] };
+      await m.applyCombPass(seamComb, 'analytic');
+      await m.applyCombPass(combB, 'analytic');
+      await m.setConfig({ bcX: 'periodic' });
+      const undoneSeam = await m.undo();
+      await m.applyCombPass(combC, 'analytic');
+      const liveSeam = await m.readField('thickness');
+      const recipe4 = JSON.stringify(m.exportRecipe());
+      await m.importRecipeJson(recipe4);
+      const replaySeam = await m.readField('thickness');
+      const seamObstacleUndoMaxDiff = maxAbsDiff(liveSeam, replaySeam);
+
+      // 5. Physical-mode comb under strong damping (damping = 25) must refresh velDecayUpperBound
+      //    every substep and never stall or zero velocity mid-sweep
+      await m.runRecipe([
+        { type: 'config', patch: { simRes: 64, inkRes: 128, bcX: 'walled', bcY: 'walled', damping: 25.0 } },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'drop', x: 0.5, y: 0.5, radius: 0.08, pigment: 0, thickness: 0.7, mode: 'analytic' },
+      ]);
+      const beforePhys = await m.readField('thickness');
+      await m.applyCombPass({ strokes: [{ points: [[0.15, 0.5], [0.85, 0.5]], radius: 0.025 }] }, 'physical');
+      const physMetrics = await m.getMetrics();
+      const afterPhys = await m.readField('thickness');
+      const physInkChange = maxAbsDiff(beforePhys, afterPhys);
+
+      return {
+        undone1,
+        undone2,
+        undoneSeam,
+        printReplayInkRes: printRes.replayInkRes,
+        undoReplayMaxDiff,
+        keptBcUndoMaxDiff,
+        printRestoreMaxDiff,
+        seamObstacleUndoMaxDiff,
+        physMaxSpeed: physMetrics.maxSpeed,
+        physInkChange,
+        physNanCount: physMetrics.nanCount,
+        gpuErrors: m.getErrors().length,
+      };
+    });
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(res.gpuErrors).toBe(0);
+    expect(res.undone1).toBe(true);
+    expect(res.undone2).toBe(true);
+    expect(res.undoneSeam).toBe(true);
+    expect(res.printReplayInkRes).toBe(256);
+    expect(res.undoReplayMaxDiff).toBeLessThan(1e-5);
+    expect(res.keptBcUndoMaxDiff).toBeLessThan(1e-5);
+    expect(res.printRestoreMaxDiff).toBeLessThan(1e-5);
+    expect(res.seamObstacleUndoMaxDiff).toBeLessThan(1e-5);
+    expect(res.physNanCount).toBe(0);
+    expect(res.physMaxSpeed).toBeGreaterThan(0.01);
+    expect(res.physInkChange).toBeGreaterThan(0.2);
   });
 });
 

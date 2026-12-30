@@ -25,7 +25,12 @@ import {
   mixwellWindowedBrushVel,
   type CombPass,
 } from '../sim/combMath';
-import { computeCombBandRows } from '../sim/combs';
+import {
+  MAX_FINITE_COMB_CHAIN_PASSES,
+  MAX_FINITE_COMB_CHAIN_STROKES,
+  cloneCombChain,
+  computeCombBandRows,
+} from '../sim/combs';
 import { generateCombPattern, poincareGeodesicArc } from '../sim/combPatterns';
 import { validateCombPass } from '../sim/validation';
 
@@ -747,24 +752,65 @@ describe('Deferred analytic comb chain, 1D/finite parity, stretch-gated SS, and 
     expect(Math.hypot(cx - m0x, cy - m0y)).toBeLessThan(1e-12);
   });
 
-  it('bands all 2048² comb passes (including 1–3 finite strokes and infinite passes) and dense 1024² chains for TDR safety', () => {
+  it('bands all 2048² comb passes, multi-pass 1024² finite chains, and isolates cloned comb chains', () => {
+    expect(MAX_FINITE_COMB_CHAIN_PASSES).toBe(4);
+    expect(MAX_FINITE_COMB_CHAIN_STROKES).toBe(32);
+
     // 2048² must ALWAYS band regardless of stroke count or finite/infinite kind
-    expect(computeCombBandRows(2048, 1, 0)).toBe(256);
-    expect(computeCombBandRows(2048, 3, 0)).toBe(256);
-    expect(computeCombBandRows(2048, 4, 0)).toBe(128);
-    expect(computeCombBandRows(2048, 0, 1)).toBe(256);
-    expect(computeCombBandRows(2048, 0, 16)).toBe(128);
+    expect(computeCombBandRows(2048, 1, 0, 1)).toBe(256);
+    expect(computeCombBandRows(2048, 3, 0, 1)).toBe(256);
+    expect(computeCombBandRows(2048, 2, 0, 2)).toBe(128);
+    expect(computeCombBandRows(2048, 4, 0, 1)).toBe(128);
+    expect(computeCombBandRows(2048, 0, 1, 0)).toBe(256);
+    expect(computeCombBandRows(2048, 0, 16, 0)).toBe(128);
 
-    // 1024² bands multi-tine / chained passes while keeping single interactive strokes unbanded
-    expect(computeCombBandRows(1024, 1, 0)).toBe(1024);
-    expect(computeCombBandRows(1024, 3, 0)).toBe(1024);
-    expect(computeCombBandRows(1024, 4, 0)).toBe(256);
-    expect(computeCombBandRows(1024, 24, 0)).toBe(128);
-    expect(computeCombBandRows(1024, 0, 24)).toBe(256);
+    // 1024² bands multi-pass finite chains (even 2 single-tine passes) and >=3 finite strokes
+    expect(computeCombBandRows(1024, 1, 0, 1)).toBe(1024);
+    expect(computeCombBandRows(1024, 2, 0, 1)).toBe(1024);
+    expect(computeCombBandRows(1024, 2, 0, 2)).toBe(256);
+    expect(computeCombBandRows(1024, 3, 0, 1)).toBe(256);
+    expect(computeCombBandRows(1024, 6, 0, 3)).toBe(128);
+    expect(computeCombBandRows(1024, 16, 0, 1)).toBe(128);
+    expect(computeCombBandRows(1024, 0, 24, 0)).toBe(256);
 
-    // Lower resolutions stay fast and unbanded except ultra-dense 512² chains
-    expect(computeCombBandRows(512, 8, 0)).toBe(512);
-    expect(computeCombBandRows(512, 32, 0)).toBe(256);
-    expect(computeCombBandRows(256, 64, 0)).toBe(256);
+    // Lower resolutions stay fast and unbanded except dense 512² chains
+    expect(computeCombBandRows(512, 8, 0, 1)).toBe(512);
+    expect(computeCombBandRows(512, 12, 0, 3)).toBe(256);
+    expect(computeCombBandRows(512, 24, 0, 1)).toBe(256);
+    expect(computeCombBandRows(256, 64, 0, 4)).toBe(256);
+
+    // cloneCombChain deep-clones nested point and cumLen arrays so snapshots stay immutable
+    const src = [
+      {
+        kind: 0 as const,
+        axis: 0 as const,
+        bcX: 1,
+        bcY: 1,
+        pointCount: 2,
+        strokes: [
+          {
+            points: [
+              [0.1, 0.5] as [number, number],
+              [0.9, 0.5] as [number, number],
+            ],
+            cumLen: [0, 0.8],
+            totalLen: 0.8,
+            radius: 0.015,
+            rMax: 0.15,
+            speed: 1.0,
+            infinite: false,
+            minX: 0.1,
+            maxX: 0.9,
+            minY: 0.5,
+            maxY: 0.5,
+          },
+        ],
+      },
+    ];
+    const cloned = cloneCombChain(src);
+    src[0].strokes[0].points[0][0] = 0.99;
+    src[0].strokes[0].cumLen[1] = 99;
+    expect(cloned[0].strokes[0].points[0][0]).toBe(0.1);
+    expect(cloned[0].strokes[0].cumLen[1]).toBe(0.8);
   });
 });

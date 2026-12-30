@@ -242,7 +242,9 @@ fn sample_ink_catmull(u: f32, v: f32, inkN: u32, simN: u32, bcX: u32, bcY: u32) 
 
 const MIXWELL_CORE_ALPHA: f32 = 0.20;
 const MIXWELL_RD1D_CORE_EPS: f32 = 0.0241;
-const MIXWELL_SS_RADIUS_FACTOR: f32 = 0.65;
+// Pre-filter band matches smooth core radius (0.20r) + 0.75px sub-pixel pad so outer flanks
+// stay sharp 1-tap while all high-stretch core trajectories remain covered (0/20 detached dots).
+const MIXWELL_SS_RADIUS_FACTOR: f32 = 0.20;
 const MIXWELL_SS_PIXEL_PAD: f32 = 0.75;
 const MIXWELL_STRETCH_BLEND5_LO: f32 = 1.5;
 const MIXWELL_STRETCH_BLEND5_HI: f32 = 2.2;
