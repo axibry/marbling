@@ -1486,4 +1486,158 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
     expect(res.overlapNanCount).toBe(0);
     expect(res.overlapRelVolErr).toBeLessThan(0.015);
   });
+
+  it('produces continuous anti-aliased tendrils with zero detached pigment dots on diagonal finite and periodic infinite analytic comb strokes', async () => {
+    const res = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      const countComponentsAndReach = (
+        thick: number[],
+        inkRes: number,
+        dropX: number,
+        dropY: number,
+        threshold: number,
+      ) => {
+        const mask = new Uint8Array(inkRes * inkRes);
+        let maxDist = 0;
+        let activePixels = 0;
+        for (let j = 0; j < inkRes; j++) {
+          for (let i = 0; i < inkRes; i++) {
+            const h = thick[(j * inkRes + i) * 8];
+            if (h > threshold) {
+              mask[j * inkRes + i] = 1;
+              activePixels++;
+              const d = Math.hypot((i + 0.5) / inkRes - dropX, (j + 0.5) / inkRes - dropY);
+              if (d > maxDist) maxDist = d;
+            }
+          }
+        }
+        const vis = new Uint8Array(inkRes * inkRes);
+        let components = 0;
+        let smallIslands = 0;
+        const stack: number[] = [];
+        for (let idx = 0; idx < mask.length; idx++) {
+          if (!mask[idx] || vis[idx]) continue;
+          components++;
+          let size = 0;
+          vis[idx] = 1;
+          stack.push(idx);
+          while (stack.length > 0) {
+            const cur = stack.pop()!;
+            size++;
+            const x = cur % inkRes;
+            const y = (cur - x) / inkRes;
+            for (let oy = -1; oy <= 1; oy++) {
+              const ny = y + oy;
+              if (ny < 0 || ny >= inkRes) continue;
+              for (let ox = -1; ox <= 1; ox++) {
+                const nx = x + ox;
+                if (nx < 0 || nx >= inkRes) continue;
+                const nIdx = ny * inkRes + nx;
+                if (mask[nIdx] && !vis[nIdx]) {
+                  vis[nIdx] = 1;
+                  stack.push(nIdx);
+                }
+              }
+            }
+          }
+          if (size <= 8) smallIslands++;
+        }
+        return { components, smallIslands, maxDist, activePixels };
+      };
+
+      // 1. Diagonal multi-tine finite comb stroke across a single walled drop at 256² inkRes
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 256,
+            bcX: 'walled',
+            bcY: 'walled',
+            surfacePressure: 0,
+            dropMode: 'analytic',
+            combMode: 'analytic',
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'drop', x: 0.55, y: 0.45, radius: 0.065, pigment: 0, thickness: 0.7, mode: 'analytic' },
+      ]);
+      const baseVolDiag = (await m.getMetrics()).totalInkVolume;
+      await m.applyCombPass(
+        {
+          strokes: [
+            { points: [[0.85, 0.15], [0.22, 0.78]], radius: 0.012 },
+            { points: [[0.91, 0.21], [0.28, 0.84]], radius: 0.012 },
+          ],
+        },
+        'analytic',
+      );
+      const diagMetrics = await m.getMetrics();
+      const diagThick = await m.readField('thickness');
+      const diagConn = countComponentsAndReach(diagThick, 256, 0.55, 0.45, 0.02);
+
+      // 2. Infinite periodic 1D stroke across a centered drop at 256² inkRes
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 256,
+            bcX: 'periodic',
+            bcY: 'periodic',
+            surfacePressure: 0,
+            dropMode: 'analytic',
+            combMode: 'analytic',
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+        { type: 'clear-ink' },
+        { type: 'drop', x: 0.4, y: 0.5, radius: 0.065, pigment: 0, thickness: 0.7, mode: 'analytic' },
+      ]);
+      const baseVolInf = (await m.getMetrics()).totalInkVolume;
+      await m.applyCombPass(
+        {
+          strokes: [{ points: [[0.0, 0.5], [1.0, 0.5]], radius: 0.014, infinite: true }],
+        },
+        'analytic',
+      );
+      const infMetrics = await m.getMetrics();
+      const infThick = await m.readField('thickness');
+      const infConn = countComponentsAndReach(infThick, 256, 0.4, 0.5, 0.02);
+
+      return {
+        diagConn,
+        diagRelVolErr: Math.abs(diagMetrics.totalInkVolume - baseVolDiag) / Math.max(baseVolDiag, 1e-6),
+        diagMaxSpeed: diagMetrics.maxSpeed,
+        diagNanCount: diagMetrics.nanCount,
+        infConn,
+        infRelVolErr: Math.abs(infMetrics.totalInkVolume - baseVolInf) / Math.max(baseVolInf, 1e-6),
+        infMaxSpeed: infMetrics.maxSpeed,
+        infNanCount: infMetrics.nanCount,
+        gpuErrors: m.getErrors().length,
+      };
+    });
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(res.gpuErrors).toBe(0);
+
+    // Diagonal finite comb stroke: stretched tendril with 1 connected component and 0 detached islands
+    expect(res.diagNanCount).toBe(0);
+    expect(res.diagMaxSpeed).toBe(0);
+    expect(res.diagRelVolErr).toBeLessThan(0.015);
+    expect(res.diagConn.maxDist).toBeGreaterThan(0.095);
+    expect(res.diagConn.components).toBe(1);
+    expect(res.diagConn.smallIslands).toBe(0);
+
+    // Periodic infinite-line comb stroke: stretched tendril with 1 connected component and 0 detached islands
+    expect(res.infNanCount).toBe(0);
+    expect(res.infMaxSpeed).toBe(0);
+    expect(res.infRelVolErr).toBeLessThan(0.015);
+    expect(res.infConn.maxDist).toBeGreaterThan(0.095);
+    expect(res.infConn.components).toBe(1);
+    expect(res.infConn.smallIslands).toBe(0);
+  });
 });
+

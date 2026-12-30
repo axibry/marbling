@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MIXWELL_CORE_REGULARIZATION,
   MIXWELL_GPU_MAX_NEAR_STROKES,
+  MIXWELL_RGSS_OFFSETS,
   VALID_COMB_PATTERNS,
   buildInteractiveCombPass,
   buildInteractiveCombPolylinePass,
@@ -67,7 +69,7 @@ describe('Mixwell cylindrical-tine RDF math', () => {
     expect(Math.abs(mixwellRdLine1D(b2 - 1e-5, r) - mixwellRdLine1D(b2 + 1e-5, r))).toBeLessThan(1e-5);
   });
 
-  it('Mixwell brush velocity and windowed compact-support kernel are identically divergence-free', () => {
+  it('Mixwell brush velocity and smooth-core windowed kernel are identically divergence-free', () => {
     const eps = 0.03;
     const h = 1e-6;
     const dx = 0.8;
@@ -79,7 +81,14 @@ describe('Mixwell cylindrical-tine RDF math', () => {
     expect(Math.abs(k01)).toBeLessThan(1e-6);
     expect(Math.abs(k10)).toBeLessThan(1e-6);
 
+    // Smooth core gives finite C^infinity peak u(0) = (1 - alpha) * d with zero cusp singularity
+    const [u0x, u0y] = mixwellWindowedBrushVel(0, 0, dx, dy, eps);
+    expect(u0x).toBeCloseTo((1 - MIXWELL_CORE_REGULARIZATION) * dx, 6);
+    expect(u0y).toBeCloseTo((1 - MIXWELL_CORE_REGULARIZATION) * dy, 6);
+
     const testPoints: [number, number][] = [
+      [0.0, 0.0], // smooth at the exact origin!
+      [0.002, -0.003], // deep inside the regularized core
       [0.01, -0.015],
       [0.04, 0.03],
       [0.12, -0.09], // exact R = 0.5*Rmax boundary circle
@@ -100,7 +109,7 @@ describe('Mixwell cylindrical-tine RDF math', () => {
     expect(uOutY).toBe(0);
   });
 
-  it('finite segment Mixwell RDF pulls backward along stroke, completes thin full-span strokes, and preserves area', () => {
+  it('finite segment Mixwell RDF pulls backward smoothly, completes thin full-span strokes, preserves area, and avoids detached centerline dots', () => {
     const r = 0.025;
     const ax = 0.25;
     const ay = 0.5;
@@ -108,15 +117,21 @@ describe('Mixwell cylindrical-tine RDF math', () => {
     const by = 0.5;
 
     const [drx, dry] = evalMixwellSegmentReverseDrift(0.7, 0.5, r, ax, ay, bx, by, 'periodic', 'periodic');
-    expect(drx).toBeLessThan(-0.15);
+    expect(drx).toBeLessThan(-0.08);
     expect(Math.abs(dry)).toBeLessThan(1e-6);
 
-    // Thin full-span centerline strokes must integrate all the way to stroke start (no mid-stroke truncation)
-    const [thinDrx] = evalMixwellSegmentReverseDrift(0.9, 0.5, 0.01, 0.1, 0.5, 0.9, 0.5, 'periodic', 'periodic');
-    expect(thinDrx).toBeCloseTo(-0.8, 2);
-    const [, brushedDry] = evalMixwellSegmentReverseDrift(
+    // Smooth core (alpha=0.20) produces finite bounded centerline drift (no infinite stagnation spike):
+    // ~1.8*r at the stroke endpoint (half-pass) and ~3.6*r at an interior point (full pass),
+    // while still completing all the way to t = 0 on long thin strokes (points near stroke start deform cleanly)
+    const [thinEndDrx] = evalMixwellSegmentReverseDrift(0.9, 0.5, 0.01, 0.1, 0.5, 0.9, 0.5, 'periodic', 'periodic');
+    expect(thinEndDrx).toBeLessThan(-0.014);
+    expect(thinEndDrx).toBeGreaterThan(-0.028);
+    const [thinMidDrx] = evalMixwellSegmentReverseDrift(0.5, 0.5, 0.01, 0.1, 0.5, 0.9, 0.5, 'periodic', 'periodic');
+    expect(thinMidDrx).toBeLessThan(-0.03);
+    expect(thinMidDrx).toBeGreaterThan(-0.055);
+    const [, brushedStartDry] = evalMixwellSegmentReverseDrift(
       0.5,
-      0.01,
+      0.95, // crossed near t = 0.05 (end of backward integration)
       0.0035,
       0.5,
       1.0,
@@ -125,7 +140,22 @@ describe('Mixwell cylindrical-tine RDF math', () => {
       'walled',
       'walled',
     );
-    expect(brushedDry).toBeGreaterThan(0.9);
+    expect(brushedStartDry).toBeGreaterThan(0.01);
+
+    // Exact unsmoothed limit (coreAlpha = 0) still integrates full-span without truncating
+    const [cuspDrx] = evalMixwellSegmentReverseDrift(
+      0.9,
+      0.5,
+      0.01,
+      0.1,
+      0.5,
+      0.9,
+      0.5,
+      'periodic',
+      'periodic',
+      0,
+    );
+    expect(cuspDrx).toBeCloseTo(-0.8, 2);
 
     // Mirror symmetry across stroke axis y = 0.5
     const [dxUp, dyUp] = evalMixwellSegmentReverseDrift(0.55, 0.53, r, ax, ay, bx, by, 'periodic', 'periodic');
@@ -133,9 +163,10 @@ describe('Mixwell cylindrical-tine RDF math', () => {
     expect(dxUp).toBeCloseTo(dxDn, 5);
     expect(dyUp).toBeCloseTo(-dyDn, 5);
 
-    // Area preservation: det(J) ≈ 1
+    // Area preservation: det(J) ≈ 1 (including directly on the stroke centerline!)
     const h = 1e-4;
     const probes: [number, number][] = [
+      [0.5, 0.5], // right on centerline — smooth core keeps det(J) === 1 here too
       [0.5, 0.54],
       [0.62, 0.45],
       [0.35, 0.58],
@@ -153,6 +184,62 @@ describe('Mixwell cylindrical-tine RDF math', () => {
       const det = dxdx * dydy - dxdy * dydx;
       expect(Math.abs(det - 1.0)).toBeLessThan(1.5e-2);
     }
+
+    // Diagonal tendril tip rasterized at 1024px with Option A (smooth core + 5-tap center+RGSS) must form
+    // one connected tendril with zero detached pixel islands (unlike alpha=0 single-tap aliasing).
+    const diagPass: CombPass = {
+      strokes: [{ points: [[0.85, 0.15], [0.25, 0.75]], radius: 0.012 }],
+    };
+    const dropCx = 0.55;
+    const dropCy = 0.45;
+    const dropR = 0.065;
+    const res = 1024;
+    const cx = Math.round(0.47 * res);
+    const cy = Math.round(0.53 * res);
+    const W = 44;
+    const H = 44;
+    const mask = Array.from({ length: H }, () => new Uint8Array(W));
+    let hitCells = 0;
+    for (let j = 0; j < H; j++) {
+      for (let i = 0; i < W; i++) {
+        const px = (cx - 22 + i + 0.5) / res;
+        const py = (cy - 22 + j + 0.5) / res;
+        let cov = 0;
+        for (const [ox, oy] of MIXWELL_RGSS_OFFSETS) {
+          const [sx, sy] = evalMixwellPassPullback(px + ox / res, py + oy / res, diagPass, 'walled', 'walled');
+          if (Math.hypot(sx - dropCx, sy - dropCy) <= dropR) cov++;
+        }
+        if (cov > 0) {
+          mask[j][i] = 1;
+          hitCells++;
+        }
+      }
+    }
+    expect(hitCells).toBeGreaterThan(40);
+    const visited = Array.from({ length: H }, () => new Uint8Array(W));
+    let components = 0;
+    for (let j = 0; j < H; j++) {
+      for (let i = 0; i < W; i++) {
+        if (!mask[j][i] || visited[j][i]) continue;
+        components++;
+        const stack: [number, number][] = [[i, j]];
+        visited[j][i] = 1;
+        while (stack.length > 0) {
+          const [qx, qy] = stack.pop()!;
+          for (let oy = -1; oy <= 1; oy++) {
+            for (let ox = -1; ox <= 1; ox++) {
+              const nx = qx + ox;
+              const ny = qy + oy;
+              if (nx >= 0 && nx < W && ny >= 0 && ny < H && mask[ny][nx] && !visited[ny][nx]) {
+                visited[ny][nx] = 1;
+                stack.push([nx, ny]);
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(components).toBe(1);
   });
 
   it('respects walled zero-normal-flux, ignores out-of-bounds walled tines, and preserves periodic seam continuity', () => {

@@ -228,10 +228,15 @@ fn sample_ink_catmull(u: f32, v: f32, inkN: u32, simN: u32, bcX: u32, bcY: u32) 
 // Mixwell Cylindrical-Tine RDF Math (James & James, SIGGRAPH 2026, MIT)
 // ---------------------------------------------------------------------------
 
+const MIXWELL_CORE_ALPHA: f32 = 0.20;
+const MIXWELL_RD1D_CORE_EPS: f32 = 0.08;
+const MIXWELL_SS_RADIUS_FACTOR: f32 = 0.55;
+const MIXWELL_SS_PIXEL_PAD: f32 = 0.75;
+
 fn rd_line_1d(height: f32, r: f32) -> f32 {
   let rr = max(r, 1e-5);
   let yRaw = abs(height) / rr;
-  let eps = 0.002;
+  let eps = MIXWELL_RD1D_CORE_EPS;
   let y = sqrt(yRaw * yRaw + eps * eps);
 
   var dx: f32 = 0.0;
@@ -262,32 +267,35 @@ fn mixwell_windowed_vel(v: vec2<f32>, d: vec2<f32>, eps: f32, rMax: f32) -> vec2
   }
   let e = max(eps, 1e-5);
   let e2 = e * e;
+  let delta = MIXWELL_CORE_ALPHA * e;
+  let d2 = delta * delta;
   let s = r2 + e2;
+  let q = r2 + d2;
   let invSqrtS = inverseSqrt(s);
-  let invD = invSqrtS / s;
-
-  let R = sqrt(r2);
-  let invR = select(0.0, 1.0 / max(R, 1e-6), R > 1e-6);
-
-  let Afd = 1.0 - R * (r2 + 2.0 * e2) * invD;
-  let Bfd = select(0.0, e2 * invR * invD, R > 1e-6);
-  let vDotD = dot(v, d);
-  let kd = Afd * d + (Bfd * vDotD) * v;
+  let sqrtQ = sqrt(q);
+  // Smooth C^infinity streamfunction psi_alpha = (d x v) * (1 - sqrt(r^2 + delta^2) / sqrt(r^2 + e^2))
+  // whose curl is identically divergence-free (det J === 1) with finite u(0) = (1 - alpha) * d.
+  let f = 1.0 - sqrtQ * invSqrtS;
+  let df = -0.5 * (e2 - d2) * invSqrtS / (sqrtQ * s);
+  let crossVD = -v.x * d.y + v.y * d.x;
+  let kd = f * d + (2.0 * crossVD * df) * vec2<f32>(v.y, -v.x);
 
   let rIn = 0.5 * rMax;
-  if (R <= rIn) {
+  if (r2 <= rIn * rIn) {
     return kd;
   }
 
+  let R = sqrt(r2);
+  let invR = 1.0 / max(R, 1e-6);
   let span = max(rMax - rIn, 1e-6);
   let t = (R - rIn) / span;
   let om = 1.0 - t;
   let t2 = t * t;
   let t3 = t2 * t;
-  // C^3 septic taper from 1 -> 0 so u = curl(w * psi) is C^2 smooth and identically divergence-free
+  // C^3 septic taper from 1 -> 0 so u = curl(w * psi_alpha) is C^2 smooth and identically divergence-free
   let w = 1.0 - t3 * t * (35.0 - 84.0 * t + 70.0 * t2 - 20.0 * t3);
   let dwdr = (-140.0 * t3 * om * om * om) / span;
-  let psi = (-v.x * d.y + v.y * d.x) * (1.0 - R * invSqrtS);
+  let psi = crossVD * f;
   let corr = psi * dwdr * invR;
   return w * kd + corr * vec2<f32>(v.y, -v.x);
 }
@@ -377,9 +385,52 @@ fn axis_near_bounds(p: f32, lo: f32, hi: f32, pad: f32, bc: u32) -> bool {
   return p >= lo - pad && p <= hi + pad;
 }
 
+fn sample_comb_ink(p: vec2<f32>, cid: u32, m: u32, simN: u32, bcX: u32, bcY: u32) -> Ink8 {
+  if (is_solid_tray(p.x, p.y, simN, bcX, bcY)) {
+    return read_ink_in(cid);
+  }
+  return sample_ink_catmull(p.x, p.y, m, simN, bcX, bcY);
+}
+
+fn rgss_offset(idx: u32) -> vec2<f32> {
+  switch (idx) {
+    case 0u: { return vec2<f32>(-0.375, -0.125); }
+    case 1u: { return vec2<f32>(0.125, -0.375); }
+    case 2u: { return vec2<f32>(-0.125, 0.375); }
+    default: { return vec2<f32>(0.375, 0.125); }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Entry 1: Exact 1D Infinite Periodic Maxwell Comb Pass (Analytic / Hybrid)
 // ---------------------------------------------------------------------------
+
+fn eval_infinite_shift(perpCoord: f32, perpBc: u32, count: u32, invM: f32, trackSuper: bool) -> vec2<f32> {
+  var shift: f32 = 0.0;
+  var needSuper: f32 = 0.0;
+  for (var k = 0u; k < count; k = k + 1u) {
+    let st = strokeMeta[k];
+    let c0 = st.minX;      // perpendicular line coordinate
+    let dirSign = st.maxX; // +1 or -1
+    let ssThresh = MIXWELL_SS_RADIUS_FACTOR * st.radius + MIXWELL_SS_PIXEL_PAD * invM;
+    if (perpBc == 0u) {
+      let dBase = wrap_delta(perpCoord - c0);
+      if (trackSuper && abs(dBase) < ssThresh) {
+        needSuper = 1.0;
+      }
+      for (var img = -1; img <= 1; img = img + 1) {
+        shift = shift + rd_line_1d(abs(dBase + f32(img)), st.radius) * dirSign;
+      }
+    } else if (c0 >= 0.0 && c0 <= 1.0) {
+      let dist = abs(perpCoord - c0);
+      if (trackSuper && dist < ssThresh) {
+        needSuper = 1.0;
+      }
+      shift = shift + rd_line_1d(dist, st.radius) * dirSign;
+    }
+  }
+  return vec2<f32>(shift, needSuper);
+}
 
 @compute @workgroup_size(8, 8)
 fn apply_comb_infinite_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -394,33 +445,32 @@ fn apply_comb_infinite_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let mf = f32(m);
-  let p0 = vec2<f32>((f32(gid.x) + 0.5) / mf, (f32(gid.y) + 0.5) / mf);
-  var shift: f32 = 0.0;
+  let invM = 1.0 / mf;
+  let p0 = vec2<f32>((f32(gid.x) + 0.5) * invM, (f32(gid.y) + 0.5) * invM);
   let isXAxis = (combParams.axis == 0u);
   let perpBc = select(combParams.bcX, combParams.bcY, isXAxis);
   let perpCoord = select(p0.x, p0.y, isXAxis);
 
-  for (var k = 0u; k < combParams.strokeCount; k = k + 1u) {
-    let st = strokeMeta[k];
-    let c0 = st.minX;      // perpendicular line coordinate
-    let dirSign = st.maxX; // +1 or -1
-    if (perpBc == 0u) {
-      let dBase = wrap_delta(perpCoord - c0);
-      for (var img = -1; img <= 1; img = img + 1) {
-        shift = shift + rd_line_1d(abs(dBase + f32(img)), st.radius) * dirSign;
-      }
-    } else if (c0 >= 0.0 && c0 <= 1.0) {
-      shift = shift + rd_line_1d(abs(perpCoord - c0), st.radius) * dirSign;
-    }
-  }
-
-  let pSrc = p0 + select(vec2<f32>(0.0, shift), vec2<f32>(shift, 0.0), isXAxis);
-  if (is_solid_tray(pSrc.x, pSrc.y, combParams.simRes, combParams.bcX, combParams.bcY)) {
-    write_ink_out(cid, read_ink_in(cid));
+  let centerEval = eval_infinite_shift(perpCoord, perpBc, combParams.strokeCount, invM, true);
+  let centerSrc = p0 + select(vec2<f32>(0.0, centerEval.x), vec2<f32>(centerEval.x, 0.0), isXAxis);
+  let centerTap = sample_comb_ink(centerSrc, cid, m, combParams.simRes, combParams.bcX, combParams.bcY);
+  if (centerEval.y < 0.5) {
+    write_ink_out(cid, centerTap);
     return;
   }
-  let sampled = sample_ink_catmull(pSrc.x, pSrc.y, m, combParams.simRes, combParams.bcX, combParams.bcY);
-  write_ink_out(cid, sampled);
+
+  var sum0 = centerTap.h0;
+  var sum1 = centerTap.h1;
+  for (var s = 0u; s < 4u; s = s + 1u) {
+    let pSub = p0 + rgss_offset(s) * invM;
+    let subPerp = select(pSub.x, pSub.y, isXAxis);
+    let subEval = eval_infinite_shift(subPerp, perpBc, combParams.strokeCount, invM, false);
+    let pSrc = pSub + select(vec2<f32>(0.0, subEval.x), vec2<f32>(subEval.x, 0.0), isXAxis);
+    let tap = sample_comb_ink(pSrc, cid, m, combParams.simRes, combParams.bcX, combParams.bcY);
+    sum0 = sum0 + tap.h0;
+    sum1 = sum1 + tap.h1;
+  }
+  write_ink_out(cid, Ink8(sum0 * 0.2, sum1 * 0.2));
 }
 
 // ---------------------------------------------------------------------------
@@ -431,25 +481,14 @@ const MAX_NEAR_STROKES: u32 = 16u;
 const NEAR_REBUILD_MARGIN: f32 = 0.045;
 const RK_EVAL_MARGIN: f32 = 0.025;
 
-@compute @workgroup_size(8, 8)
-fn apply_comb_mixwell_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let m = combParams.inkRes;
-  let gy = gid.y + combParams.rowOffset;
-  if (gid.x >= m || gy >= m) {
-    return;
-  }
-  let cid = idx_cell(gid.x, gy, m);
-  let count = combParams.strokeCount;
-  if (count == 0u || is_solid_ink_cell(gid.x, gy, m, combParams.simRes)) {
-    write_ink_out(cid, read_ink_in(cid));
-    return;
-  }
-
-  let mf = f32(m);
-  let p0 = vec2<f32>((f32(gid.x) + 0.5) / mf, (f32(gy) + 0.5) / mf);
-  let bcX = combParams.bcX;
-  let bcY = combParams.bcY;
-
+fn trace_mixwell_pullback(
+  pStart: vec2<f32>,
+  count: u32,
+  bcX: u32,
+  bcY: u32,
+  invM: f32,
+  trackSuper: bool,
+) -> vec3<f32> {
   // Build exact per-pixel nearby-stroke list within (rMax + NEAR_REBUILD_MARGIN) of pAnchor.
   // Automatically rebuilds if p drifts >= 0.45 * NEAR_REBUILD_MARGIN from pAnchor, and falls back
   // to scanning all strokes if > MAX_NEAR_STROKES overlap pAnchor (zero approximation).
@@ -462,7 +501,7 @@ fn apply_comb_mixwell_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   var nearCount: u32 = 0u;
   var useNearList = true;
-  var pAnchor = p0;
+  var pAnchor = pStart;
   var anyExactNear = false;
   for (var k = 0u; k < count; k = k + 1u) {
     let rMax = strokeMeta[k].rMax;
@@ -471,8 +510,8 @@ fn apply_comb_mixwell_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let minY = strokeMeta[k].minY;
     let maxY = strokeMeta[k].maxY;
     let pad = rMax + NEAR_REBUILD_MARGIN;
-    if (axis_near_bounds(p0.x, minX, maxX, pad, bcX) && axis_near_bounds(p0.y, minY, maxY, pad, bcY)) {
-      if (axis_near_bounds(p0.x, minX, maxX, rMax, bcX) && axis_near_bounds(p0.y, minY, maxY, rMax, bcY)) {
+    if (axis_near_bounds(pStart.x, minX, maxX, pad, bcX) && axis_near_bounds(pStart.y, minY, maxY, pad, bcY)) {
+      if (axis_near_bounds(pStart.x, minX, maxX, rMax, bcX) && axis_near_bounds(pStart.y, minY, maxY, rMax, bcY)) {
         anyExactNear = true;
       }
       if (useNearList) {
@@ -485,14 +524,14 @@ fn apply_comb_mixwell_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
   }
-  // Exact all-or-nothing initial early-out: if outside every stroke's padded AABB, u(p0, t) === 0
+  // Exact all-or-nothing initial early-out: if outside every stroke's padded AABB, u(pStart, t) === 0
   if (!anyExactNear) {
-    write_ink_out(cid, read_ink_in(cid));
-    return;
+    return vec3<f32>(pStart.x, pStart.y, 0.0);
   }
 
-  var p = p0;
+  var p = pStart;
   var t: f32 = 1.0;
+  var needSuper = false;
 
   for (var iter = 0u; iter < MIXWELL_MAX_STEPS; iter = iter + 1u) {
     if (t <= 1e-6) {
@@ -543,6 +582,9 @@ fn apply_comb_mixwell_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (useNearList) {
         nearB0[j] = b0;
         nearR[j] = R;
+      }
+      if (trackSuper && !needSuper && R < MIXWELL_SS_RADIUS_FACTOR * st.radius + MIXWELL_SS_PIXEL_PAD * invM) {
+        needSuper = true;
       }
       let invLen = 1.0 / max(st.totalLen, 1e-6);
       minGap = min(minGap, (R - rMax) * invLen);
@@ -666,12 +708,49 @@ fn apply_comb_mixwell_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     t = tNext;
   }
 
-  if (is_solid_tray(p.x, p.y, combParams.simRes, bcX, bcY)) {
+  return vec3<f32>(p.x, p.y, select(0.0, 1.0, needSuper));
+}
+
+@compute @workgroup_size(8, 8)
+fn apply_comb_mixwell_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let m = combParams.inkRes;
+  let gy = gid.y + combParams.rowOffset;
+  if (gid.x >= m || gy >= m) {
+    return;
+  }
+  let cid = idx_cell(gid.x, gy, m);
+  let count = combParams.strokeCount;
+  if (count == 0u || is_solid_ink_cell(gid.x, gy, m, combParams.simRes)) {
     write_ink_out(cid, read_ink_in(cid));
     return;
   }
-  let sampled = sample_ink_catmull(p.x, p.y, m, combParams.simRes, bcX, bcY);
-  write_ink_out(cid, sampled);
+
+  let mf = f32(m);
+  let invM = 1.0 / mf;
+  let p0 = vec2<f32>((f32(gid.x) + 0.5) * invM, (f32(gy) + 0.5) * invM);
+  let bcX = combParams.bcX;
+  let bcY = combParams.bcY;
+
+  let center = trace_mixwell_pullback(p0, count, bcX, bcY, invM, true);
+  let centerTap = sample_comb_ink(center.xy, cid, m, combParams.simRes, bcX, bcY);
+  if (center.z < 0.5) {
+    write_ink_out(cid, centerTap);
+    return;
+  }
+
+  // Adaptive 5-tap center + Rotated Grid Super-Sampling (RGSS) on pixels passing near a tine
+  // centerline reuses the already-traced center tap to close the hollow diagonal gap of 4-tap RGSS,
+  // eliminating sub-pixel detached pigment specks while conserving ink volume.
+  var sum0 = centerTap.h0;
+  var sum1 = centerTap.h1;
+  for (var s = 0u; s < 4u; s = s + 1u) {
+    let pSub = p0 + rgss_offset(s) * invM;
+    let traced = trace_mixwell_pullback(pSub, count, bcX, bcY, invM, false);
+    let tap = sample_comb_ink(traced.xy, cid, m, combParams.simRes, bcX, bcY);
+    sum0 = sum0 + tap.h0;
+    sum1 = sum1 + tap.h1;
+  }
+  write_ink_out(cid, Ink8(sum0 * 0.2, sum1 * 0.2));
 }
 
 // ---------------------------------------------------------------------------

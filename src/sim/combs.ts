@@ -296,8 +296,8 @@ export class CombSystem {
     }
 
     // Band dense high-res general Mixwell passes into 128/256-row submissions and drain periodically
-    // so 1024²/2048² dispatches never trigger a Vulkan/OS GPU watchdog (TDR) timeout.
-    const bandRows = m >= 2048 && strokes.length >= 6 ? 128 : m >= 1024 && strokes.length >= 8 ? 256 : m;
+    // so 1024²/2048² dispatches (including adaptive RGSS near centerlines) never trigger a GPU TDR timeout.
+    const bandRows = m >= 2048 && strokes.length >= 4 ? 128 : m >= 1024 && strokes.length >= 6 ? 256 : m;
     if (bandRows >= m) {
       this.combUniform.write(new Uint8Array(this.combData));
       const encoder = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-mixwell' });
