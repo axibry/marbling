@@ -609,6 +609,49 @@ describe('UndoHistory GPU snapshot stack (Milestone 4)', () => {
     const allSnapBufs = env.createdBuffers.slice(3);
     expect(allSnapBufs.every((b) => b.destroyed)).toBe(true);
   });
+
+  it('preserves explicit sumiNextIsClear (true and false) across pushSnapshot and popAndRestore', () => {
+    const env = createFakeGpuAndState(8, 16);
+    const history = new UndoHistory(
+      env.gpu as unknown as ConstructorParameters<typeof UndoHistory>[0],
+      8,
+      16,
+      env.bufferFactory as unknown as ConstructorParameters<typeof UndoHistory>[3],
+    );
+
+    history.pushSnapshot(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+      { ...makeMeta(1, '#111111'), sumiNextIsClear: false },
+    );
+    history.pushSnapshot(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+      { ...makeMeta(2, '#222222'), sumiNextIsClear: true },
+    );
+
+    const p2 = history.popAndRestore(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+    );
+    expect(p2?.meta.sumiNextIsClear).toBe(true);
+    p2?.release(true);
+
+    const p1 = history.popAndRestore(
+      {} as GPUCommandEncoder,
+      env.liveDye as never,
+      env.liveU as never,
+      env.liveV as never,
+    );
+    expect(p1?.meta.sumiNextIsClear).toBe(false);
+    p1?.release(true);
+  });
 });
 
 describe('parseRecipeJson — JSON recipe import validation', () => {

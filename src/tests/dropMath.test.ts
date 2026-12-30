@@ -381,4 +381,31 @@ describe('Ink drop physics, Jaffer transform, and surface-pressure math (Milesto
       }
     }
   });
+
+  it('grows Suminagashi hold-contact rings smoothly by area conservation and caps safely', async () => {
+    const dm = await import('../sim/dropMath');
+    let area = 0;
+    let prevR = 0;
+    let pulses = 0;
+    for (let i = 0; i < dm.SUMI_HOLD_MAX_PULSES + 5; i++) {
+      const p = dm.computeSumiHoldPulse(0.065, i, area);
+      if (!p) break;
+      expect(p.pulseRadius).toBeGreaterThan(0.005);
+      expect(p.nextArea).toBeGreaterThan(area);
+      expect(p.effectiveRadius).toBeGreaterThan(prevR);
+      expect(p.nextArea).toBeCloseTo(area + Math.PI * p.pulseRadius * p.pulseRadius, 8);
+      area = p.nextArea;
+      prevR = p.effectiveRadius;
+      pulses++;
+    }
+    expect(pulses).toBeGreaterThan(8);
+    expect(pulses).toBeLessThanOrEqual(dm.SUMI_HOLD_MAX_PULSES);
+    // Initial tap is delicate (~0.026), full hold reaches a bold ring (~0.12-0.16)
+    const tap = dm.computeSumiHoldPulse(0.065, 0, 0)!;
+    expect(tap.effectiveRadius).toBeLessThan(0.03);
+    expect(prevR).toBeGreaterThan(0.1);
+    expect(prevR).toBeLessThanOrEqual(0.24 + 1e-6);
+    expect(dm.computeSumiHoldPulse(0.065, dm.SUMI_HOLD_MAX_PULSES, area)).toBeNull();
+  });
 });
+

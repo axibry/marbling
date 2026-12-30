@@ -775,12 +775,15 @@ describe('WebGPU Digital Marbling integration suite', () => {
       );
       expect(await page.evaluate(async () => (await window.__marbling!.getMetrics()).step)).toBe(5);
 
-      // Focused Tweakpane checkbox (2x2 Tiled) + Space must NOT toggle tiledPreview
+      // Focused visible Tweakpane checkbox (2x2 Tiled) + Space must NOT toggle tiledPreview
       const checkboxSafe = await page.evaluate(() => {
-        const cb = document.querySelector('#pane-host input[type="checkbox"]') as HTMLInputElement | null;
+        const cbs = Array.from(
+          document.querySelectorAll<HTMLInputElement>('#pane-host input[type="checkbox"]'),
+        );
+        const cb = cbs.find((el) => el.offsetParent !== null) ?? null;
         if (!cb) return false;
         cb.focus();
-        return true;
+        return document.activeElement === cb;
       });
       expect(checkboxSafe).toBe(true);
       await page.keyboard.down('Space');

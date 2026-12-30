@@ -14,8 +14,10 @@ import {
   VALID_WORKFLOWS,
   WORKFLOW_PRESETS,
   buildWorkflowRecipe,
+  buildWorkflowResetOverrides,
   isValidWorkflow,
 } from '../sim/workflows';
+import { DEFAULT_SIM_CONFIG, clonePigments } from '../sim/types';
 import { validateRecipeOp } from '../sim/validation';
 
 describe('turbulenceMath.ts — zonal shear jets, variable viscosity, ink diffusion & Reynolds', () => {
@@ -257,17 +259,33 @@ describe('turbulenceMath.ts — zonal shear jets, variable viscosity, ink diffus
   });
 });
 
-describe('workflows.ts — 5 one-click Milestone 5 workflow presets', () => {
-  it('defines all 5 workflows with valid canonical RecipeOp sequences that preserve caller resolutions', () => {
+describe('workflows.ts — curated workflows and unified Scene catalog', () => {
+  it('defines all 6 workflows (incl. blank-bath) and unified Scene catalog preserving caller resolutions', async () => {
+    const wf = await import('../sim/workflows');
     expect(VALID_WORKFLOWS).toEqual([
       'traditional-marbling',
       'suminagashi-pond',
+      'blank-bath',
       'rayleigh-taylor-plumes',
       'jovian-bands',
       'von-karman-vortex-street',
     ]);
     expect(isValidWorkflow('jovian-bands')).toBe(true);
+    expect(isValidWorkflow('blank-bath')).toBe(true);
     expect(isValidWorkflow('bogus')).toBe(false);
+    expect(wf.SCENE_CATALOG.map((s) => s.id)).toEqual([
+      'traditional-marbling',
+      'suminagashi-pond',
+      'blank-bath',
+      'swirl',
+      'vortex-pair',
+      'rayleigh-taylor-plumes',
+      'jovian-bands',
+      'von-karman-vortex-street',
+    ]);
+    expect(wf.inferSceneFromPreset('stone')).toBe('traditional-marbling');
+    expect(wf.inferSceneFromPreset('swirl')).toBe('swirl');
+    expect(wf.inferSceneFromPreset('shear-jet')).toBe('jovian-bands');
 
     for (const id of VALID_WORKFLOWS) {
       expect(WORKFLOW_PRESETS[id].id).toBe(id);
@@ -304,6 +322,11 @@ describe('workflows.ts — 5 one-click Milestone 5 workflow presets', () => {
     const sumi = buildWorkflowRecipe('suminagashi-pond', 42);
     expect(sumi.some((o) => o.type === 'suminagashi')).toBe(true);
     expect(sumi.some((o) => o.type === 'curl-noise')).toBe(true);
+
+    const blank = buildWorkflowRecipe('blank-bath', 42);
+    expect(blank.some((o) => o.type === 'clear-ink')).toBe(true);
+    expect(getMergedPatch('blank-bath').bcX).toBe('walled');
+    expect(getMergedPatch('blank-bath').bcY).toBe('walled');
 
     const rt = getMergedPatch('rayleigh-taylor-plumes');
     expect(rt.bcX).toBe('periodic');
@@ -375,5 +398,51 @@ describe('workflows.ts — 5 one-click Milestone 5 workflow presets', () => {
     for (const op of sumiOps) {
       expect(() => validateRecipeOp(op)).not.toThrow();
     }
+  });
+
+  it('builds minimal reset overrides for active workflows without clobbering unmodified defaults', () => {
+    const blankBase = buildWorkflowRecipe('blank-bath', 42)[0] as Extract<
+      ReturnType<typeof buildWorkflowRecipe>[number],
+      { type: 'config' }
+    >;
+    const unchangedCfg = {
+      ...DEFAULT_SIM_CONFIG,
+      ...blankBase.patch,
+      pigments: clonePigments(blankBase.patch.pigments!),
+    };
+    expect(buildWorkflowResetOverrides('blank-bath', 42, unchangedCfg)).toBeUndefined();
+
+    // Modified palette, paperColor, and dropRadius are captured in reset overrides while resolution/seed stay excluded
+    const customPigments = clonePigments(unchangedCfg.pigments);
+    customPigments[0].color = '#123456';
+    const customizedCfg = {
+      ...unchangedCfg,
+      simRes: 512 as const,
+      inkRes: 2048 as const,
+      paperColor: '#efe7d8',
+      dropRadius: 0.095,
+      pigments: customPigments,
+    };
+    const overrides = buildWorkflowResetOverrides('blank-bath', 42, customizedCfg);
+    expect(overrides).toBeDefined();
+    expect(overrides?.paperColor).toBe('#efe7d8');
+    expect(overrides?.dropRadius).toBeCloseTo(0.095, 6);
+    expect(overrides?.pigments?.[0].color).toBe('#123456');
+    expect(overrides?.simRes).toBeUndefined();
+    expect(overrides?.inkRes).toBeUndefined();
+    expect(overrides?.preset).toBeUndefined();
+    expect(overrides?.seed).toBeUndefined();
+
+    // Suminagashi Pond with default config emits undefined overrides so seed rings keep fast analytic mode
+    const sumiBase = buildWorkflowRecipe('suminagashi-pond', 42)[0] as Extract<
+      ReturnType<typeof buildWorkflowRecipe>[number],
+      { type: 'config' }
+    >;
+    const sumiDefaultCfg = {
+      ...DEFAULT_SIM_CONFIG,
+      ...sumiBase.patch,
+      pigments: clonePigments(sumiBase.patch.pigments!),
+    };
+    expect(buildWorkflowResetOverrides('suminagashi-pond', 42, sumiDefaultCfg)).toBeUndefined();
   });
 });
