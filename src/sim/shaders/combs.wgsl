@@ -834,6 +834,10 @@ fn apply_comb_infinite_chain_pass(@builtin(global_invocation_id) gid: vec3<u32>)
     } else if (s <= 4u) {
       subPos[s - 1u] = traced.xy;
       maxSubDist = max(maxSubDist, boundary_dist(traced.xy, centerPos, bcX, bcY));
+      if (s == 2u && maxSubDist <= 1.25 * MIXWELL_RGSS_RAD * invM) {
+        write_ink_out(cid, centerTap);
+        return;
+      }
       if (s == 4u) {
         let stretch = maxSubDist / (MIXWELL_RGSS_RAD * invM);
         let blend5 = smoothstep(MIXWELL_STRETCH_BLEND5_LO, MIXWELL_STRETCH_BLEND5_HI, stretch);
@@ -911,6 +915,10 @@ fn apply_comb_chain_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (s <= 4u) {
       subPos[s - 1u] = traced.xy;
       maxSubDist = max(maxSubDist, boundary_dist(traced.xy, centerPos, bcX, bcY));
+      if (s == 2u && maxSubDist <= 1.25 * MIXWELL_RGSS_RAD * invM) {
+        write_ink_out(cid, centerTap);
+        return;
+      }
       if (s == 4u) {
         let stretch = maxSubDist / (MIXWELL_RGSS_RAD * invM);
         let blend5 = smoothstep(MIXWELL_STRETCH_BLEND5_LO, MIXWELL_STRETCH_BLEND5_HI, stretch);

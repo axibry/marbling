@@ -122,19 +122,8 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
     await harness?.close();
   });
 
-  it('conserves ink volume < 1.5%, retains L2 sharpness, and leaves fluid velocity zero across all 8 analytic Mixwell patterns on periodic (incl. infinite-line GPU fast path) and walled domains', async () => {
-    const patterns: CombPatternName[] = [
-      'bouquet',
-      'bouquet2way',
-      'birdwing',
-      'birdwing2way',
-      'dovetail',
-      'chrysanthemum',
-      'spiked',
-      'brushed',
-    ];
-
-    const res = await page.evaluate(async (patternList) => {
+  async function runPeriodicPatternChecks(patternList: CombPatternName[]) {
+    return page.evaluate(async (patterns) => {
       const m = window.__marbling!;
       const out: Array<{
         name: string;
@@ -159,7 +148,7 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
       let baseL2 = 0;
       for (let i = 0; i < baseThick.length; i++) baseL2 += baseThick[i] * baseThick[i];
 
-      for (const name of patternList) {
+      for (const name of patterns) {
         await m.applyCombPattern(name, { mode: 'analytic' });
         const afterMetrics = await m.getMetrics();
         const afterThick = await m.readField('thickness');
@@ -189,6 +178,38 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
         if (!undone) throw new Error(`Expected undo after pattern ${name}`);
       }
 
+      return {
+        periodicBc: `${periodicCfg.bcX}/${periodicCfg.bcY}`,
+        results: out,
+      };
+    }, patternList);
+  }
+
+  it('conserves ink volume < 1.5%, retains L2 sharpness, and leaves fluid velocity zero across periodic bouquet and birdwing analytic Mixwell patterns', async () => {
+    const patterns: CombPatternName[] = ['bouquet', 'bouquet2way', 'birdwing', 'birdwing2way'];
+    const res = await runPeriodicPatternChecks(patterns);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(res.periodicBc).toBe('periodic/periodic');
+    expect(res.results).toHaveLength(4);
+    for (const r of res.results) {
+      expect(r.gpuErrors, `${r.name} GPU errors`).toBe(0);
+      expect(r.nanCount, `${r.name} NaNs`).toBe(0);
+      expect(r.maxSpeed, `${r.name} analytic velocity`).toBe(0);
+      expect(r.minThickness, `${r.name} non-negative thickness`).toBeGreaterThanOrEqual(-1e-6);
+      expect(r.relVolErr, `${r.name} volume drift`).toBeLessThan(0.015);
+      expect(r.meanPixelDiff, `${r.name} ink deformation`).toBeGreaterThan(0.015);
+      expect(r.l2Retention, `${r.name} L2 sharpness retention`).toBeGreaterThan(0.8);
+    }
+  });
+
+  it('conserves ink volume < 1.5%, retains L2 sharpness, and leaves fluid velocity zero across dovetail, chrysanthemum, spiked, brushed (periodic) and bouquet2way (walled)', async () => {
+    const patterns: CombPatternName[] = ['dovetail', 'chrysanthemum', 'spiked', 'brushed'];
+    const res = await runPeriodicPatternChecks(patterns);
+
+    const walled = await page.evaluate(async () => {
+      const m = window.__marbling!;
       // Also verify walled domain Mixwell combing (method-of-images finite pullback)
       await m.runRecipe([
         { type: 'config', patch: { bcX: 'walled', bcY: 'walled', seed: 42 } },
@@ -199,21 +220,18 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
       const walledMetrics = await m.getMetrics();
       const walledRelVolErr =
         Math.abs(walledMetrics.totalInkVolume - walledBaseVol) / Math.max(walledBaseVol, 1e-6);
-
       return {
-        periodicBc: `${periodicCfg.bcX}/${periodicCfg.bcY}`,
-        results: out,
         walledRelVolErr,
         walledNanCount: walledMetrics.nanCount,
         walledMaxSpeed: walledMetrics.maxSpeed,
         walledGpuErrors: m.getErrors().length,
       };
-    }, patterns);
+    });
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
     expect(res.periodicBc).toBe('periodic/periodic');
-    expect(res.results).toHaveLength(8);
+    expect(res.results).toHaveLength(4);
     for (const r of res.results) {
       expect(r.gpuErrors, `${r.name} GPU errors`).toBe(0);
       expect(r.nanCount, `${r.name} NaNs`).toBe(0);
@@ -225,10 +243,10 @@ describe('WebGPU Milestone 4: Mixwell combing, Curl Noise, SVG importer, undo & 
       const minL2 = r.name === 'brushed' ? 0.65 : 0.8;
       expect(r.l2Retention, `${r.name} L2 sharpness retention`).toBeGreaterThan(minL2);
     }
-    expect(res.walledGpuErrors).toBe(0);
-    expect(res.walledNanCount).toBe(0);
-    expect(res.walledMaxSpeed).toBe(0);
-    expect(res.walledRelVolErr).toBeLessThan(0.015);
+    expect(walled.walledGpuErrors).toBe(0);
+    expect(walled.walledNanCount).toBe(0);
+    expect(walled.walledMaxSpeed).toBe(0);
+    expect(walled.walledRelVolErr).toBeLessThan(0.015);
   });
 
   it('executes analytic, hybrid (with full-span periodic wake), and physical moving-tine modes cleanly on the same periodic CombPass', async () => {
