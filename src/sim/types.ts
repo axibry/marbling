@@ -316,7 +316,7 @@ export const DEFAULT_SIM_CONFIG: SimConfig = {
   obstacleShape: 'circle',
   obstacleAngle: 0,
   obstacleAspect: 0.5,
-  paperColor: '#f4efe6',
+  paperColor: '#f5f0e6',
   numColors: 5,
   activePigment: -1,
   pigments: clonePigments(DEFAULT_PIGMENTS),

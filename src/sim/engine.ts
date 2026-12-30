@@ -92,6 +92,7 @@ import {
   validateWorkflowOverrides,
 } from './validation';
 import {
+  DEFAULT_SIM_CONFIG,
   MAX_OBSTACLES,
   MAX_PIGMENTS,
   VALID_PRESETS,
@@ -638,7 +639,7 @@ export class SimulationEngine {
    * so an entire multi-frame stir or dye stroke undoes in one step).
    */
   enqueueInteractiveUndoCheckpoint(autoPigmentCursor?: number): void {
-    if (this.destroyed) return;
+    if (this.destroyed || this.gpu.isLost) return;
     this.pendingInteractiveOps.push({ kind: 'undo-checkpoint', autoPigmentCursor });
     this.scheduleInteractiveFlush();
   }
@@ -650,7 +651,7 @@ export class SimulationEngine {
    * waits outside the lock so interactive stepping never freezes during a drag.
    */
   enqueueInteractiveOps(ops: RecipeOp[], autoPigmentCursor?: number): void {
-    if (ops.length === 0 || this.destroyed) return;
+    if (ops.length === 0 || this.destroyed || this.gpu.isLost) return;
     for (let i = 0; i < ops.length; i++) {
       this.pendingInteractiveOps.push({
         kind: 'op',
@@ -2220,7 +2221,7 @@ export class SimulationEngine {
   }
 
   /**
-   * Loads one of the 5 curated Milestone 5 workflow presets (Traditional Marbling, Suminagashi Pond,
+   * Loads one of the 6 curated workflow presets (Traditional Marbling, Suminagashi Pond, Blank Bath,
    * Rayleigh-Taylor Plumes, Jovian Bands, von Karman Vortex Street) while preserving `simRes`/`inkRes`.
    * Pushes a single `'workflow'` undo snapshot by default so the entire workflow switch undoes atomically.
    */
@@ -2270,6 +2271,10 @@ export class SimulationEngine {
 
   /**
    * Loads any unified scene (curated marbling/turbulent workflow or classic fluid preset).
+   * For non-workflow presets (`swirl`, `vortex-pair`), resets workflow-owned physics/optics
+   * (`damping`, `viscosity`, `opticalMode`, `wallSlip`, `advectionMode`, `lfmWindow`, etc.)
+   * atomically in one `'workflow'` undo step so switching away from Marbling or Jovian never
+   * inherits stale damping or turbulent optics.
    */
   async loadScene(id: SceneId): Promise<void> {
     if (!isValidScene(id)) {
@@ -2279,7 +2284,27 @@ export class SimulationEngine {
       await this.applyWorkflow(id);
       return;
     }
-    await this.loadPreset(id);
+    await this.runExclusive(async () => {
+      this.pushUndoSnapshotUnlocked('workflow');
+      await this.setConfigUnlocked(
+        {
+          advectionMode: DEFAULT_SIM_CONFIG.advectionMode,
+          lfmWindow: DEFAULT_SIM_CONFIG.lfmWindow,
+          wallSlip: DEFAULT_SIM_CONFIG.wallSlip,
+          damping: DEFAULT_SIM_CONFIG.damping,
+          viscosity: DEFAULT_SIM_CONFIG.viscosity,
+          thicknessViscosity: DEFAULT_SIM_CONFIG.thicknessViscosity,
+          inkDiffusion: DEFAULT_SIM_CONFIG.inkDiffusion,
+          shearJetStrength: DEFAULT_SIM_CONFIG.shearJetStrength,
+          shearJetBands: DEFAULT_SIM_CONFIG.shearJetBands,
+          opticalMode: DEFAULT_SIM_CONFIG.opticalMode,
+        },
+        false,
+        false,
+        true,
+      );
+      await this.loadPresetUnlocked(id, true, true, true, true, true);
+    });
   }
 
   private async applyWorkflowUnlocked(

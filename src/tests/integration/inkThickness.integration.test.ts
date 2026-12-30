@@ -682,17 +682,101 @@ describe('WebGPU Milestone 3: 8-channel ink thickness, drops, surface pressure &
 
     // Click to place a physics drop
     await page.mouse.click(cx, cy);
-    // Select Suminagashi tool and place concentric rings
+
+    // Select Suminagashi tool (defaults to Contact Hold with automatic ink <-> clear surfactant alternation)
     await page.click('[data-tool-id="suminagashi"]');
     const sx = canvasBox!.x + canvasBox!.width * 0.65;
     const sy = canvasBox!.y + canvasBox!.height * 0.5;
     await page.mouse.move(sx, sy);
-    const sumiCursor = await page.evaluate(() => {
+    const sumiInkCursor = await page.evaluate(() => {
       const ring = document.getElementById('cursor-ring')!;
       return { display: ring.style.display, borderStyle: ring.style.borderStyle };
     });
-    expect(sumiCursor.display).toBe('block');
-    expect(sumiCursor.borderStyle).toBe('dashed');
+    expect(sumiInkCursor.display).toBe('block');
+    expect(sumiInkCursor.borderStyle).toBe('solid');
+
+    // Hold down to grow live concentric ink drop pulses sharing one strokeId (deterministic wait, no clock sleep)
+    const dropCountBeforeHold = await page.evaluate(async () => {
+      await window.__marbling!.getMetrics();
+      return window.__marbling!.exportRecipe().filter((o) => o.type === 'drop').length;
+    });
+    await page.mouse.down({ button: 'left' });
+    await page.waitForFunction(
+      (before) => {
+        const drops = window.__marbling!.exportRecipe().filter((o) => o.type === 'drop');
+        return drops.length >= before + 3;
+      },
+      dropCountBeforeHold,
+      { timeout: 10000 },
+    );
+    await page.mouse.up({ button: 'left' });
+
+    // Releasing automatically alternates next touch to clear surfactant (dashed cursor ring)
+    await page.mouse.move(sx, sy);
+    const sumiClearCursor = await page.evaluate(() => {
+      const ring = document.getElementById('cursor-ring')!;
+      return { display: ring.style.display, borderStyle: ring.style.borderStyle };
+    });
+    expect(sumiClearCursor.display).toBe('block');
+    expect(sumiClearCursor.borderStyle).toBe('dashed');
+
+    // Second touch deposits clear surfactant (pigment = -1) at same spot, pushing the ink into a ring
+    await page.mouse.click(sx, sy);
+    const holdCheck = await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.getMetrics();
+      const recipe = m.exportRecipe();
+      const heldDrops = recipe.filter(
+        (op): op is Extract<typeof op, { type: 'drop' }> =>
+          op.type === 'drop' && op.strokeId !== undefined,
+      );
+      const inkHeld = heldDrops.filter((d) => d.pigment >= 0);
+      const clearHeld = heldDrops.filter((d) => d.pigment === -1);
+      const timelineSumiRows = m
+        .getTimeline()
+        .rows.filter(
+          (r) =>
+            r.type === 'drop' &&
+            r.opCount > 1 &&
+            r.representativeOp.type === 'drop' &&
+            r.representativeOp.pigment >= 0,
+        );
+      // 1-step undo reverts clear touch; next 1-step undo reverts entire multi-pulse ink touch atomically
+      const undoClear = await m.undo();
+      const undoInk = await m.undo();
+      const remainingHeld = m
+        .exportRecipe()
+        .filter((op) => op.type === 'drop' && op.strokeId !== undefined).length;
+      return {
+        inkPulseCount: inkHeld.length,
+        inkStrokeIds: new Set(inkHeld.map((d) => d.strokeId)).size,
+        clearPulseCount: clearHeld.length,
+        timelineSumiRows: timelineSumiRows.length,
+        undoClear,
+        undoInk,
+        remainingHeld,
+      };
+    });
+    expect(holdCheck.inkPulseCount).toBeGreaterThanOrEqual(3);
+    expect(holdCheck.inkStrokeIds).toBe(1);
+    expect(holdCheck.clearPulseCount).toBeGreaterThanOrEqual(1);
+    expect(holdCheck.timelineSumiRows).toBe(1);
+    expect(holdCheck.undoClear).toBe(true);
+    expect(holdCheck.undoInk).toBe(true);
+    expect(holdCheck.remainingHeld).toBe(0);
+
+    // Switch Sumi Mode to Ring Stack (Click): Right-click deposits clear surfactant, Left-click stamps multi-ring burst
+    await page
+      .locator('#pane-host .tp-lblv', { hasText: /^Sumi Mode/ })
+      .locator('select')
+      .selectOption({ label: 'Ring Stack (Click)' });
+    await page.mouse.click(sx, sy, { button: 'right' });
+    const stackRightClickClear = await page.evaluate(async () => {
+      await window.__marbling!.getMetrics();
+      const last = window.__marbling!.exportRecipe().at(-1);
+      return last?.type === 'drop' && last.pigment === -1;
+    });
+    expect(stackRightClickClear).toBe(true);
     await page.mouse.click(sx, sy);
 
     // Drain interactive op queue deterministically via getMetrics(), then wait for Diagnostics DOM refresh

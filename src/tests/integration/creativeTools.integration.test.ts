@@ -1084,8 +1084,113 @@ describe('WebGPU Milestone 6: Creative tooling extensions suite', () => {
       },
       finalStepCount,
     );
+
+    // C9: Paint rename, contextual right panel swaps tool controls dynamically, and high-density Vel drag stays calm
+    const paintBtnLabel = await page.evaluate(
+      () => document.querySelector('[data-tool-id="dye"] span')?.textContent?.trim() ?? '',
+    );
+    expect(paintBtnLabel).toBe('Paint');
+
+    const visibleToolLabels = async () =>
+      page.evaluate(() => {
+        const rows = Array.from(document.querySelectorAll('#pane-host .tp-lblv'));
+        return rows
+          .filter((r) => (r as HTMLElement).offsetParent !== null)
+          .map((r) => r.querySelector('.tp-lblv_l')?.textContent?.trim() ?? '');
+      });
+
+    // No duplicate Pigments & Palette folder in right pane
+    const paneFolderTitles = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('#pane-host .tp-fldv_t')).map((el) => el.textContent?.trim() ?? ''),
+    );
+    expect(paneFolderTitles).not.toContain('Pigments & Palette');
+    expect(paneFolderTitles).toContain('Scene');
+
+    // Stir active -> Stir Force visible, Comb Mode / Vel Brush / Obstacle hidden
+    await page.click('[data-tool-id="stir"]');
+    const stirLabels = await visibleToolLabels();
+    expect(stirLabels).toContain('Stir Force');
+    expect(stirLabels).not.toContain('Comb Mode');
+    expect(stirLabels).not.toContain('Vel Brush');
+
+    // Obstacle active with Cylinder -> Aspect & Angle hidden; switching to Ellipse reveals them
+    await page.evaluate(() => window.__marbling!.setConfig({ obstacleShape: 'circle' }));
+    await page.click('[data-tool-id="obstacle"]');
+    const cylLabels = await visibleToolLabels();
+    expect(cylLabels).toContain('Obstacle');
+    expect(cylLabels).not.toContain('Aspect');
+    expect(cylLabels).not.toContain('Angle (deg)');
+    await page.evaluate(() => window.__marbling!.setConfig({ obstacleShape: 'ellipse' }));
+    const ellLabels = await visibleToolLabels();
+    expect(ellLabels).toContain('Aspect');
+    expect(ellLabels).toContain('Angle (deg)');
+
+    // Comb active with Analytic -> Wake Force hidden; switching to Hybrid reveals it
+    await page.evaluate(() => window.__marbling!.setConfig({ combMode: 'analytic' }));
+    await page.click('[data-tool-id="comb"]');
+    const combAnalyticLabels = await visibleToolLabels();
+    expect(combAnalyticLabels).toContain('Comb Mode');
+    expect(combAnalyticLabels).not.toContain('Wake Force');
+    await page.evaluate(() => window.__marbling!.setConfig({ combMode: 'hybrid' }));
+    const combHybridLabels = await visibleToolLabels();
+    expect(combHybridLabels).toContain('Wake Force');
+
+    // High-density 30-event velocity drag in both directional and vortex-cw modes stays calm (no turbulent explosion)
+    await page.evaluate(async () => {
+      const m = window.__marbling!;
+      m.pause();
+      await m.runRecipe([
+        {
+          type: 'config',
+          patch: {
+            simRes: 64,
+            inkRes: 64,
+            bcX: 'walled',
+            bcY: 'walled',
+            brushRadius: 0.06,
+            velocityFieldStrength: 1.0,
+            velocityBrushMode: 'directional',
+          },
+        },
+        { type: 'preset', name: 'stone', keepBoundaries: true },
+      ]);
+    });
+    await page.click('[data-tool-id="velocity"]');
+    const velLabels = await visibleToolLabels();
+    expect(velLabels).toContain('Vel Brush');
+    expect(velLabels).toContain('Field Force');
+    expect(velLabels).not.toContain('Stir Force');
+
+    await page.mouse.move(bx + bw * 0.25, by + bh * 0.5);
+    await page.mouse.down({ button: 'left' });
+    for (let s = 1; s <= 30; s++) {
+      await page.mouse.move(bx + bw * (0.25 + (s / 30) * 0.45), by + bh * 0.5);
+    }
+    await page.mouse.up({ button: 'left' });
+    const dirDragMetrics = await page.evaluate(() => window.__marbling!.getMetrics());
+    expect(dirDragMetrics.nanCount).toBe(0);
+    expect(dirDragMetrics.maxSpeed).toBeGreaterThan(0.15);
+    expect(dirDragMetrics.maxSpeed).toBeLessThan(2.5);
+
+    await page.evaluate(async () => {
+      const m = window.__marbling!;
+      await m.setConfig({ velocityBrushMode: 'vortex-cw' });
+      await m.loadPreset('stone');
+    });
+    await page.mouse.move(bx + bw * 0.35, by + bh * 0.5);
+    await page.mouse.down({ button: 'left' });
+    for (let s = 1; s <= 30; s++) {
+      await page.mouse.move(bx + bw * (0.35 + (s / 30) * 0.25), by + bh * 0.5);
+    }
+    await page.mouse.up({ button: 'left' });
+    const vorDragMetrics = await page.evaluate(() => window.__marbling!.getMetrics());
+    expect(vorDragMetrics.nanCount).toBe(0);
+    expect(vorDragMetrics.maxSpeed).toBeGreaterThan(0.05);
+    expect(vorDragMetrics.maxSpeed).toBeLessThan(2.0);
+
     expect(await page.evaluate(() => window.__marbling!.getErrors().length)).toBe(0);
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
 });
+

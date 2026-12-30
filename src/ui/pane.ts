@@ -196,7 +196,6 @@ export function createControlPane(
     .on('change', (ev) => {
       if (syncing) return;
       viewport.setSumiInputMode(ev.value);
-      syncToolControls();
     });
 
   const sumiAltClearBinding = toolFolder
@@ -204,7 +203,6 @@ export function createControlPane(
     .on('change', (ev) => {
       if (syncing) return;
       viewport.setSumiAlternateClear(ev.value);
-      syncToolControls();
     });
 
   const sumiNextTouchBinding = toolFolder.addBinding(sumiUi, 'nextTouch', {

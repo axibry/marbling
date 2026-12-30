@@ -434,6 +434,7 @@ export class CanvasViewport {
     } else {
       this.resizeObserver = null;
     }
+    this.engine.gpu.onDeviceLost(() => this.resetInputState());
     this.bindEvents();
   }
 
@@ -573,6 +574,9 @@ export class CanvasViewport {
 
   setTool(tool: ToolMode): void {
     const changed = this.tool !== tool;
+    if (changed && this.isDrawing) {
+      this.cancelActiveStroke();
+    }
     this.tool = tool;
     this.syncCursorRing();
     if (changed) {
@@ -905,7 +909,7 @@ export class CanvasViewport {
   private startVelHoldLoop(): void {
     this.stopVelHoldLoop();
     const tick = () => {
-      if (!this.isDrawing || this.strokeTool !== 'velocity') {
+      if (!this.isDrawing || this.strokeTool !== 'velocity' || this.engine.gpu.isLost) {
         this.velHoldRafId = null;
         return;
       }
@@ -979,7 +983,12 @@ export class CanvasViewport {
       this.sumiHoldRafId = null;
     }
     const tick = () => {
-      if (!this.isDrawing || this.strokeTool !== 'suminagashi' || this.sumiInputMode !== 'contact') {
+      if (
+        !this.isDrawing ||
+        this.strokeTool !== 'suminagashi' ||
+        this.sumiInputMode !== 'contact' ||
+        this.engine.gpu.isLost
+      ) {
         this.sumiHoldRafId = null;
         return;
       }
@@ -996,16 +1005,30 @@ export class CanvasViewport {
     this.sumiHoldRafId = requestAnimationFrame(tick);
   }
 
-  private resetInputState(): void {
+  private cancelActiveStroke(): void {
+    if (this.activePointerId !== null) {
+      try {
+        if (this.canvas.hasPointerCapture(this.activePointerId)) {
+          this.canvas.releasePointerCapture(this.activePointerId);
+        }
+      } catch {
+        // Ignore if capture was already lost
+      }
+    }
     this.clearObstacleDragState();
     this.stopVelHoldLoop();
     this.stopSumiHoldLoop();
     this.activePointerId = null;
-    this.isPanning = false;
     this.isDrawing = false;
     this.stirUndoQueued = false;
+    this.activeStrokeId = 0;
     this.combPath = [];
     this.combScreenPath = [];
+  }
+
+  private resetInputState(): void {
+    this.cancelActiveStroke();
+    this.isPanning = false;
     this.spaceHeld = false;
     this.pointerInside = false;
     this.viewportEl.classList.remove('panning');
@@ -1412,6 +1435,20 @@ export class CanvasViewport {
       ];
     }
     if (tool === 'suminagashi') {
+      if (eraseMode) {
+        return [
+          {
+            type: 'drop',
+            x,
+            y,
+            radius: cfg.dropRadius,
+            pigment: -1,
+            thickness: 0,
+            surfactant: cfg.dropSurfactant * 1.25,
+            mode: cfg.dropMode,
+          },
+        ];
+      }
       const pigment = this.engine.consumeNextDropPigment();
       return [
         {

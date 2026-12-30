@@ -922,20 +922,20 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
       const sel = sceneRow?.querySelector('select') as HTMLSelectElement | null;
       return sel ? Array.from(sel.options).map((o) => o.textContent?.trim() ?? '') : [];
     });
-    expect(sceneOptions).toContain('Marbling: Traditional Stone');
-    expect(sceneOptions).toContain('Marbling: Suminagashi Pond');
-    expect(sceneOptions).toContain('Marbling: Blank Bath');
-    expect(sceneOptions).toContain('Fluid: Swirl');
-    expect(sceneOptions).toContain('Fluid: Vortex Pair');
-    expect(sceneOptions).toContain('Fluid: Rayleigh–Taylor Plumes');
-    expect(sceneOptions).toContain('Fluid: Jovian Bands');
-    expect(sceneOptions).toContain('Fluid: von Kármán Street');
+    expect(sceneOptions).toContain('Traditional Stone');
+    expect(sceneOptions).toContain('Suminagashi Pond');
+    expect(sceneOptions).toContain('Blank Bath');
+    expect(sceneOptions).toContain('Swirl');
+    expect(sceneOptions).toContain('Vortex Pair');
+    expect(sceneOptions).toContain('Rayleigh–Taylor');
+    expect(sceneOptions).toContain('Jovian Bands');
+    expect(sceneOptions).toContain('von Kármán Street');
 
     // Switch first to Blank Bath (quiescent empty walled tray), then to Jovian Bands
     await page
       .locator('#pane-host .tp-lblv', { hasText: /^Scene/ })
       .locator('select')
-      .selectOption({ label: 'Marbling: Blank Bath' });
+      .selectOption({ label: 'Blank Bath' });
     await page.waitForFunction(
       async () => {
         const m = window.__marbling;
@@ -949,7 +949,7 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
     await page
       .locator('#pane-host .tp-lblv', { hasText: /^Scene/ })
       .locator('select')
-      .selectOption({ label: 'Fluid: Jovian Bands' });
+      .selectOption({ label: 'Jovian Bands' });
     await page.waitForFunction(
       () => Math.abs((window.__marbling?.getConfig().shearJetStrength ?? 0) - 0.75) < 1e-4,
       { timeout: 10000 },
@@ -996,6 +996,34 @@ describe('WebGPU Milestone 5: Turbulent & Jovian workflows, rheology, diffusion,
       }
       return false;
     }, { timeout: 10000 });
+
+    // Switching Scene from Jovian Bands (turbulent, shearJet=0.75) to Swirl resets workflow physics & optics cleanly
+    await page
+      .locator('#pane-host .tp-lblv', { hasText: /^Scene/ })
+      .locator('select')
+      .selectOption({ label: 'Swirl' });
+    await page.waitForFunction(
+      () => {
+        const cfg = window.__marbling?.getConfig();
+        return Boolean(
+          cfg &&
+            cfg.preset === 'swirl' &&
+            cfg.opticalMode === 'marbling' &&
+            Math.abs(cfg.damping - 0.02) < 1e-6 &&
+            cfg.viscosity === 0 &&
+            cfg.shearJetStrength === 0,
+        );
+      },
+      { timeout: 10000 },
+    );
+    const sceneUndoCheck = await page.evaluate(async () => {
+      const undone = await window.__marbling!.undo();
+      const cfg = window.__marbling!.getConfig();
+      return { undone, opticalMode: cfg.opticalMode, shearJetStrength: cfg.shearJetStrength };
+    });
+    expect(sceneUndoCheck.undone).toBe(true);
+    expect(sceneUndoCheck.opticalMode).toBe('turbulent');
+    expect(sceneUndoCheck.shearJetStrength).toBeCloseTo(0.75, 4);
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
