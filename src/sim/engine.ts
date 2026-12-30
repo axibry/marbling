@@ -214,6 +214,8 @@ export class SimulationEngine {
   private interactiveFlushActive = false;
   private interactiveRenderDirty = false;
   private pendingVelWindowReset = false;
+  private velocityIdenticallyZero = false;
+  private velDecayUpperBound = 0;
   private suspendUndoReset = false;
   private suppressConfigEmit = false;
   private pendingPaletteRestore = false;
@@ -1252,7 +1254,17 @@ export class SimulationEngine {
     return this.undoHistory.canUndo;
   }
 
-  private encodePostStateRestore(encoder: GPUCommandEncoder, reprojectVelocity = false): void {
+  private markVelocityActive(impulseBound: number): void {
+    this.velocityIdenticallyZero = false;
+    const inc = Number.isFinite(impulseBound) ? Math.max(0.25, Math.abs(impulseBound)) : 1e6;
+    this.velDecayUpperBound = Math.min(1e6, this.velDecayUpperBound + inc);
+  }
+
+  private encodePostStateRestore(
+    encoder: GPUCommandEncoder,
+    reprojectVelocity = false,
+    preserveDeferredInkInit = false,
+  ): void {
     const n = this.grid.n;
     this.grid.p.clear(encoder);
     if (reprojectVelocity) {
@@ -1288,24 +1300,31 @@ export class SimulationEngine {
       pass.end();
     }
     this.flowMap.resetVelocityWindow(encoder, this.grid);
-    this.flowMap.resetInkMaps(encoder, true, false);
-    this.flowMap.encodeRefreshInkStats(encoder, this.config);
+    if (preserveDeferredInkInit) {
+      this.flowMap.resetInkMaps(encoder, false, false);
+      this.flowMap.syncDyeBaseFromInit(encoder);
+    } else {
+      this.flowMap.resetInkMaps(encoder, true, false);
+      this.flowMap.encodeRefreshInkStats(encoder, this.config);
+    }
   }
 
   /**
    * Restores the most recent GPU snapshot (ink thickness, MAC velocity, obstacles, recipe history,
-   * and only the config fields owned by the snapshot's scope so unrelated settings edited afterward
-   * stay intact). Returns true if a snapshot was restored.
+   * deferred analytic comb chain, and only the config fields owned by the snapshot's scope so
+   * unrelated settings edited afterward stay intact). Returns true if a snapshot was restored.
    */
   async undo(): Promise<boolean> {
     return this.runExclusive(async () => {
       if (!this.undoHistory.canUndo) {
         return false;
       }
+      const topCombChain = this.undoHistory.peekTopMeta()?.combChain;
+      const hasCombChain = Boolean(topCombChain && topCombChain.length > 0);
       const encoder = this.gpu.device.createCommandEncoder({ label: 'history:undo-restore' });
       const popped = this.undoHistory.popAndRestore(
         encoder,
-        this.flowMap.dye.read,
+        hasCombChain ? this.flowMap.dyeInit : this.flowMap.dye.read,
         this.grid.u.read,
         this.grid.v.read,
       );
@@ -1340,28 +1359,103 @@ export class SimulationEngine {
         const inflowDiffersFromSnap =
           this.config.inflowSpeed !== restored.config.inflowSpeed &&
           (this.config.bcX === 'inflow' || this.config.bcY === 'inflow');
+        const advectionDiffersFromSnap =
+          restored.config.advectionMode !== undefined &&
+          this.config.advectionMode !== restored.config.advectionMode;
+        const inkDiffusionToggledFromSnap =
+          restored.config.inkDiffusion !== undefined &&
+          (this.config.inkDiffusion > 1e-9) !== (restored.config.inkDiffusion > 1e-9);
 
         this.solver.setBoundaryModes(this.config.bcX, this.config.bcY);
         this.writeSimParams(this.config.dt);
         this.renderer.updatePalette(this.config.pigments, this.config.paperColor, this.config.opticalMode);
 
         this.obstacles = cloneObstacles(restored.obstacles);
-        this.solidCount = rasterizeObstacles(
-          this.obstacles,
-          this.solidCpu,
-          n,
-          this.config.bcX,
-          this.config.bcY,
-        );
-        // Queue-ordered before submit([encoder.finish()]) so subsequent kernels see restored solid mask
-        this.grid.solid.write(this.solidCpu);
-        this.solver.markSolidDirty();
-
-        this.encodePostStateRestore(encoder, bcDiffersFromSnap || inflowDiffersFromSnap);
+        const restoreChain =
+          hasCombChain && restored.combChain && restored.combChain.length > 0
+            ? restored.combChain
+            : null;
         this.pendingVelWindowReset = false;
+        const hasInflow = this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
+        this.velocityIdenticallyZero = Boolean(restored.velocityIdenticallyZero) && !hasInflow;
+        this.velDecayUpperBound = this.velocityIdenticallyZero
+          ? 0
+          : Math.max(restored.velDecayUpperBound ?? 10.0, hasInflow ? 20.0 : 0);
         this.clearDragObstacleSession();
-        this.gpu.device.queue.submit([encoder.finish()]);
-        submitted = true;
+
+        if (restoreChain && bcDiffersFromSnap && this.obstacles.length > 0) {
+          // Evaluate the snapshotted comb chain against the snapshot's original BC solid mask first
+          // (matching recipe replay where the comb ran before the kept BC switch), then commit and
+          // rasterize/reproject against the kept post-undo BCs.
+          rasterizeObstacles(
+            this.obstacles,
+            this.solidCpu,
+            n,
+            restored.config.bcX,
+            restored.config.bcY,
+          );
+          this.grid.solid.write(this.solidCpu);
+          this.flowMap.resetInkMaps(encoder, false, false);
+          this.flowMap.syncDyeBaseFromInit(encoder);
+          this.gpu.device.queue.submit([encoder.finish()]);
+          submitted = true;
+          await this.combSystem.restoreAndDispatchChain(
+            restoreChain,
+            this.grid,
+            this.flowMap,
+            this.config,
+          );
+          this.solidCount = rasterizeObstacles(
+            this.obstacles,
+            this.solidCpu,
+            n,
+            this.config.bcX,
+            this.config.bcY,
+          );
+          this.grid.solid.write(this.solidCpu);
+          this.solver.markSolidDirty();
+          const postEnc = this.gpu.device.createCommandEncoder({
+            label: 'history:undo-kept-bc-post-restore',
+          });
+          this.encodePostStateRestore(postEnc, true, false);
+          this.gpu.device.queue.submit([postEnc.finish()]);
+        } else {
+          this.solidCount = rasterizeObstacles(
+            this.obstacles,
+            this.solidCpu,
+            n,
+            this.config.bcX,
+            this.config.bcY,
+          );
+          // Queue-ordered before submit([encoder.finish()]) so subsequent kernels see restored solid mask
+          this.grid.solid.write(this.solidCpu);
+          this.solver.markSolidDirty();
+
+          this.encodePostStateRestore(
+            encoder,
+            bcDiffersFromSnap || inflowDiffersFromSnap,
+            Boolean(restoreChain),
+          );
+          this.gpu.device.queue.submit([encoder.finish()]);
+          submitted = true;
+          if (restoreChain) {
+            await this.combSystem.restoreAndDispatchChain(
+              restoreChain,
+              this.grid,
+              this.flowMap,
+              this.config,
+            );
+            // If a kept post-snapshot config change would call resetInkMaps during recipe replay
+            // (BC, advectionMode, or inkDiffusion toggle), commit the restored chain so replay matches bit-for-bit.
+            if (bcDiffersFromSnap || advectionDiffersFromSnap || inkDiffusionToggledFromSnap) {
+              const commitEnc = this.gpu.device.createCommandEncoder({
+                label: 'history:undo-commit-kept-config',
+              });
+              this.flowMap.commitDeferredInk(commitEnc);
+              this.gpu.device.queue.submit([commitEnc.finish()]);
+            }
+          }
+        }
         await this.gpu.device.queue.onSubmittedWorkDone();
         release(true);
 
@@ -1423,10 +1517,12 @@ export class SimulationEngine {
     extraUndoKeys?: readonly (keyof UndoConfigSnapshot)[],
     sumiNextIsClearOverride?: boolean,
   ): void {
+    const combChain = this.flowMap.isDeferredInkActive ? this.combSystem.snapshotChain() : null;
+    const dyeSrc = combChain ? this.flowMap.dyeInit : this.flowMap.dye.read;
     const encoder = this.gpu.device.createCommandEncoder({ label: 'history:push-snapshot' });
     this.undoHistory.pushSnapshot(
       encoder,
-      this.flowMap.dye.read,
+      dyeSrc,
       this.grid.u.read,
       this.grid.v.read,
       {
@@ -1445,6 +1541,9 @@ export class SimulationEngine {
         uiPreviewInkVolume: this.uiPreviewInkVolume,
         timelineDisabledIndices: [...this.timelineDisabledIndices],
         timelineHeadIndex: this.timelineHeadIndex,
+        velocityIdenticallyZero: this.velocityIdenticallyZero,
+        velDecayUpperBound: this.velDecayUpperBound,
+        ...(combChain ? { combChain } : {}),
       },
     );
     this.gpu.device.queue.submit([encoder.finish()]);
@@ -1591,6 +1690,9 @@ export class SimulationEngine {
     const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
     const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
     const backupPendingVelWindowReset = this.pendingVelWindowReset;
+    const backupVelocityIdenticallyZero = this.velocityIdenticallyZero;
+    const backupVelDecayUpperBound = this.velDecayUpperBound;
+    const backupCombChain = this.flowMap.isDeferredInkActive ? this.combSystem.snapshotChain() : null;
     const backupN = this.grid.n;
     const backupM = this.flowMap.inkRes;
 
@@ -1618,7 +1720,7 @@ export class SimulationEngine {
 
     {
       const capEnc = this.gpu.device.createCommandEncoder({ label: 'timeline:backup-capture' });
-      backupDye.copyFrom(capEnc, this.flowMap.dye.read);
+      backupDye.copyFrom(capEnc, backupCombChain ? this.flowMap.dyeInit : this.flowMap.dye.read);
       backupU.copyFrom(capEnc, this.grid.u.read);
       backupV.copyFrom(capEnc, this.grid.v.read);
       backupP.copyFrom(capEnc, this.grid.p);
@@ -1644,6 +1746,8 @@ export class SimulationEngine {
         this.flowMap.encodeRefreshInkStats(clearEnc, this.config);
         this.gpu.device.queue.submit([clearEnc.finish()]);
         this.pendingVelWindowReset = false;
+        this.velocityIdenticallyZero = this.config.bcX !== 'inflow' && this.config.bcY !== 'inflow';
+        this.velDecayUpperBound = this.velocityIdenticallyZero ? 0 : 20.0;
         this.stepCount = 0;
         this.simTime = 0;
         this.uiPreviewInkVolume = 0;
@@ -1691,6 +1795,9 @@ export class SimulationEngine {
           uiPreviewInkVolume: backupUiPreviewInkVolume,
           timelineDisabledIndices: [...backupDisabled],
           timelineHeadIndex: backupHead,
+          velocityIdenticallyZero: backupVelocityIdenticallyZero,
+          velDecayUpperBound: backupVelDecayUpperBound,
+          ...(backupCombChain ? { combChain: backupCombChain } : {}),
         });
         this.gpu.device.queue.submit([snapEnc.finish()]);
       }
@@ -1746,17 +1853,28 @@ export class SimulationEngine {
       this.grid.solid.write(this.solidCpu);
       this.solver.markSolidDirty();
 
+      const hasCombChain = Boolean(backupCombChain && backupCombChain.length > 0);
       const restoreEnc = this.gpu.device.createCommandEncoder({
         label: 'timeline:rollback-restore',
       });
-      this.flowMap.dye.read.copyFrom(restoreEnc, backupDye);
+      (hasCombChain ? this.flowMap.dyeInit : this.flowMap.dye.read).copyFrom(restoreEnc, backupDye);
       this.grid.u.read.copyFrom(restoreEnc, backupU);
       this.grid.v.read.copyFrom(restoreEnc, backupV);
-      this.encodePostStateRestore(restoreEnc, false);
+      this.encodePostStateRestore(restoreEnc, false, hasCombChain);
       this.grid.p.copyFrom(restoreEnc, backupP);
       this.flowMap.restoreMapStatsReinitCount(restoreEnc, backupMapStats);
       this.pendingVelWindowReset = backupPendingVelWindowReset;
+      this.velocityIdenticallyZero = backupVelocityIdenticallyZero;
+      this.velDecayUpperBound = backupVelDecayUpperBound;
       this.gpu.device.queue.submit([restoreEnc.finish()]);
+      if (hasCombChain) {
+        await this.combSystem.restoreAndDispatchChain(
+          backupCombChain!,
+          this.grid,
+          this.flowMap,
+          this.config,
+        );
+      }
 
       this.stepCount = backupStepCount;
       this.simTime = backupSimTime;
@@ -2064,6 +2182,10 @@ export class SimulationEngine {
           this.encodeBoundaryAndProject(encoder, Math.max(this.config.mgpcgIters, 12), 2);
           this.flowMap.resetVelocityWindow(encoder, this.grid);
           this.pendingVelWindowReset = false;
+          if (this.config.bcX === 'inflow' || this.config.bcY === 'inflow') {
+            this.velocityIdenticallyZero = false;
+            this.velDecayUpperBound = Math.max(this.velDecayUpperBound, 20.0);
+          }
           if (bcChanged || advectionChanged || inkDiffusionToggled) {
             this.flowMap.resetInkMaps(encoder, true, false);
           }
@@ -2464,6 +2586,9 @@ export class SimulationEngine {
     const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
     const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
     const backupPendingVelWindowReset = this.pendingVelWindowReset;
+    const backupVelocityIdenticallyZero = this.velocityIdenticallyZero;
+    const backupVelDecayUpperBound = this.velDecayUpperBound;
+    const backupCombChain = this.flowMap.isDeferredInkActive ? this.combSystem.snapshotChain() : null;
 
     const backupN = this.grid.n;
     const backupM = this.flowMap.inkRes;
@@ -2472,7 +2597,7 @@ export class SimulationEngine {
     const backupV = new StorageBuffer(this.gpu, 'workflow:backup:v', backupN * (backupN + 1), 4);
     {
       const capEnc = this.gpu.device.createCommandEncoder({ label: 'workflow:backup-capture' });
-      backupDye.copyFrom(capEnc, this.flowMap.dye.read);
+      backupDye.copyFrom(capEnc, backupCombChain ? this.flowMap.dyeInit : this.flowMap.dye.read);
       backupU.copyFrom(capEnc, this.grid.u.read);
       backupV.copyFrom(capEnc, this.grid.v.read);
       this.gpu.device.queue.submit([capEnc.finish()]);
@@ -2532,6 +2657,9 @@ export class SimulationEngine {
           uiPreviewInkVolume: backupUiPreviewInkVolume,
           timelineDisabledIndices: backupDisabled,
           timelineHeadIndex: backupHead,
+          velocityIdenticallyZero: backupVelocityIdenticallyZero,
+          velDecayUpperBound: backupVelDecayUpperBound,
+          ...(backupCombChain ? { combChain: backupCombChain } : {}),
         });
         this.gpu.device.queue.submit([snapEnc.finish()]);
         this.emitUndoChange();
@@ -2580,13 +2708,24 @@ export class SimulationEngine {
       this.grid.solid.write(this.solidCpu);
       this.solver.markSolidDirty();
 
+      const hasCombChain = Boolean(backupCombChain && backupCombChain.length > 0);
       const restoreEnc = this.gpu.device.createCommandEncoder({ label: 'workflow:rollback-restore' });
-      this.flowMap.dye.read.copyFrom(restoreEnc, backupDye);
+      (hasCombChain ? this.flowMap.dyeInit : this.flowMap.dye.read).copyFrom(restoreEnc, backupDye);
       this.grid.u.read.copyFrom(restoreEnc, backupU);
       this.grid.v.read.copyFrom(restoreEnc, backupV);
-      this.encodePostStateRestore(restoreEnc, false);
+      this.encodePostStateRestore(restoreEnc, false, hasCombChain);
       this.pendingVelWindowReset = backupPendingVelWindowReset;
+      this.velocityIdenticallyZero = backupVelocityIdenticallyZero;
+      this.velDecayUpperBound = backupVelDecayUpperBound;
       this.gpu.device.queue.submit([restoreEnc.finish()]);
+      if (hasCombChain) {
+        await this.combSystem.restoreAndDispatchChain(
+          backupCombChain!,
+          this.grid,
+          this.flowMap,
+          this.config,
+        );
+      }
 
       this.stepCount = backupStepCount;
       this.simTime = backupSimTime;
@@ -2724,6 +2863,9 @@ export class SimulationEngine {
       }
       this.gpu.device.queue.submit([encoder.finish()]);
     }
+    const hasInflow = this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
+    this.velocityIdenticallyZero = name === 'stone' && !hasInflow;
+    this.velDecayUpperBound = this.velocityIdenticallyZero ? 0 : hasInflow ? 20.0 : 10.0;
 
     if (name === 'stone' && !skipStoneDrops) {
       const stoneDrops = generateStoneDrops(
@@ -3093,6 +3235,42 @@ export class SimulationEngine {
    * Advances the simulation by a single timestep on the GPU.
    */
   encodeStep(encoder: GPUCommandEncoder, dt = this.config.dt): void {
+    const hasBuoyancy = Math.abs(this.config.buoyancy) > 1e-9;
+    const hasShearJet = this.config.shearJetStrength > 1e-9;
+    const hasOutflow = this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
+    if (hasBuoyancy || hasShearJet || hasOutflow) {
+      this.velocityIdenticallyZero = false;
+      this.velDecayUpperBound = Math.max(this.velDecayUpperBound, 20.0);
+    } else if (
+      !this.velocityIdenticallyZero &&
+      this.config.damping > 1e-9 &&
+      Number.isFinite(this.velDecayUpperBound)
+    ) {
+      this.velDecayUpperBound *= Math.exp(-this.config.damping * dt);
+      if (this.velDecayUpperBound < 1e-5) {
+        // Exponential damping has extinguished residual velocity (< 1e-5): snap MAC fields to
+        // exact zero so subsequent analytic combs regain zero-blur deferred still-bath chaining.
+        this.grid.u.clearBoth(encoder);
+        this.grid.v.clearBoth(encoder);
+        this.grid.p.clear(encoder);
+        this.grid.div.clear(encoder);
+        this.grid.vort.clear(encoder);
+        this.flowMap.resetVelocityWindow(encoder, this.grid);
+        this.pendingVelWindowReset = false;
+        this.velocityIdenticallyZero = true;
+        this.velDecayUpperBound = 0;
+      }
+    }
+    if (this.velocityIdenticallyZero && this.config.inkDiffusion <= 1e-9) {
+      // Still bath (u === 0, v === 0, zero forcing, zero ink diffusion): exact PDE evolution is
+      // identity. Clear pressure (e.g. from prior physics drops) without baking any deferred comb chain.
+      this.grid.p.clear(encoder);
+      this.stepCount++;
+      this.simTime += dt;
+      this.markStateDirty();
+      return;
+    }
+
     this.writeSimParams(dt);
 
     if (this.pendingVelWindowReset) {
@@ -3100,15 +3278,11 @@ export class SimulationEngine {
       this.pendingVelWindowReset = false;
     }
 
-    const hasBuoyancy = Math.abs(this.config.buoyancy) > 1e-9;
-    const hasShearJet = this.config.shearJetStrength > 1e-9;
     const hasViscosity = this.config.viscosity > 1e-9 || this.config.thicknessViscosity > 1e-9;
 
     if (this.config.advectionMode === 'lfm') {
       // Prepare shared full-step LFM uniform once for this command encoder
       this.flowMap.prepareLfmStepUniform(this.config, dt);
-
-      const hasOutflow = this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
 
       // 1. Midpoint velocity predictor u^k -> u^{k+1/2} (RK2 SL half-step + half buoyancy/shear + MGPCG)
       this.encodeSemiLagrangianVelAdvect(encoder, this.simParamsHalfBuf);
@@ -3248,6 +3422,7 @@ export class SimulationEngine {
   }
 
   private submitStirDispatch(op: Extract<RecipeOp, { type: 'stir' }>): void {
+    this.markVelocityActive(op.strength * 8.0);
     const n = this.grid.n;
     const dx = op.x1 - op.x0;
     const dy = op.y1 - op.y0;
@@ -3586,6 +3761,7 @@ export class SimulationEngine {
         for (let k = runStart; k < i; k++) {
           const cur = ops[k] as Extract<RecipeOp, { type: 'velocity-brush' }>;
           const isLast = k === i - 1;
+          this.markVelocityActive(cur.strength * 4.0);
           this.velocityField.submitVelocityBrush(
             this.grid,
             boundaryModeToInt(this.config.bcX),
@@ -3721,6 +3897,7 @@ export class SimulationEngine {
       }
 
       case 'velocity-brush': {
+        this.markVelocityActive(op.strength * 4.0);
         this.velocityField.submitVelocityBrush(
           this.grid,
           boundaryModeToInt(this.config.bcX),
@@ -3741,6 +3918,13 @@ export class SimulationEngine {
       }
 
       case 'apply-velocity-field': {
+        const fieldStrength = op.field.strength ?? 1.0;
+        let maxComp = 0;
+        for (let k = 0; k < op.field.vectors.length; k++) {
+          const a = Math.abs(op.field.vectors[k]);
+          if (a > maxComp) maxComp = a;
+        }
+        this.markVelocityActive(Math.max(1.0, maxComp * Math.SQRT2 * fieldStrength * 4.0));
         this.velocityField.submitInjectVelocityField(
           this.grid,
           boundaryModeToInt(this.config.bcX),
@@ -3984,8 +4168,12 @@ export class SimulationEngine {
         const mode = op.mode ?? this.config.combMode;
         const tineWidthScale = op.tineWidthScale ?? this.config.combTineWidthScale;
         const passes = generateCombPattern(op.name, tineWidthScale, mode);
-        for (const pass of passes) {
-          await this.executeCombPassUnlocked(pass, pass.mode ?? mode);
+        if (passes.every((pass) => (pass.mode ?? mode) === 'analytic')) {
+          await this.combSystem.submitAnalyticCombPasses(passes, this.grid, this.flowMap, this.config);
+        } else {
+          for (const pass of passes) {
+            await this.executeCombPassUnlocked(pass, pass.mode ?? mode);
+          }
         }
         loggedOverride = {
           type: 'comb-pattern',
@@ -4005,6 +4193,9 @@ export class SimulationEngine {
             : (this.config.seed + ++this.curlNoiseSeedCounter * 7919) | 0;
         const steps = op.steps ?? 0;
 
+        if (strength > 0) {
+          this.markVelocityActive(strength * 4.0);
+        }
         this.combSystem.submitCurlNoise(
           this.grid,
           this.config,
@@ -4200,6 +4391,9 @@ export class SimulationEngine {
       const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
       const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
       const backupPendingVelWindowReset = this.pendingVelWindowReset;
+      const backupVelocityIdenticallyZero = this.velocityIdenticallyZero;
+      const backupVelDecayUpperBound = this.velDecayUpperBound;
+      const backupCombChain = this.flowMap.isDeferredInkActive ? this.combSystem.snapshotChain() : null;
 
       const backupN = this.grid.n;
       const backupM = this.flowMap.inkRes;
@@ -4227,7 +4421,7 @@ export class SimulationEngine {
 
       {
         const capEnc = this.gpu.device.createCommandEncoder({ label: 'recipe:backup-capture' });
-        backupDye.copyFrom(capEnc, this.flowMap.dye.read);
+        backupDye.copyFrom(capEnc, backupCombChain ? this.flowMap.dyeInit : this.flowMap.dye.read);
         backupU.copyFrom(capEnc, this.grid.u.read);
         backupV.copyFrom(capEnc, this.grid.v.read);
         backupP.copyFrom(capEnc, this.grid.p);
@@ -4375,15 +4569,26 @@ export class SimulationEngine {
         this.grid.solid.write(this.solidCpu);
         this.solver.markSolidDirty();
 
+        const hasCombChain = Boolean(backupCombChain && backupCombChain.length > 0);
         const restoreEnc = this.gpu.device.createCommandEncoder({ label: 'recipe:rollback-restore' });
-        this.flowMap.dye.read.copyFrom(restoreEnc, backupDye);
+        (hasCombChain ? this.flowMap.dyeInit : this.flowMap.dye.read).copyFrom(restoreEnc, backupDye);
         this.grid.u.read.copyFrom(restoreEnc, backupU);
         this.grid.v.read.copyFrom(restoreEnc, backupV);
-        this.encodePostStateRestore(restoreEnc, false);
+        this.encodePostStateRestore(restoreEnc, false, hasCombChain);
         this.grid.p.copyFrom(restoreEnc, backupP);
         this.flowMap.restoreMapStatsReinitCount(restoreEnc, backupMapStats);
         this.pendingVelWindowReset = backupPendingVelWindowReset;
+        this.velocityIdenticallyZero = backupVelocityIdenticallyZero;
+        this.velDecayUpperBound = backupVelDecayUpperBound;
         this.gpu.device.queue.submit([restoreEnc.finish()]);
+        if (hasCombChain) {
+          await this.combSystem.restoreAndDispatchChain(
+            backupCombChain!,
+            this.grid,
+            this.flowMap,
+            this.config,
+          );
+        }
 
         this.stepCount = backupStepCount;
         this.simTime = backupSimTime;
@@ -4445,8 +4650,11 @@ export class SimulationEngine {
     return this.runExclusive(async () => {
       const nanVal = new Float32Array([Number.NaN]);
       if (field === 'u') {
+        this.velocityIdenticallyZero = false;
+        this.velDecayUpperBound = Number.POSITIVE_INFINITY;
         this.grid.u.read.write(nanVal, 0);
       } else {
+        this.flowMap.invalidateDeferredInk();
         this.flowMap.dye.read.write(nanVal, 0);
         this.flowMap.markInkNanDirty();
       }
@@ -4591,6 +4799,9 @@ export class SimulationEngine {
       const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
       const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
       const backupPendingVelWindowReset = this.pendingVelWindowReset;
+      const backupVelocityIdenticallyZero = this.velocityIdenticallyZero;
+      const backupVelDecayUpperBound = this.velDecayUpperBound;
+      const backupCombChain = this.flowMap.isDeferredInkActive ? this.combSystem.snapshotChain() : null;
       const backupN = this.grid.n;
       const backupM = this.flowMap.inkRes;
 
@@ -4620,7 +4831,7 @@ export class SimulationEngine {
 
       {
         const capEnc = this.gpu.device.createCommandEncoder({ label: 'print:backup-capture' });
-        backupDye.copyFrom(capEnc, this.flowMap.dye.read);
+        backupDye.copyFrom(capEnc, backupCombChain ? this.flowMap.dyeInit : this.flowMap.dye.read);
         backupU.copyFrom(capEnc, this.grid.u.read);
         backupV.copyFrom(capEnc, this.grid.v.read);
         backupP.copyFrom(capEnc, this.grid.p);
@@ -4699,17 +4910,28 @@ export class SimulationEngine {
           this.grid.solid.write(this.solidCpu);
           this.solver.markSolidDirty();
 
+          const hasCombChain = Boolean(backupCombChain && backupCombChain.length > 0);
           const restoreEnc = this.gpu.device.createCommandEncoder({
             label: 'print:rollback-restore',
           });
-          this.flowMap.dye.read.copyFrom(restoreEnc, backupDye);
+          (hasCombChain ? this.flowMap.dyeInit : this.flowMap.dye.read).copyFrom(restoreEnc, backupDye);
           this.grid.u.read.copyFrom(restoreEnc, backupU);
           this.grid.v.read.copyFrom(restoreEnc, backupV);
-          this.encodePostStateRestore(restoreEnc, false);
+          this.encodePostStateRestore(restoreEnc, false, hasCombChain);
           this.grid.p.copyFrom(restoreEnc, backupP);
           this.flowMap.restoreMapStatsReinitCount(restoreEnc, backupMapStats);
           this.pendingVelWindowReset = backupPendingVelWindowReset;
+          this.velocityIdenticallyZero = backupVelocityIdenticallyZero;
+          this.velDecayUpperBound = backupVelDecayUpperBound;
           this.gpu.device.queue.submit([restoreEnc.finish()]);
+          if (hasCombChain) {
+            await this.combSystem.restoreAndDispatchChain(
+              backupCombChain!,
+              this.grid,
+              this.flowMap,
+              this.config,
+            );
+          }
 
           this.stepCount = backupStepCount;
           this.simTime = backupSimTime;
@@ -4895,6 +5117,14 @@ export class SimulationEngine {
     }
     if (mode === 'hybrid') {
       await this.combSystem.submitAnalyticCombPass(pass, this.grid, this.flowMap, this.config);
+      if (this.config.combWakeStrength > 0) {
+        const passSpeed = pass.speed ?? 1.0;
+        let speedSum = 0;
+        for (const s of pass.strokes) {
+          speedSum += Math.abs(s.speed ?? passSpeed);
+        }
+        this.markVelocityActive(this.config.combWakeStrength * Math.max(1.0, speedSum) * 4.0);
+      }
       this.combSystem.submitHybridWakeImpulse(pass, this.grid, this.config, (encoder) => {
         // 2-iter residual polish eliminates the f32 cancellation / rho0*1e-12 stopping floor
         // caused by strong localized source/sink divergence at comb stroke endpoints.
@@ -4906,11 +5136,16 @@ export class SimulationEngine {
       return;
     }
     // Physical mode: immersed-boundary moving cylindrical tines stepping through the fluid solver
+    this.markVelocityActive(10.0);
     await this.combSystem.runPhysicalCombPass(
       pass,
       this.grid,
       this.config,
       (subDt) => {
+        // Every physical substep injects fresh moving-tine velocity (up to 3.5); refresh the
+        // quiescence upper bound so strong damping cannot extinguish the comb mid-sweep.
+        this.velocityIdenticallyZero = false;
+        this.velDecayUpperBound = Math.max(this.velDecayUpperBound, 10.0);
         const encoder = this.gpu.device.createCommandEncoder({ label: `combs:physical-step:${this.stepCount}` });
         this.encodeStep(encoder, subDt);
         this.gpu.device.queue.submit([encoder.finish()]);

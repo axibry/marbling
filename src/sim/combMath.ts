@@ -69,6 +69,18 @@ export interface CombPass {
 export const MIXWELL_MASK_R_FACTOR = 10.0;
 /** Cap on support radius (< 0.5) so at most one periodic image lies inside support. */
 export const MIXWELL_MAX_RMAX = 0.48;
+/**
+ * Smooth divergence-free tine core regularization factor `alpha = delta / r_tine` in
+ * `psi = (d x v) * (1 - sqrt(r^2 + delta^2) / sqrt(r^2 + r_tine^2))`.
+ * Replaces the C^0 cone cusp (infinite stagnation stretch at r = 0) with a C^infinity smooth
+ * core (`u(0) = (1 - alpha) * d`) while keeping `div(u) === 0` and `det(J) === 1` identically.
+ */
+export const MIXWELL_CORE_REGULARIZATION = 0.20;
+/**
+ * Regularized core floor `y = sqrt((|h|/r)^2 + eps^2)` for 1D infinite-line Maxwell drift,
+ * calibrated to match the finite smooth-core centerline drift (`~3.805 * r` at `alpha = 0.20`).
+ */
+export const MIXWELL_RD1D_CORE_EPS = 0.0241;
 /** Adaptive midpoint step factor (dL = min(distLeft, STEP_FACTOR * max(r, R))). */
 export const MIXWELL_ADAPTIVE_STEP_FACTOR = 0.14;
 /** Safety iteration cap for adaptive RK2 integration (paired with completion step floor). */
@@ -118,13 +130,14 @@ export function mixwellTineRemovalMap(x: number, y: number, r: number): [number,
 
 /**
  * Matched 3-regime series approximation to Maxwell's 1D infinite-cylinder reverse drift
- * (`rdLine1DS` from MixwellBrush.glsl, James & James 2026, MIT License).
+ * (`rdLine1DS` from MixwellBrush.glsl, James & James 2026, MIT License) with smooth
+ * finite-core regularization (`MIXWELL_RD1D_CORE_EPS`) to prevent sub-pixel centerline spikes.
  * Returns negative reverse-drift scalar along the forward stroke direction `dir`.
  */
-export function mixwellRdLine1D(height: number, r: number): number {
+export function mixwellRdLine1D(height: number, r: number, coreEps = MIXWELL_RD1D_CORE_EPS): number {
   const rr = Math.max(r, 1e-5);
   const yRaw = Math.abs(height) / rr;
-  const eps = 0.002;
+  const eps = Math.max(coreEps, 1e-4);
   const y = Math.sqrt(yRaw * yRaw + eps * eps);
 
   let dx = 0;
@@ -160,7 +173,7 @@ export function mixwellRdLine1D(height: number, r: number): number {
 /**
  * Exact regularized Mixwell Brush matrix K(v; eps) (`getMixwellBrushMatrix`, James & James 2026).
  * Returns [Kxx, Kxy, Kyx, Kyy]. For any brush velocity d, u(v) = K(v; eps) d satisfies
- * div(u) === 0 identically everywhere and u(0) = d (cusped no-slip core).
+ * div(u) === 0 identically everywhere and u(0) = d (canonical unsmoothed core).
  */
 export function mixwellBrushMatrix(
   vx: number,
@@ -188,15 +201,18 @@ export function mixwellBrushMatrix(
 
 /**
  * Exact divergence-free compact-support Mixwell brush velocity:
- *   u = curl(w(R) * psi(v; d, eps))
- * where psi(v; d, eps) = (v . d_perp) * (1 - R / sqrt(R^2 + eps^2)) is the exact
- * streamfunction of `mixwellBrushMatrix`, and w(R) is a C^3 septic cutoff on [0.5*Rmax, Rmax]
- * so u is C^2 smooth across both cutoff circles.
+ *   u = curl(w(R) * psi_alpha(v; d, eps))
+ * where
+ *   psi_alpha(v; d, eps) = (d x v) * (1 - sqrt(r^2 + (alpha * eps)^2) / sqrt(r^2 + eps^2))
+ * is a C^infinity-regularized streamfunction (`alpha = MIXWELL_CORE_REGULARIZATION`, reducing
+ * identically to the canonical Mixwell kernel as `alpha -> 0`), and w(R) is a C^3 septic cutoff
+ * on [0.5*Rmax, Rmax] so u is C^2 smooth across both cutoff circles.
  *
  * Properties:
- * - Identically equal to K(v; eps) * d inside R <= 0.5 * Rmax
+ * - C^infinity smooth at v = 0 with finite peak speed u(0) = (1 - alpha) * d (eliminates
+ *   unphysical infinite stagnation stretch & sub-pixel centerline aliasing)
  * - Identically 0 for R >= Rmax
- * - Identically divergence-free (div u === 0) everywhere, including inside the cutoff band
+ * - Identically divergence-free (div u === 0, det J === 1) everywhere
  */
 export function mixwellWindowedBrushVel(
   vx: number,
@@ -205,6 +221,7 @@ export function mixwellWindowedBrushVel(
   dy: number,
   eps: number,
   rMax = mixwellSupportRadius(eps),
+  coreAlpha = MIXWELL_CORE_REGULARIZATION,
 ): [number, number] {
   const r2 = vx * vx + vy * vy;
   if (r2 >= rMax * rMax) {
@@ -212,24 +229,42 @@ export function mixwellWindowedBrushVel(
   }
   const e = Math.max(eps, 1e-5);
   const e2 = e * e;
+  const alpha = Math.max(0, Math.min(0.95, coreAlpha));
+  const delta = alpha * e;
+  const d2 = delta * delta;
   const s = r2 + e2;
   const invSqrtS = 1.0 / Math.sqrt(s);
-  const invD = invSqrtS / s;
 
-  const R = Math.sqrt(r2);
-  const invR = R > 1e-10 ? 1.0 / R : 0.0;
-
-  const Afd = 1.0 - R * (r2 + 2.0 * e2) * invD;
-  const Bfd = R > 1e-10 ? e2 * invR * invD : 0.0;
-  const vDotD = vx * dx + vy * dy;
-  const kx = Afd * dx + Bfd * vDotD * vx;
-  const ky = Afd * dy + Bfd * vDotD * vy;
+  const cross = -vx * dy + vy * dx;
+  let f: number;
+  let kx: number;
+  let ky: number;
+  if (d2 > 0) {
+    const sqrtQ = Math.sqrt(r2 + d2);
+    f = 1.0 - sqrtQ * invSqrtS;
+    const df = (-0.5 * (e2 - d2) * invSqrtS) / (sqrtQ * s);
+    const scale = 2.0 * cross * df;
+    kx = f * dx + scale * vy;
+    ky = f * dy - scale * vx;
+  } else {
+    const R = Math.sqrt(r2);
+    const invD = invSqrtS / s;
+    const invR = R > 1e-10 ? 1.0 / R : 0.0;
+    const Afd = 1.0 - R * (r2 + 2.0 * e2) * invD;
+    const Bfd = R > 1e-10 ? e2 * invR * invD : 0.0;
+    const vDotD = vx * dx + vy * dy;
+    f = 1.0 - R * invSqrtS;
+    kx = Afd * dx + Bfd * vDotD * vx;
+    ky = Afd * dy + Bfd * vDotD * vy;
+  }
 
   const rIn = 0.5 * rMax;
-  if (R <= rIn) {
+  if (r2 <= rIn * rIn) {
     return [kx, ky];
   }
 
+  const R = Math.sqrt(r2);
+  const invR = 1.0 / Math.max(R, 1e-10);
   const span = Math.max(rMax - rIn, 1e-6);
   const t = (R - rIn) / span;
   const om = 1.0 - t;
@@ -239,8 +274,7 @@ export function mixwellWindowedBrushVel(
   const w = 1.0 - t3 * t * (35.0 - 84.0 * t + 70.0 * t2 - 20.0 * t3);
   const dwdr = (-140.0 * t3 * om * om * om) / span;
 
-  // psi = (v . d_perp) * (1 - R / sqrt(s)), where d_perp = (-dy, dx)
-  const psi = (-vx * dy + vy * dx) * (1.0 - R * invSqrtS);
+  const psi = cross * f;
   const corr = psi * dwdr * invR;
   return [w * kx + corr * vy, w * ky - corr * vx];
 }
@@ -273,6 +307,7 @@ export function evalMixwellBoundaryVel(
   radius: number,
   bcX: BoundaryMode,
   bcY: BoundaryMode,
+  coreAlpha = MIXWELL_CORE_REGULARIZATION,
 ): [number, number] {
   if ((bcX === 'walled' && (bx < 0 || bx > 1)) || (bcY === 'walled' && (by < 0 || by > 1))) {
     return [0, 0];
@@ -300,7 +335,7 @@ export function evalMixwellBoundaryVel(
       const dy = bcY === 'periodic' ? wrapDelta(py - imgBy) : py - imgBy;
       if (dx * dx + dy * dy >= rMax * rMax) continue;
 
-      const [wx, wy] = mixwellWindowedBrushVel(dx, dy, imgVx, imgVy, radius, rMax);
+      const [wx, wy] = mixwellWindowedBrushVel(dx, dy, imgVx, imgVy, radius, rMax, coreAlpha);
       ux += wx;
       uy += wy;
     }
@@ -337,6 +372,7 @@ export function evalMixwellSegmentReverseDrift(
   by: number,
   bcX: BoundaryMode = 'periodic',
   bcY: BoundaryMode = 'periodic',
+  coreAlpha = MIXWELL_CORE_REGULARIZATION,
 ): [number, number] {
   const revX = ax - bx;
   const revY = ay - by;
@@ -360,12 +396,23 @@ export function evalMixwellSegmentReverseDrift(
 
     const dbx = dL * dirX;
     const dby = dL * dirY;
-    const [u1x, u1y] = evalMixwellBoundaryVel(px, py, cx, cy, dbx, dby, radius, bcX, bcY);
+    const [u1x, u1y] = evalMixwellBoundaryVel(px, py, cx, cy, dbx, dby, radius, bcX, bcY, coreAlpha);
     const pmidX = px + 0.5 * u1x;
     const pmidY = py + 0.5 * u1y;
     const cmidX = cx + 0.5 * dbx;
     const cmidY = cy + 0.5 * dby;
-    const [u2x, u2y] = evalMixwellBoundaryVel(pmidX, pmidY, cmidX, cmidY, dbx, dby, radius, bcX, bcY);
+    const [u2x, u2y] = evalMixwellBoundaryVel(
+      pmidX,
+      pmidY,
+      cmidX,
+      cmidY,
+      dbx,
+      dby,
+      radius,
+      bcX,
+      bcY,
+      coreAlpha,
+    );
 
     px += u2x;
     py += u2y;
@@ -478,7 +525,7 @@ export interface MixwellCullingMetrics {
 
 /**
  * Deterministic CPU reference of the per-pixel AABB near-list culling performed by
- * `apply_comb_mixwell_pass` in `combs.wgsl`. Guards culling efficiency without machine-speed timing flakes.
+ * `apply_comb_chain_pass` in `combs.wgsl`. Guards culling efficiency without machine-speed timing flakes.
  */
 export function measureMixwellPassCulling(
   pass: CombPass,
@@ -559,6 +606,61 @@ export function isInfinitePeriodicLinePass(
 }
 
 /**
+ * 5-tap center + Rotated Grid Super-Sampling (RGSS) sub-pixel offsets (matching `combs.wgsl`).
+ * Zero-mean, 90° rotationally symmetric, and projects onto 5 evenly spaced diagonals (every
+ * 0.177 px along both ±45° axes) so sub-pixel diagonal tendrils cannot thread between taps.
+ */
+export const MIXWELL_RGSS_OFFSETS: readonly [number, number][] = [
+  [0.0, 0.0],
+  [-0.375, -0.125],
+  [0.125, -0.375],
+  [-0.125, 0.375],
+  [0.375, 0.125],
+];
+
+/**
+ * 2-tier 9-tap sub-pixel stencil (matching `combs.wgsl`):
+ * - Indices 0..4: center + 4 RGSS offsets (Tier 1, 5-tap average)
+ * - Indices 5..8: 4 complementary mirrored RGSS offsets (Tier 2, 9-tap average on high-stretch tips)
+ * Zero-mean, 90° rotational + mirror symmetric, and strictly inside [-0.375, +0.375]^2 so thin
+ * tendrils cannot thread through gaps at any stroke angle (including 15°/30°/55°).
+ */
+export const MIXWELL_SUPERSAMPLE_TAPS_9: readonly [number, number][] = [
+  ...MIXWELL_RGSS_OFFSETS,
+  [-0.125, -0.375],
+  [0.375, -0.125],
+  [-0.375, 0.125],
+  [0.125, 0.375],
+];
+
+/** Smoothstep stretch thresholds (in pullback-pixels per output-pixel) for Tier-1 (5-tap) & Tier-2 (9-tap). */
+export const MIXWELL_STRETCH_BLEND5_LO = 1.5;
+export const MIXWELL_STRETCH_BLEND5_HI = 2.2;
+export const MIXWELL_STRETCH_BLEND9_LO = 2.5;
+export const MIXWELL_STRETCH_BLEND9_HI = 3.5;
+
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(edge1 - edge0, 1e-6)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Computes smooth 2-tier supersampling blend factors from local pullback Jacobian stretch:
+ * - `stretch <= 1.5` (e.g. unstretched flanks or back-and-forth combs that canceled out): `blend5 = 0` (100% crisp 1-tap).
+ * - `1.5 < stretch < 2.2`: smooth ramp from 1-tap to 5-tap center+RGSS.
+ * - `stretch > 2.5`: smooth ramp from 5-tap to 9-tap on heavily compressed tendril tips.
+ */
+export function computeCombStretchBlends(stretch: number): { blend5: number; blend9: number } {
+  if (!Number.isFinite(stretch) || stretch <= MIXWELL_STRETCH_BLEND5_LO) {
+    return { blend5: 0, blend9: 0 };
+  }
+  return {
+    blend5: smoothstep01(MIXWELL_STRETCH_BLEND5_LO, MIXWELL_STRETCH_BLEND5_HI, stretch),
+    blend9: smoothstep01(MIXWELL_STRETCH_BLEND9_LO, MIXWELL_STRETCH_BLEND9_HI, stretch),
+  };
+}
+
+/**
  * Evaluates backward pullback coordinate (p_src_x, p_src_y) for an entire simultaneous CombPass.
  * - Uses exact 1D Maxwell drift (`mixwellRdLine1D`, summed across k = -1, 0, 1 perpendicular
  *   periodic images) for infinite periodic straight passes.
@@ -572,6 +674,7 @@ export function evalMixwellPassPullback(
   pass: CombPass,
   bcX: BoundaryMode = 'periodic',
   bcY: BoundaryMode = 'periodic',
+  coreAlpha = MIXWELL_CORE_REGULARIZATION,
 ): [number, number] {
   const inf = isInfinitePeriodicLinePass(pass, bcX, bcY);
   if (inf) {
@@ -669,7 +772,18 @@ export function evalMixwellPassPullback(
       const sy = b1y - b0y[k];
       dbx[k] = sx;
       dby[k] = sy;
-      const [vx, vy] = evalMixwellBoundaryVel(px, py, b0x[k], b0y[k], sx, sy, s.radius, bcX, bcY);
+      const [vx, vy] = evalMixwellBoundaryVel(
+        px,
+        py,
+        b0x[k],
+        b0y[k],
+        sx,
+        sy,
+        s.radius,
+        bcX,
+        bcY,
+        coreAlpha,
+      );
       u1x += vx;
       u1y += vy;
     }
@@ -683,7 +797,18 @@ export function evalMixwellPassPullback(
       const s = strokes[k];
       const bmx = b0x[k] + 0.5 * dbx[k];
       const bmy = b0y[k] + 0.5 * dby[k];
-      const [vx, vy] = evalMixwellBoundaryVel(pmidX, pmidY, bmx, bmy, dbx[k], dby[k], s.radius, bcX, bcY);
+      const [vx, vy] = evalMixwellBoundaryVel(
+        pmidX,
+        pmidY,
+        bmx,
+        bmy,
+        dbx[k],
+        dby[k],
+        s.radius,
+        bcX,
+        bcY,
+        coreAlpha,
+      );
       u2x += vx;
       u2y += vy;
     }
@@ -693,6 +818,30 @@ export function evalMixwellPassPullback(
     t = tNext;
   }
 
+  return [
+    bcX === 'periodic' ? wrapUnit(px) : clampUnit(px),
+    bcY === 'periodic' ? wrapUnit(py) : clampUnit(py),
+  ];
+}
+
+/**
+ * Pure CPU reference for a deferred analytic comb chain (`passes[0], ..., passes[k-1]` applied in
+ * chronological order): composes exact backward pullbacks in reverse order (`passes[k-1] -> ... -> passes[0]`)
+ * so consecutive comb passes sample the pre-chain base ink only once without cumulative blur.
+ */
+export function evalMixwellChainPullback(
+  px0: number,
+  py0: number,
+  passes: readonly CombPass[],
+  bcX: BoundaryMode = 'periodic',
+  bcY: BoundaryMode = 'periodic',
+  coreAlpha = MIXWELL_CORE_REGULARIZATION,
+): [number, number] {
+  let px = px0;
+  let py = py0;
+  for (let i = passes.length - 1; i >= 0; i--) {
+    [px, py] = evalMixwellPassPullback(px, py, passes[i], bcX, bcY, coreAlpha);
+  }
   return [
     bcX === 'periodic' ? wrapUnit(px) : clampUnit(px),
     bcY === 'periodic' ? wrapUnit(py) : clampUnit(py),

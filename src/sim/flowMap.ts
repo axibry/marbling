@@ -70,6 +70,8 @@ export class FlowMapSystem {
   private inkMapsIdentity = true;
   private inkMapsStale = false;
   private inkNanDirty = true;
+  private deferredInkActive = false;
+  private onDeferredInkClear: (() => void) | null = null;
 
   // Pre-allocated uniform buffers (never overwritten twice in one command encoder)
   private readonly lfmMidBuoyUniform: UniformBuffer;
@@ -340,6 +342,7 @@ export class FlowMapSystem {
     this.inkMapsIdentity = true;
     this.inkMapsStale = false;
     this.inkNanDirty = true;
+    this.invalidateDeferredInk();
     this.clearBindCaches();
 
     oldDye.destroy();
@@ -440,6 +443,7 @@ export class FlowMapSystem {
    * When `clearStats` is false, zeroes `maxDistBits` while preserving cumulative `inkReinitCount`.
    */
   resetInkMaps(encoder: GPUCommandEncoder, copyDyeToInit: boolean, clearStats = true): void {
+    this.invalidateDeferredInk();
     if (copyDyeToInit) {
       this._dyeInit.copyFrom(encoder, this._dye.read);
       this._dyeBase.copyFrom(encoder, this._dye.read);
@@ -475,11 +479,74 @@ export class FlowMapSystem {
     encoder.copyBufferToBuffer(src.buffer, 4, this.mapStats.buffer, 4, 4);
   }
 
+  /** True when `dye.read` holds a deferred analytic comb chain evaluated over untouched `dyeInit`. */
+  get isDeferredInkActive(): boolean {
+    return this.deferredInkActive;
+  }
+
+  /**
+   * Begins or continues a deferred analytic comb chain over untouched `dyeInit`.
+   * On the first pass of a chain (`!deferredInkActive`) or when `forceRebase` is true
+   * (e.g. chain cap reached or boundary mode changed), rebases `dye.read -> dyeInit/dyeBase`,
+   * invokes any prior clear callback, and resets fluid flow maps to identity so `dyeInit`
+   * is guaranteed to match live ink.
+   */
+  beginDeferredInk(encoder: GPUCommandEncoder, onClear: () => void, forceRebase = false): void {
+    if (!this.deferredInkActive || forceRebase) {
+      this.resetInkMaps(encoder, true, false);
+      this.deferredInkActive = true;
+    }
+    this.onDeferredInkClear = onClear;
+  }
+
+  /** Mirrors `dyeInit -> dyeBase` after restoring a deferred comb chain's pre-chain base ink. */
+  syncDyeBaseFromInit(encoder: GPUCommandEncoder): void {
+    this._dyeBase.copyFrom(encoder, this._dyeInit);
+  }
+
+  /**
+   * Marks deferred comb ownership active over an already-restored `dyeInit` without overwriting
+   * `dyeInit` from `dye.read` (used when restoring a snapshotted comb chain on undo or rollback).
+   */
+  resumeDeferredInk(onClear: () => void): void {
+    this.deferredInkActive = true;
+    this.onDeferredInkClear = onClear;
+  }
+
+  /**
+   * Commits the live deferred comb output (`dye.read`) into `dyeInit`/`dyeBase` and clears the
+   * deferred comb chain before any non-comb ink write or fluid advection step runs.
+   */
+  commitDeferredInk(encoder: GPUCommandEncoder): void {
+    if (!this.deferredInkActive) return;
+    this._dyeInit.copyFrom(encoder, this._dye.read);
+    this._dyeBase.copyFrom(encoder, this._dye.read);
+    this.deferredInkActive = false;
+    const cb = this.onDeferredInkClear;
+    this.onDeferredInkClear = null;
+    cb?.();
+  }
+
+  /**
+   * Clears deferred comb chain ownership without copying `dye.read -> dyeInit` (used when
+   * `dyeInit` is being overwritten, ink buffers are reallocated, or the system is destroyed).
+   */
+  invalidateDeferredInk(): void {
+    if (!this.deferredInkActive && this.onDeferredInkClear === null) return;
+    this.deferredInkActive = false;
+    const cb = this.onDeferredInkClear;
+    this.onDeferredInkClear = null;
+    cb?.();
+  }
+
   /**
    * Bakes current warped `dye.read` into `dyeInit`/`dyeBase` and resets maps to identity before
    * stamping new dye so interactive splats compose cleanly on top of advected marbling.
    */
   bakeInkBeforeSplat(encoder: GPUCommandEncoder): void {
+    if (this.deferredInkActive) {
+      this.commitDeferredInk(encoder);
+    }
     if (!this.inkMapsIdentity) {
       this.resetInkMaps(encoder, true, false);
     }
@@ -489,6 +556,7 @@ export class FlowMapSystem {
    * Mirrors `dye.read -> dyeInit` and `dyeBase` after a dye splat batch while maps are identity.
    */
   syncDyeInitFromRead(encoder: GPUCommandEncoder): void {
+    this.invalidateDeferredInk();
     this._dyeInit.copyFrom(encoder, this._dye.read);
     this._dyeBase.copyFrom(encoder, this._dye.read);
     this.inkNanDirty = true;
@@ -747,6 +815,7 @@ export class FlowMapSystem {
    * to 0 resumes crisp flow maps seamlessly from the current diffused state.
    */
   encodeInkDirectAdvect(encoder: GPUCommandEncoder, grid: MacGrid, cfg: SimConfig, dt: number): void {
+    this.commitDeferredInk(encoder);
     const m = this._inkRes;
     this.writeInkMapUniform(cfg, dt);
     const kernel =
@@ -807,6 +876,7 @@ export class FlowMapSystem {
    * (`advectionMode === 'semi-lagrangian'`).
    */
   encodeInkStep(encoder: GPUCommandEncoder, grid: MacGrid, cfg: SimConfig, dt: number): void {
+    this.commitDeferredInk(encoder);
     const m = this._inkRes;
 
     if (cfg.advectionMode === 'semi-lagrangian') {
@@ -1083,6 +1153,7 @@ export class FlowMapSystem {
   }
 
   destroy(): void {
+    this.invalidateDeferredInk();
     this.uRing.destroy();
     this.vRing.destroy();
     this.duRing.destroy();

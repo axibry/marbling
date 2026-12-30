@@ -1,5 +1,6 @@
 import type { GpuContext } from '../gpu/context';
 import { StorageBuffer } from '../gpu/bufferPool';
+import { cloneCombChain, type CombChainSnapshot } from './combs';
 import { cloneObstacles } from './obstacles';
 import { RECIPE_STATE_KEYS } from './recipeLog';
 import {
@@ -108,6 +109,10 @@ export interface UndoMetadata {
   uiPreviewInkVolume: number;
   timelineDisabledIndices?: number[];
   timelineHeadIndex?: number | null;
+  velocityIdenticallyZero?: boolean;
+  velDecayUpperBound?: number;
+  /** Non-empty when `snap.dye` stores pre-chain `dyeInit` alongside a live deferred analytic comb chain. */
+  combChain?: CombChainSnapshot;
 }
 
 export interface PoppedUndoRestore {
@@ -300,6 +305,15 @@ function cloneUndoMetadata(meta: UndoMetadata): UndoMetadata {
       ? { timelineDisabledIndices: [...meta.timelineDisabledIndices] }
       : {}),
     ...(meta.timelineHeadIndex !== undefined ? { timelineHeadIndex: meta.timelineHeadIndex } : {}),
+    ...(meta.velocityIdenticallyZero !== undefined
+      ? { velocityIdenticallyZero: meta.velocityIdenticallyZero }
+      : {}),
+    ...(meta.velDecayUpperBound !== undefined
+      ? { velDecayUpperBound: meta.velDecayUpperBound }
+      : {}),
+    ...(meta.combChain !== undefined && meta.combChain.length > 0
+      ? { combChain: cloneCombChain(meta.combChain) }
+      : {}),
   };
 }
 

@@ -1,13 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MIXWELL_CORE_REGULARIZATION,
   MIXWELL_GPU_MAX_NEAR_STROKES,
+  MIXWELL_RD1D_CORE_EPS,
+  MIXWELL_RGSS_OFFSETS,
+  MIXWELL_SUPERSAMPLE_TAPS_9,
   VALID_COMB_PATTERNS,
   buildInteractiveCombPass,
   buildInteractiveCombPolylinePass,
+  computeCombStretchBlends,
   computePhysicalCombSubsteps,
   evalCurlNoisePotential,
   evalCurlNoiseVelocity,
   evalMixwellBoundaryVel,
+  evalMixwellChainPullback,
   evalMixwellPassPullback,
   evalMixwellSegmentReverseDrift,
   getCombTineOffsets,
@@ -19,6 +25,12 @@ import {
   mixwellWindowedBrushVel,
   type CombPass,
 } from '../sim/combMath';
+import {
+  MAX_FINITE_COMB_CHAIN_PASSES,
+  MAX_FINITE_COMB_CHAIN_STROKES,
+  cloneCombChain,
+  computeCombBandRows,
+} from '../sim/combs';
 import { generateCombPattern, poincareGeodesicArc } from '../sim/combPatterns';
 import { validateCombPass } from '../sim/validation';
 
@@ -67,7 +79,7 @@ describe('Mixwell cylindrical-tine RDF math', () => {
     expect(Math.abs(mixwellRdLine1D(b2 - 1e-5, r) - mixwellRdLine1D(b2 + 1e-5, r))).toBeLessThan(1e-5);
   });
 
-  it('Mixwell brush velocity and windowed compact-support kernel are identically divergence-free', () => {
+  it('Mixwell brush velocity and smooth-core windowed kernel are identically divergence-free', () => {
     const eps = 0.03;
     const h = 1e-6;
     const dx = 0.8;
@@ -79,7 +91,14 @@ describe('Mixwell cylindrical-tine RDF math', () => {
     expect(Math.abs(k01)).toBeLessThan(1e-6);
     expect(Math.abs(k10)).toBeLessThan(1e-6);
 
+    // Smooth core gives finite C^infinity peak u(0) = (1 - alpha) * d with zero cusp singularity
+    const [u0x, u0y] = mixwellWindowedBrushVel(0, 0, dx, dy, eps);
+    expect(u0x).toBeCloseTo((1 - MIXWELL_CORE_REGULARIZATION) * dx, 6);
+    expect(u0y).toBeCloseTo((1 - MIXWELL_CORE_REGULARIZATION) * dy, 6);
+
     const testPoints: [number, number][] = [
+      [0.0, 0.0], // smooth at the exact origin!
+      [0.002, -0.003], // deep inside the regularized core
       [0.01, -0.015],
       [0.04, 0.03],
       [0.12, -0.09], // exact R = 0.5*Rmax boundary circle
@@ -100,7 +119,7 @@ describe('Mixwell cylindrical-tine RDF math', () => {
     expect(uOutY).toBe(0);
   });
 
-  it('finite segment Mixwell RDF pulls backward along stroke, completes thin full-span strokes, and preserves area', () => {
+  it('finite segment Mixwell RDF pulls backward smoothly, completes thin full-span strokes, preserves area, and avoids detached centerline dots', () => {
     const r = 0.025;
     const ax = 0.25;
     const ay = 0.5;
@@ -108,15 +127,21 @@ describe('Mixwell cylindrical-tine RDF math', () => {
     const by = 0.5;
 
     const [drx, dry] = evalMixwellSegmentReverseDrift(0.7, 0.5, r, ax, ay, bx, by, 'periodic', 'periodic');
-    expect(drx).toBeLessThan(-0.15);
+    expect(drx).toBeLessThan(-0.08);
     expect(Math.abs(dry)).toBeLessThan(1e-6);
 
-    // Thin full-span centerline strokes must integrate all the way to stroke start (no mid-stroke truncation)
-    const [thinDrx] = evalMixwellSegmentReverseDrift(0.9, 0.5, 0.01, 0.1, 0.5, 0.9, 0.5, 'periodic', 'periodic');
-    expect(thinDrx).toBeCloseTo(-0.8, 2);
-    const [, brushedDry] = evalMixwellSegmentReverseDrift(
+    // Smooth core (alpha=0.20) produces finite bounded centerline drift (no infinite stagnation spike):
+    // ~1.8*r at the stroke endpoint (half-pass) and ~3.6*r at an interior point (full pass),
+    // while still completing all the way to t = 0 on long thin strokes (points near stroke start deform cleanly)
+    const [thinEndDrx] = evalMixwellSegmentReverseDrift(0.9, 0.5, 0.01, 0.1, 0.5, 0.9, 0.5, 'periodic', 'periodic');
+    expect(thinEndDrx).toBeLessThan(-0.014);
+    expect(thinEndDrx).toBeGreaterThan(-0.028);
+    const [thinMidDrx] = evalMixwellSegmentReverseDrift(0.5, 0.5, 0.01, 0.1, 0.5, 0.9, 0.5, 'periodic', 'periodic');
+    expect(thinMidDrx).toBeLessThan(-0.03);
+    expect(thinMidDrx).toBeGreaterThan(-0.055);
+    const [, brushedStartDry] = evalMixwellSegmentReverseDrift(
       0.5,
-      0.01,
+      0.95, // crossed near t = 0.05 (end of backward integration)
       0.0035,
       0.5,
       1.0,
@@ -125,7 +150,22 @@ describe('Mixwell cylindrical-tine RDF math', () => {
       'walled',
       'walled',
     );
-    expect(brushedDry).toBeGreaterThan(0.9);
+    expect(brushedStartDry).toBeGreaterThan(0.01);
+
+    // Exact unsmoothed limit (coreAlpha = 0) still integrates full-span without truncating
+    const [cuspDrx] = evalMixwellSegmentReverseDrift(
+      0.9,
+      0.5,
+      0.01,
+      0.1,
+      0.5,
+      0.9,
+      0.5,
+      'periodic',
+      'periodic',
+      0,
+    );
+    expect(cuspDrx).toBeCloseTo(-0.8, 2);
 
     // Mirror symmetry across stroke axis y = 0.5
     const [dxUp, dyUp] = evalMixwellSegmentReverseDrift(0.55, 0.53, r, ax, ay, bx, by, 'periodic', 'periodic');
@@ -133,9 +173,10 @@ describe('Mixwell cylindrical-tine RDF math', () => {
     expect(dxUp).toBeCloseTo(dxDn, 5);
     expect(dyUp).toBeCloseTo(-dyDn, 5);
 
-    // Area preservation: det(J) ≈ 1
+    // Area preservation: det(J) ≈ 1 (including directly on the stroke centerline!)
     const h = 1e-4;
     const probes: [number, number][] = [
+      [0.5, 0.5], // right on centerline — smooth core keeps det(J) === 1 here too
       [0.5, 0.54],
       [0.62, 0.45],
       [0.35, 0.58],
@@ -153,6 +194,62 @@ describe('Mixwell cylindrical-tine RDF math', () => {
       const det = dxdx * dydy - dxdy * dydx;
       expect(Math.abs(det - 1.0)).toBeLessThan(1.5e-2);
     }
+
+    // Diagonal tendril tip rasterized at 1024px with Option A (smooth core + 5-tap center+RGSS) must form
+    // one connected tendril with zero detached pixel islands (unlike alpha=0 single-tap aliasing).
+    const diagPass: CombPass = {
+      strokes: [{ points: [[0.85, 0.15], [0.25, 0.75]], radius: 0.012 }],
+    };
+    const dropCx = 0.55;
+    const dropCy = 0.45;
+    const dropR = 0.065;
+    const res = 1024;
+    const cx = Math.round(0.47 * res);
+    const cy = Math.round(0.53 * res);
+    const W = 44;
+    const H = 44;
+    const mask = Array.from({ length: H }, () => new Uint8Array(W));
+    let hitCells = 0;
+    for (let j = 0; j < H; j++) {
+      for (let i = 0; i < W; i++) {
+        const px = (cx - 22 + i + 0.5) / res;
+        const py = (cy - 22 + j + 0.5) / res;
+        let cov = 0;
+        for (const [ox, oy] of MIXWELL_RGSS_OFFSETS) {
+          const [sx, sy] = evalMixwellPassPullback(px + ox / res, py + oy / res, diagPass, 'walled', 'walled');
+          if (Math.hypot(sx - dropCx, sy - dropCy) <= dropR) cov++;
+        }
+        if (cov > 0) {
+          mask[j][i] = 1;
+          hitCells++;
+        }
+      }
+    }
+    expect(hitCells).toBeGreaterThan(40);
+    const visited = Array.from({ length: H }, () => new Uint8Array(W));
+    let components = 0;
+    for (let j = 0; j < H; j++) {
+      for (let i = 0; i < W; i++) {
+        if (!mask[j][i] || visited[j][i]) continue;
+        components++;
+        const stack: [number, number][] = [[i, j]];
+        visited[j][i] = 1;
+        while (stack.length > 0) {
+          const [qx, qy] = stack.pop()!;
+          for (let oy = -1; oy <= 1; oy++) {
+            for (let ox = -1; ox <= 1; ox++) {
+              const nx = qx + ox;
+              const ny = qy + oy;
+              if (nx >= 0 && nx < W && ny >= 0 && ny < H && mask[ny][nx] && !visited[ny][nx]) {
+                visited[ny][nx] = 1;
+                stack.push([nx, ny]);
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(components).toBe(1);
   });
 
   it('respects walled zero-normal-flux, ignores out-of-bounds walled tines, and preserves periodic seam continuity', () => {
@@ -539,5 +636,181 @@ describe('Alternative combing tilings (truchet, hexagonal, hyperbolic)', () => {
         expect(match, `7-fold rotation match in ${pass.label}`).toBe(true);
       }
     }
+  });
+});
+
+describe('Deferred analytic comb chain, 1D/finite parity, stretch-gated SS, and TDR row banding', () => {
+  it('calibrates 1D infinite-line Maxwell core eps to match finite smooth-core centerline and flank drift', () => {
+    expect(MIXWELL_RD1D_CORE_EPS).toBeCloseTo(0.0241, 4);
+    for (const r of [0.012, 0.025]) {
+      const finiteCenter = evalMixwellSegmentReverseDrift(
+        0.5,
+        0.5,
+        r,
+        0.05,
+        0.5,
+        0.95,
+        0.5,
+        'walled',
+        'walled',
+      )[0];
+      const infCenter = mixwellRdLine1D(0, r);
+      const relErr = Math.abs(infCenter - finiteCenter) / Math.abs(finiteCenter);
+      expect(relErr, `centerline parity at r=${r}`).toBeLessThan(0.02);
+
+      // Near-core flanks at 0.1r and 0.25r stay closely aligned with the finite smooth-core drift
+      for (const frac of [0.1, 0.25]) {
+        const fFlank = evalMixwellSegmentReverseDrift(
+          0.5,
+          0.5 + frac * r,
+          r,
+          0.05,
+          0.5,
+          0.95,
+          0.5,
+          'walled',
+          'walled',
+        )[0];
+        const iFlank = mixwellRdLine1D(frac * r, r);
+        expect(Math.abs(iFlank - fFlank) / Math.abs(fFlank)).toBeLessThan(0.15);
+      }
+    }
+  });
+
+  it('defines a zero-mean symmetric 9-tap stencil and smooth monotonic stretch-gated supersampling blends', () => {
+    expect(MIXWELL_SUPERSAMPLE_TAPS_9).toHaveLength(9);
+    let sumX = 0;
+    let sumY = 0;
+    const keys = new Set<string>();
+    for (const [ox, oy] of MIXWELL_SUPERSAMPLE_TAPS_9) {
+      sumX += ox;
+      sumY += oy;
+      expect(Math.abs(ox)).toBeLessThanOrEqual(0.375);
+      expect(Math.abs(oy)).toBeLessThanOrEqual(0.375);
+      keys.add(`${ox},${oy}`);
+    }
+    expect(keys.size).toBe(9);
+    expect(Math.abs(sumX)).toBeLessThan(1e-12);
+    expect(Math.abs(sumY)).toBeLessThan(1e-12);
+
+    // 90-degree rotational and mirror symmetry
+    for (const [ox, oy] of MIXWELL_SUPERSAMPLE_TAPS_9) {
+      expect(keys.has(`${-oy},${ox}`)).toBe(true);
+      expect(keys.has(`${-ox},${oy}`)).toBe(true);
+    }
+
+    // Stretch-gated blends stay identically 0 for unstretched pixels (<= 1.5), ramp smoothly for 5-tap & 9-tap
+    expect(computeCombStretchBlends(Number.NaN)).toEqual({ blend5: 0, blend9: 0 });
+    expect(computeCombStretchBlends(1.0)).toEqual({ blend5: 0, blend9: 0 });
+    expect(computeCombStretchBlends(1.5)).toEqual({ blend5: 0, blend9: 0 });
+    const mid5 = computeCombStretchBlends(1.85);
+    expect(mid5.blend5).toBeGreaterThan(0.2);
+    expect(mid5.blend5).toBeLessThan(0.8);
+    expect(mid5.blend9).toBe(0);
+    const plateau5 = computeCombStretchBlends(2.35);
+    expect(plateau5.blend5).toBe(1);
+    expect(plateau5.blend9).toBe(0);
+    const mid9 = computeCombStretchBlends(3.0);
+    expect(mid9.blend5).toBe(1);
+    expect(mid9.blend9).toBeGreaterThan(0.2);
+    expect(mid9.blend9).toBeLessThan(0.8);
+    expect(computeCombStretchBlends(4.0)).toEqual({ blend5: 1, blend9: 1 });
+  });
+
+  it('composes deferred analytic comb chains in continuous coordinates so forward+reverse cancels to identity', () => {
+    const fwdFinite: CombPass = { strokes: [{ points: [[0.15, 0.5], [0.85, 0.5]], radius: 0.02 }] };
+    const revFinite: CombPass = { strokes: [{ points: [[0.85, 0.5], [0.15, 0.5]], radius: 0.02 }] };
+    const probes: [number, number][] = [
+      [0.5, 0.5],
+      [0.5, 0.504],
+      [0.42, 0.51],
+      [0.63, 0.48],
+    ];
+    for (const [px, py] of probes) {
+      const [qx, qy] = evalMixwellChainPullback(px, py, [fwdFinite, revFinite], 'walled', 'walled');
+      expect(Math.hypot(qx - px, qy - py), `finite cancel at (${px},${py})`).toBeLessThan(1.5e-3);
+    }
+
+    // Infinite periodic forward + reverse cancels to machine precision
+    const fwdInf: CombPass = {
+      strokes: [{ points: [[0.0, 0.5], [1.0, 0.5]], radius: 0.015, infinite: true }],
+    };
+    const revInf: CombPass = {
+      strokes: [{ points: [[1.0, 0.5], [0.0, 0.5]], radius: 0.015, infinite: true }],
+    };
+    for (const [px, py] of probes) {
+      const [qx, qy] = evalMixwellChainPullback(px, py, [fwdInf, revInf], 'periodic', 'periodic');
+      expect(Math.hypot(qx - px, qy - py), `infinite cancel at (${px},${py})`).toBeLessThan(1e-12);
+    }
+
+    // Orthogonal 2-pass chain matches explicit sequential pullback composition and preserves area
+    const passH: CombPass = { strokes: [{ points: [[0.1, 0.5], [0.9, 0.5]], radius: 0.02 }] };
+    const passV: CombPass = { strokes: [{ points: [[0.5, 0.1], [0.5, 0.9]], radius: 0.02 }] };
+    const [cx, cy] = evalMixwellChainPullback(0.54, 0.48, [passH, passV], 'walled', 'walled');
+    const [m1x, m1y] = evalMixwellPassPullback(0.54, 0.48, passV, 'walled', 'walled');
+    const [m0x, m0y] = evalMixwellPassPullback(m1x, m1y, passH, 'walled', 'walled');
+    expect(Math.hypot(cx - m0x, cy - m0y)).toBeLessThan(1e-12);
+  });
+
+  it('bands all 2048² comb passes, multi-pass 1024² finite chains, and isolates cloned comb chains', () => {
+    expect(MAX_FINITE_COMB_CHAIN_PASSES).toBe(4);
+    expect(MAX_FINITE_COMB_CHAIN_STROKES).toBe(32);
+
+    // 2048² must ALWAYS band regardless of stroke count or finite/infinite kind
+    expect(computeCombBandRows(2048, 1, 0, 1)).toBe(256);
+    expect(computeCombBandRows(2048, 3, 0, 1)).toBe(256);
+    expect(computeCombBandRows(2048, 2, 0, 2)).toBe(128);
+    expect(computeCombBandRows(2048, 4, 0, 1)).toBe(128);
+    expect(computeCombBandRows(2048, 0, 1, 0)).toBe(256);
+    expect(computeCombBandRows(2048, 0, 16, 0)).toBe(128);
+
+    // 1024² bands multi-pass finite chains (even 2 single-tine passes) and >=3 finite strokes
+    expect(computeCombBandRows(1024, 1, 0, 1)).toBe(1024);
+    expect(computeCombBandRows(1024, 2, 0, 1)).toBe(1024);
+    expect(computeCombBandRows(1024, 2, 0, 2)).toBe(256);
+    expect(computeCombBandRows(1024, 3, 0, 1)).toBe(256);
+    expect(computeCombBandRows(1024, 6, 0, 3)).toBe(128);
+    expect(computeCombBandRows(1024, 16, 0, 1)).toBe(128);
+    expect(computeCombBandRows(1024, 0, 24, 0)).toBe(256);
+
+    // Lower resolutions stay fast and unbanded except dense 512² chains
+    expect(computeCombBandRows(512, 8, 0, 1)).toBe(512);
+    expect(computeCombBandRows(512, 12, 0, 3)).toBe(256);
+    expect(computeCombBandRows(512, 24, 0, 1)).toBe(256);
+    expect(computeCombBandRows(256, 64, 0, 4)).toBe(256);
+
+    // cloneCombChain deep-clones nested point and cumLen arrays so snapshots stay immutable
+    const src = [
+      {
+        kind: 0 as const,
+        axis: 0 as const,
+        bcX: 1,
+        bcY: 1,
+        pointCount: 2,
+        strokes: [
+          {
+            points: [
+              [0.1, 0.5] as [number, number],
+              [0.9, 0.5] as [number, number],
+            ],
+            cumLen: [0, 0.8],
+            totalLen: 0.8,
+            radius: 0.015,
+            rMax: 0.15,
+            speed: 1.0,
+            infinite: false,
+            minX: 0.1,
+            maxX: 0.9,
+            minY: 0.5,
+            maxY: 0.5,
+          },
+        ],
+      },
+    ];
+    const cloned = cloneCombChain(src);
+    src[0].strokes[0].points[0][0] = 0.99;
+    src[0].strokes[0].cumLen[1] = 99;
+    expect(cloned[0].strokes[0].points[0][0]).toBe(0.1);
+    expect(cloned[0].strokes[0].cumLen[1]).toBe(0.8);
   });
 });
