@@ -2,6 +2,7 @@ import type { GpuAdapterSummary, GpuDiagnosticError } from '../gpu/context';
 import type { SimulationEngine } from './engine';
 import { bytesToDataUrl } from './pngMetadata';
 import type { TimelineSnapshot } from './timeline';
+import type { SceneId } from './workflows';
 import type {
   CombMode,
   CombPass,
@@ -36,9 +37,23 @@ export interface MarblingDebugApi {
     name: WorkflowName,
     opts?: { seed?: number; overrides?: Partial<SimConfig> },
   ): Promise<void>;
+  loadScene(id: SceneId): Promise<void>;
+  getActiveScene(): SceneId;
   applyOp(op: RecipeOp): Promise<void>;
-  runRecipe(ops: RecipeOp[]): Promise<SimMetrics>;
-  importRecipeJson(jsonText: string): Promise<SimMetrics>;
+  runRecipe(
+    ops: RecipeOp[],
+    opts?: {
+      signal?: AbortSignal;
+      onProgress?: (done: number, total: number, detail?: string) => void;
+    },
+  ): Promise<SimMetrics>;
+  importRecipeJson(
+    jsonText: string,
+    opts?: {
+      signal?: AbortSignal;
+      onProgress?: (done: number, total: number, detail?: string) => void;
+    },
+  ): Promise<SimMetrics>;
   exportRecipe(): RecipeOp[];
   getTimeline(): TimelineSnapshot;
   editTimelineOp(
@@ -186,20 +201,28 @@ export function attachDebugApi(
       engine.render();
       onUiSync();
     },
+    async loadScene(id: SceneId) {
+      await engine.loadScene(id);
+      engine.render();
+      onUiSync();
+    },
+    getActiveScene() {
+      return engine.getActiveScene();
+    },
     async applyOp(op: RecipeOp) {
       await engine.applyOp(op, true);
       await engine.gpu.device.queue.onSubmittedWorkDone();
       engine.render();
       onUiSync();
     },
-    async runRecipe(ops: RecipeOp[]) {
-      const m = await engine.runRecipe(ops);
+    async runRecipe(ops: RecipeOp[], opts) {
+      const m = await engine.runRecipe(ops, opts);
       engine.render();
       onUiSync();
       return m;
     },
-    async importRecipeJson(jsonText: string) {
-      const m = await engine.importRecipeJson(jsonText);
+    async importRecipeJson(jsonText: string, opts) {
+      const m = await engine.importRecipeJson(jsonText, opts);
       engine.render();
       onUiSync();
       return m;

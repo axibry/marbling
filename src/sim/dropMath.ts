@@ -408,6 +408,60 @@ export function generateSuminagashiDrops(
   return drops;
 }
 
+export const SUMI_HOLD_INTERVAL_MS = 85;
+export const SUMI_HOLD_MAX_PULSES = 32;
+
+export interface SumiHoldPulse {
+  /** Radius of this incremental concentric drop pulse in tray units. */
+  pulseRadius: number;
+  /** Accumulated disk area pi * R^2 after applying this pulse. */
+  nextArea: number;
+  /** Equivalent cumulative outer radius sqrt(nextArea / pi) in tray units. */
+  effectiveRadius: number;
+}
+
+/**
+ * Computes the next incremental concentric drop pulse for press-and-hold Suminagashi brush contact.
+ * Consecutive same-center drops conserve area (pi * R_new^2 = pi * R_old^2 + pi * r_pulse^2),
+ * so constant per-pulse area gives smooth capillary growth while pushing surrounding rings outward.
+ * Returns `null` once the maximum pulse count or capped contact radius is reached.
+ */
+export function computeSumiHoldPulse(
+  dropRadius: number,
+  pulseIndex: number,
+  accumulatedArea: number,
+): SumiHoldPulse | null {
+  if (
+    !Number.isFinite(dropRadius) ||
+    dropRadius <= 0 ||
+    !Number.isInteger(pulseIndex) ||
+    pulseIndex < 0 ||
+    pulseIndex >= SUMI_HOLD_MAX_PULSES
+  ) {
+    return null;
+  }
+  const prevArea = Math.max(0, Number.isFinite(accumulatedArea) ? accumulatedArea : 0);
+  const maxRadius = Math.max(0.08, Math.min(0.24, dropRadius * 2.4));
+  const maxArea = Math.PI * maxRadius * maxRadius;
+  if (prevArea >= maxArea - 1e-6) return null;
+
+  const nominalPulseR =
+    pulseIndex === 0
+      ? Math.max(0.015, Math.min(dropRadius * 0.45, 0.026))
+      : Math.max(0.014, Math.min(dropRadius * 0.36, 0.022));
+  const targetDeltaArea = Math.PI * nominalPulseR * nominalPulseR;
+  const nextArea = Math.min(maxArea, prevArea + targetDeltaArea);
+  const deltaArea = nextArea - prevArea;
+  const pulseRadius = Math.sqrt(Math.max(0, deltaArea) / Math.PI);
+  if (pulseRadius < 0.005) return null;
+
+  return {
+    pulseRadius,
+    nextArea,
+    effectiveRadius: Math.sqrt(nextArea / Math.PI),
+  };
+}
+
 /**
  * CPU reference matching `drops.wgsl` discrete divergent-Poisson drop RHS construction:
  * builds a smooth unit-integral Gaussian source s_1(x, y) over fluid cells and exact

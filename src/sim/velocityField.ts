@@ -92,6 +92,99 @@ export function flipVelocityBrushMode(mode: VelocityBrushMode): VelocityBrushMod
   return mode;
 }
 
+export const VELOCITY_STAMP_MIN_INTERVAL_MS = 90;
+export const VELOCITY_STAMP_SPACING_FRAC = 0.45;
+/** Maximum sub-segment length (as a fraction of brush radius) for interactive directional drags. */
+export const VELOCITY_DIRECTIONAL_MAX_SUBSEG_FRAC = 0.25;
+const VELOCITY_DIRECTIONAL_MAX_SUBSEGS = 32;
+const INV_SQRT_PI = 1 / Math.sqrt(Math.PI);
+
+/**
+ * Splits a long interactive `directional` velocity-brush drag segment into uniform pieces of
+ * length at most `0.25 * radius` (capped at 32 pieces) so low-rate pointer jumps never hit the
+ * per-segment strength cap or produce uneven velocity peaks compared to high-rate polling.
+ */
+export function subdivideDirectionalBrushSegment(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  radius: number,
+): Array<{ x0: number; y0: number; x1: number; y1: number; length: number }> {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const segLen = Math.hypot(dx, dy);
+  if (!Number.isFinite(segLen) || segLen < 1e-4) {
+    return [];
+  }
+  const r = Math.max(0.005, Number.isFinite(radius) ? radius : 0.06);
+  const maxPieceLen = r * VELOCITY_DIRECTIONAL_MAX_SUBSEG_FRAC;
+  const count = Math.max(1, Math.min(VELOCITY_DIRECTIONAL_MAX_SUBSEGS, Math.ceil(segLen / maxPieceLen)));
+  const pieceLen = segLen / count;
+  const out: Array<{ x0: number; y0: number; x1: number; y1: number; length: number }> = [];
+  for (let i = 0; i < count; i++) {
+    const t0 = i / count;
+    const t1 = (i + 1) / count;
+    out.push({
+      x0: x0 + dx * t0,
+      y0: y0 + dy * t0,
+      x1: x0 + dx * t1,
+      y1: y0 + dy * t1,
+      length: pieceLen,
+    });
+  }
+  return out;
+}
+
+/**
+ * Scales an interactive `directional` velocity-brush drag segment by travel length relative to
+ * brush radius and normalizes by the exact 2D capsule footprint area ratio
+ * `A_capsule(L) / (pi * r^2) = 1 + L / (sqrt(pi) * r)` of the `exp(-d^2 / r^2)` kernel.
+ * Paired with `subdivideDirectionalBrushSegment`, both total injected momentum and peak velocity
+ * stay invariant to mouse/trackpad polling rate and never spike into turbulent noise.
+ */
+export function computeDirectionalBrushDragStrength(
+  baseStrength: number,
+  radius: number,
+  segLen: number,
+): number {
+  if (!Number.isFinite(baseStrength) || baseStrength <= 0 || !Number.isFinite(segLen) || segLen < 1e-4) {
+    return 0;
+  }
+  const r = Math.max(0.005, Number.isFinite(radius) ? radius : 0.06);
+  const u = segLen / r;
+  const scale = Math.min(0.6, (u * 0.35) / (1 + u * INV_SQRT_PI));
+  return baseStrength * scale;
+}
+
+/**
+ * Returns calm, calibrated per-stamp strength for interactive `vortex-*` and `radial-*` brushes:
+ * initial click gives a crisp impulse, while drag/hold ticks stay gentle so overlapping stamps
+ * never blow up velocity.
+ */
+export function computeStampVelocityBrushStrength(
+  kind: 'click' | 'drag' | 'hold',
+  baseStrength: number,
+): number {
+  if (!Number.isFinite(baseStrength) || baseStrength <= 0) return 0;
+  if (kind === 'click') return baseStrength * 0.45;
+  if (kind === 'drag') return baseStrength * 0.22;
+  return baseStrength * 0.16;
+}
+
+/**
+ * Gates non-directional (`vortex-*` / `radial-*`) drag stamps so high-frequency pointer jitter
+ * cannot stack full-strength stamps on every pixel move.
+ */
+export function shouldEmitVelocityStamp(
+  accumDist: number,
+  radius: number,
+  elapsedMs: number,
+): boolean {
+  const r = Math.max(0.005, Number.isFinite(radius) ? radius : 0.06);
+  return accumDist >= r * VELOCITY_STAMP_SPACING_FRAC || elapsedMs >= VELOCITY_STAMP_MIN_INTERVAL_MS;
+}
+
 /**
  * Exact piecewise linear byte mapping: `0 -> -1`, `128 -> 0`, `255 -> +1`.
  */
