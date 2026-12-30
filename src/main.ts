@@ -13,7 +13,70 @@ import { createPaletteDock } from './ui/paletteDock';
 
 const WORKFLOW_RECIPE_OVERRIDE_KEYS = new Set<string>([...RECIPE_STATE_KEYS, 'bcX', 'bcY']);
 
+function setBootStatus(message: string): void {
+  const statusEl = document.getElementById('boot-loading-status');
+  if (statusEl) statusEl.textContent = message;
+}
+
+function dismissBootLoading(immediate = false): void {
+  const el = document.getElementById('boot-loading');
+  if (!el || el.hidden) return;
+  el.setAttribute('aria-hidden', 'true');
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  if (immediate || reducedMotion) {
+    el.hidden = true;
+    el.classList.remove('is-hiding');
+    return;
+  }
+  if (el.classList.contains('is-hiding')) return;
+  el.classList.add('is-hiding');
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    el.hidden = true;
+  };
+  el.addEventListener('transitionend', finish, { once: true });
+  window.setTimeout(finish, 320);
+}
+
+function initHelpPopover(): void {
+  const btn = document.getElementById('hud-help-btn') as HTMLButtonElement | null;
+  const popover = document.getElementById('hud-help-popover');
+  if (!btn || !popover) return;
+
+  const setOpen = (open: boolean, restoreFocus = false) => {
+    popover.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (!open && restoreFocus) {
+      btn.focus();
+    }
+  };
+
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setOpen(popover.hidden);
+  });
+
+  document.addEventListener('pointerdown', (e) => {
+    if (popover.hidden) return;
+    const target = e.target as Node | null;
+    if (target && (popover.contains(target) || btn.contains(target))) return;
+    setOpen(false);
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !popover.hidden) {
+      e.preventDefault();
+      setOpen(false, true);
+    }
+  });
+}
+
 function showFallback(message: string): void {
+  dismissBootLoading(true);
   const overlay = document.getElementById('fallback-overlay');
   if (!overlay) return;
   overlay.hidden = false;
@@ -49,13 +112,14 @@ function escapeHtml(s: string): string {
 }
 
 async function bootstrap(): Promise<void> {
+  initHelpPopover();
+
   const canvas = document.getElementById('marbling-canvas') as HTMLCanvasElement | null;
   const viewportEl = document.getElementById('viewport');
   const cursorRing = document.getElementById('cursor-ring');
   const toolbarHost = document.getElementById('toolbar');
   const paneHost = document.getElementById('pane-host');
   const leftRailHost = document.getElementById('left-rail');
-  const hudStatus = document.getElementById('hud-status');
 
   if (!canvas || !viewportEl || !cursorRing || !toolbarHost || !paneHost || !leftRailHost) {
     throw new Error('Missing required DOM elements.');
@@ -64,18 +128,19 @@ async function bootstrap(): Promise<void> {
   const qs = new URLSearchParams(window.location.search);
   const forceOffscreenPresent = qs.get('present') === 'offscreen' || qs.get('headless') === '1';
 
+  setBootStatus('Initializing WebGPU…');
   let gpu: GpuContext;
   try {
     gpu = await GpuContext.init(canvas, { forceOffscreenPresent });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     showFallback(msg);
-    if (hudStatus) hudStatus.textContent = 'WebGPU unavailable';
     return;
   }
 
   gpu.onError(() => showErrorBanner(gpu.getErrors()));
 
+  setBootStatus('Compiling shaders & preparing simulation…');
   const urlState = parseUrlState(window.location.search);
   let engine: SimulationEngine;
   if (urlState.workflow) {
@@ -106,6 +171,7 @@ async function bootstrap(): Promise<void> {
       }
     }
 
+    setBootStatus('Loading workflow…');
     await engine.applyWorkflow(urlState.workflow, {
       seed: urlState.configPatch.seed,
       overrides: Object.keys(wfOverrides).length > 0 ? wfOverrides : undefined,
@@ -128,6 +194,7 @@ async function bootstrap(): Promise<void> {
   }
 
   if (urlState.steps > 0) {
+    setBootStatus(`Running ${urlState.steps} initial steps…`);
     await engine.step(urlState.steps);
   }
 
@@ -268,7 +335,6 @@ async function bootstrap(): Promise<void> {
     timeline.sync();
     toolbar.sync();
     viewport.syncCursorRing();
-    updateHud();
   };
 
   toolbar = createToolbar(toolbarHost, engine, viewport, syncAllUi, showNotice, {
@@ -278,15 +344,6 @@ async function bootstrap(): Promise<void> {
     isTimelineOpen: () => timeline.isOpen(),
   });
 
-  const updateHud = () => {
-    if (!hudStatus) return;
-    const cfg = engine.getConfig();
-    const adapterTag = gpu.adapterInfo.isFallbackAdapter ? 'SW' : 'GPU';
-    const advTag = cfg.advectionMode === 'lfm' ? 'LFM' : 'SL';
-    const optTag = cfg.opticalMode === 'turbulent' ? 'SoftKM' : 'KM';
-    hudStatus.textContent = `${cfg.simRes}²/${cfg.inkRes}² · ${advTag} · ${optTag} · ${cfg.bcX}/${cfg.bcY} · ${cfg.viewMode} · ${adapterTag}`;
-  };
-
   engine.onNotice(showNotice);
 
   engine.onConfigChange(() => {
@@ -294,7 +351,6 @@ async function bootstrap(): Promise<void> {
     paletteDock.sync();
     toolbar.sync();
     viewport.syncCursorRing();
-    updateHud();
   });
 
   engine.onUndoChange(() => {
@@ -310,10 +366,10 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  attachDebugApi(engine, syncAllUi);
-  updateHud();
   viewport.resize();
   engine.render();
+  dismissBootLoading();
+  attachDebugApi(engine, syncAllUi);
 
   // Interactive loop with refresh-rate-independent fixed-dt accumulator, real GPU step timing,
   // and throttled diagnostics readback (~4 Hz) that stays live while running.

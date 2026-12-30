@@ -689,15 +689,22 @@ describe('WebGPU Digital Marbling integration suite', () => {
           const vh = window.innerHeight;
           const tb = document.getElementById('toolbar')!.getBoundingClientRect();
           const hud = document.getElementById('hud-top-left')!.getBoundingClientRect();
-          const hudStatus = document.getElementById('hud-status')!.getBoundingClientRect();
+          const hudHelpBtn = document.getElementById('hud-help-btn')!.getBoundingClientRect();
           const pane = document.getElementById('pane-host')!.getBoundingClientRect();
           const canvas = document.getElementById('marbling-canvas')!.getBoundingClientRect();
-          return { vw, vh, tb, hud, hudStatus, pane, canvas };
+          const bootEl = document.getElementById('boot-loading');
+          const bootDismissed = Boolean(
+            bootEl && (bootEl.hidden || bootEl.classList.contains('is-hiding')),
+          );
+          const hasLegacyStats = document.getElementById('hud-status') !== null;
+          return { vw, vh, tb, hud, hudHelpBtn, pane, canvas, bootDismissed, hasLegacyStats };
         });
+        expect(m.bootDismissed).toBe(true);
+        expect(m.hasLegacyStats).toBe(false);
         expect(m.pane.height).toBeLessThan(40);
         expect(m.pane.width).toBeLessThanOrEqual(125);
         expect(m.hud.right).toBeLessThanOrEqual(m.pane.left + 1);
-        expect(m.hudStatus.right).toBeLessThanOrEqual(m.hud.right + 1);
+        expect(m.hudHelpBtn.right).toBeLessThanOrEqual(m.hud.right + 1);
         expect(m.tb.left).toBeGreaterThanOrEqual(0);
         expect(m.tb.right).toBeLessThanOrEqual(m.vw + 0.5);
         expect(m.tb.bottom).toBeLessThanOrEqual(m.vh + 0.5);
@@ -705,6 +712,31 @@ describe('WebGPU Digital Marbling integration suite', () => {
         expect(m.canvas.bottom).toBeLessThanOrEqual(m.tb.top + 1);
         expect(m.canvas.bottom).toBeLessThanOrEqual(m.vh + 0.5);
         expect(m.canvas.width).toBeGreaterThan(200);
+
+        // Verify '?' help popover toggles cleanly, links to GitHub, and closes on Escape
+        await page.waitForFunction(() => document.getElementById('boot-loading')?.hidden === true);
+        await page.click('#hud-help-btn');
+        const helpOpen = await page.evaluate(() => {
+          const popover = document.getElementById('hud-help-popover')!;
+          const link = popover.querySelector<HTMLAnchorElement>('a.hud-help-link');
+          return {
+            hidden: popover.hidden,
+            expanded: document.getElementById('hud-help-btn')!.getAttribute('aria-expanded'),
+            textLen: (popover.querySelector('.hud-help-text')?.textContent ?? '').trim().length,
+            href: link?.getAttribute('href') ?? '',
+          };
+        });
+        expect(helpOpen.hidden).toBe(false);
+        expect(helpOpen.expanded).toBe('true');
+        expect(helpOpen.textLen).toBeGreaterThan(20);
+        expect(helpOpen.href).toBe('https://github.com/axibry/marbling');
+        await page.keyboard.press('Escape');
+        const helpClosed = await page.evaluate(() => ({
+          hidden: document.getElementById('hud-help-popover')!.hidden,
+          expanded: document.getElementById('hud-help-btn')!.getAttribute('aria-expanded'),
+        }));
+        expect(helpClosed.hidden).toBe(true);
+        expect(helpClosed.expanded).toBe('false');
 
         // Landscape mobile (844x390)
         await page.setViewportSize({ width: 844, height: 390 });
