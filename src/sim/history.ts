@@ -108,6 +108,7 @@ export interface UndoMetadata {
   uiPreviewInkVolume: number;
   timelineDisabledIndices?: number[];
   timelineHeadIndex?: number | null;
+  velocityIdenticallyZero?: boolean;
 }
 
 export interface PoppedUndoRestore {
@@ -300,6 +301,9 @@ function cloneUndoMetadata(meta: UndoMetadata): UndoMetadata {
       ? { timelineDisabledIndices: [...meta.timelineDisabledIndices] }
       : {}),
     ...(meta.timelineHeadIndex !== undefined ? { timelineHeadIndex: meta.timelineHeadIndex } : {}),
+    ...(meta.velocityIdenticallyZero !== undefined
+      ? { velocityIdenticallyZero: meta.velocityIdenticallyZero }
+      : {}),
   };
 }
 

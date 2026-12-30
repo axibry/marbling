@@ -214,6 +214,7 @@ export class SimulationEngine {
   private interactiveFlushActive = false;
   private interactiveRenderDirty = false;
   private pendingVelWindowReset = false;
+  private velocityIdenticallyZero = false;
   private suspendUndoReset = false;
   private suppressConfigEmit = false;
   private pendingPaletteRestore = false;
@@ -1359,6 +1360,10 @@ export class SimulationEngine {
 
         this.encodePostStateRestore(encoder, bcDiffersFromSnap || inflowDiffersFromSnap);
         this.pendingVelWindowReset = false;
+        this.velocityIdenticallyZero =
+          Boolean(restored.velocityIdenticallyZero) &&
+          this.config.bcX !== 'inflow' &&
+          this.config.bcY !== 'inflow';
         this.clearDragObstacleSession();
         this.gpu.device.queue.submit([encoder.finish()]);
         submitted = true;
@@ -1445,6 +1450,7 @@ export class SimulationEngine {
         uiPreviewInkVolume: this.uiPreviewInkVolume,
         timelineDisabledIndices: [...this.timelineDisabledIndices],
         timelineHeadIndex: this.timelineHeadIndex,
+        velocityIdenticallyZero: this.velocityIdenticallyZero,
       },
     );
     this.gpu.device.queue.submit([encoder.finish()]);
@@ -1591,6 +1597,7 @@ export class SimulationEngine {
     const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
     const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
     const backupPendingVelWindowReset = this.pendingVelWindowReset;
+    const backupVelocityIdenticallyZero = this.velocityIdenticallyZero;
     const backupN = this.grid.n;
     const backupM = this.flowMap.inkRes;
 
@@ -1644,6 +1651,7 @@ export class SimulationEngine {
         this.flowMap.encodeRefreshInkStats(clearEnc, this.config);
         this.gpu.device.queue.submit([clearEnc.finish()]);
         this.pendingVelWindowReset = false;
+        this.velocityIdenticallyZero = this.config.bcX !== 'inflow' && this.config.bcY !== 'inflow';
         this.stepCount = 0;
         this.simTime = 0;
         this.uiPreviewInkVolume = 0;
@@ -1691,6 +1699,7 @@ export class SimulationEngine {
           uiPreviewInkVolume: backupUiPreviewInkVolume,
           timelineDisabledIndices: [...backupDisabled],
           timelineHeadIndex: backupHead,
+          velocityIdenticallyZero: backupVelocityIdenticallyZero,
         });
         this.gpu.device.queue.submit([snapEnc.finish()]);
       }
@@ -1756,6 +1765,7 @@ export class SimulationEngine {
       this.grid.p.copyFrom(restoreEnc, backupP);
       this.flowMap.restoreMapStatsReinitCount(restoreEnc, backupMapStats);
       this.pendingVelWindowReset = backupPendingVelWindowReset;
+      this.velocityIdenticallyZero = backupVelocityIdenticallyZero;
       this.gpu.device.queue.submit([restoreEnc.finish()]);
 
       this.stepCount = backupStepCount;
@@ -2064,6 +2074,9 @@ export class SimulationEngine {
           this.encodeBoundaryAndProject(encoder, Math.max(this.config.mgpcgIters, 12), 2);
           this.flowMap.resetVelocityWindow(encoder, this.grid);
           this.pendingVelWindowReset = false;
+          if (this.config.bcX === 'inflow' || this.config.bcY === 'inflow') {
+            this.velocityIdenticallyZero = false;
+          }
           if (bcChanged || advectionChanged || inkDiffusionToggled) {
             this.flowMap.resetInkMaps(encoder, true, false);
           }
@@ -2464,6 +2477,7 @@ export class SimulationEngine {
     const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
     const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
     const backupPendingVelWindowReset = this.pendingVelWindowReset;
+    const backupVelocityIdenticallyZero = this.velocityIdenticallyZero;
 
     const backupN = this.grid.n;
     const backupM = this.flowMap.inkRes;
@@ -2532,6 +2546,7 @@ export class SimulationEngine {
           uiPreviewInkVolume: backupUiPreviewInkVolume,
           timelineDisabledIndices: backupDisabled,
           timelineHeadIndex: backupHead,
+          velocityIdenticallyZero: backupVelocityIdenticallyZero,
         });
         this.gpu.device.queue.submit([snapEnc.finish()]);
         this.emitUndoChange();
@@ -2586,6 +2601,7 @@ export class SimulationEngine {
       this.grid.v.read.copyFrom(restoreEnc, backupV);
       this.encodePostStateRestore(restoreEnc, false);
       this.pendingVelWindowReset = backupPendingVelWindowReset;
+      this.velocityIdenticallyZero = backupVelocityIdenticallyZero;
       this.gpu.device.queue.submit([restoreEnc.finish()]);
 
       this.stepCount = backupStepCount;
@@ -2724,6 +2740,8 @@ export class SimulationEngine {
       }
       this.gpu.device.queue.submit([encoder.finish()]);
     }
+    this.velocityIdenticallyZero =
+      name === 'stone' && this.config.bcX !== 'inflow' && this.config.bcY !== 'inflow';
 
     if (name === 'stone' && !skipStoneDrops) {
       const stoneDrops = generateStoneDrops(
@@ -3093,6 +3111,22 @@ export class SimulationEngine {
    * Advances the simulation by a single timestep on the GPU.
    */
   encodeStep(encoder: GPUCommandEncoder, dt = this.config.dt): void {
+    const hasBuoyancy = Math.abs(this.config.buoyancy) > 1e-9;
+    const hasShearJet = this.config.shearJetStrength > 1e-9;
+    const hasOutflow = this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
+    if (hasBuoyancy || hasShearJet || hasOutflow) {
+      this.velocityIdenticallyZero = false;
+    }
+    if (this.velocityIdenticallyZero && this.config.inkDiffusion <= 1e-9) {
+      // Still bath (u === 0, v === 0, zero forcing, zero ink diffusion): exact PDE evolution is
+      // identity. Clear pressure (e.g. from prior physics drops) without baking any deferred comb chain.
+      this.grid.p.clear(encoder);
+      this.stepCount++;
+      this.simTime += dt;
+      this.markStateDirty();
+      return;
+    }
+
     this.writeSimParams(dt);
 
     if (this.pendingVelWindowReset) {
@@ -3100,15 +3134,11 @@ export class SimulationEngine {
       this.pendingVelWindowReset = false;
     }
 
-    const hasBuoyancy = Math.abs(this.config.buoyancy) > 1e-9;
-    const hasShearJet = this.config.shearJetStrength > 1e-9;
     const hasViscosity = this.config.viscosity > 1e-9 || this.config.thicknessViscosity > 1e-9;
 
     if (this.config.advectionMode === 'lfm') {
       // Prepare shared full-step LFM uniform once for this command encoder
       this.flowMap.prepareLfmStepUniform(this.config, dt);
-
-      const hasOutflow = this.config.bcX === 'inflow' || this.config.bcY === 'inflow';
 
       // 1. Midpoint velocity predictor u^k -> u^{k+1/2} (RK2 SL half-step + half buoyancy/shear + MGPCG)
       this.encodeSemiLagrangianVelAdvect(encoder, this.simParamsHalfBuf);
@@ -3248,6 +3278,7 @@ export class SimulationEngine {
   }
 
   private submitStirDispatch(op: Extract<RecipeOp, { type: 'stir' }>): void {
+    this.velocityIdenticallyZero = false;
     const n = this.grid.n;
     const dx = op.x1 - op.x0;
     const dy = op.y1 - op.y0;
@@ -3583,6 +3614,7 @@ export class SimulationEngine {
           this.truncateTimelineToHeadIfScrubbed();
           this.activeScrubBatchId = 0;
         }
+        this.velocityIdenticallyZero = false;
         for (let k = runStart; k < i; k++) {
           const cur = ops[k] as Extract<RecipeOp, { type: 'velocity-brush' }>;
           const isLast = k === i - 1;
@@ -3721,6 +3753,7 @@ export class SimulationEngine {
       }
 
       case 'velocity-brush': {
+        this.velocityIdenticallyZero = false;
         this.velocityField.submitVelocityBrush(
           this.grid,
           boundaryModeToInt(this.config.bcX),
@@ -3741,6 +3774,7 @@ export class SimulationEngine {
       }
 
       case 'apply-velocity-field': {
+        this.velocityIdenticallyZero = false;
         this.velocityField.submitInjectVelocityField(
           this.grid,
           boundaryModeToInt(this.config.bcX),
@@ -3984,8 +4018,12 @@ export class SimulationEngine {
         const mode = op.mode ?? this.config.combMode;
         const tineWidthScale = op.tineWidthScale ?? this.config.combTineWidthScale;
         const passes = generateCombPattern(op.name, tineWidthScale, mode);
-        for (const pass of passes) {
-          await this.executeCombPassUnlocked(pass, pass.mode ?? mode);
+        if (passes.every((pass) => (pass.mode ?? mode) === 'analytic')) {
+          await this.combSystem.submitAnalyticCombPasses(passes, this.grid, this.flowMap, this.config);
+        } else {
+          for (const pass of passes) {
+            await this.executeCombPassUnlocked(pass, pass.mode ?? mode);
+          }
         }
         loggedOverride = {
           type: 'comb-pattern',
@@ -4005,6 +4043,9 @@ export class SimulationEngine {
             : (this.config.seed + ++this.curlNoiseSeedCounter * 7919) | 0;
         const steps = op.steps ?? 0;
 
+        if (strength > 0) {
+          this.velocityIdenticallyZero = false;
+        }
         this.combSystem.submitCurlNoise(
           this.grid,
           this.config,
@@ -4200,6 +4241,7 @@ export class SimulationEngine {
       const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
       const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
       const backupPendingVelWindowReset = this.pendingVelWindowReset;
+      const backupVelocityIdenticallyZero = this.velocityIdenticallyZero;
 
       const backupN = this.grid.n;
       const backupM = this.flowMap.inkRes;
@@ -4383,6 +4425,7 @@ export class SimulationEngine {
         this.grid.p.copyFrom(restoreEnc, backupP);
         this.flowMap.restoreMapStatsReinitCount(restoreEnc, backupMapStats);
         this.pendingVelWindowReset = backupPendingVelWindowReset;
+        this.velocityIdenticallyZero = backupVelocityIdenticallyZero;
         this.gpu.device.queue.submit([restoreEnc.finish()]);
 
         this.stepCount = backupStepCount;
@@ -4445,8 +4488,10 @@ export class SimulationEngine {
     return this.runExclusive(async () => {
       const nanVal = new Float32Array([Number.NaN]);
       if (field === 'u') {
+        this.velocityIdenticallyZero = false;
         this.grid.u.read.write(nanVal, 0);
       } else {
+        this.flowMap.invalidateDeferredInk();
         this.flowMap.dye.read.write(nanVal, 0);
         this.flowMap.markInkNanDirty();
       }
@@ -4591,6 +4636,7 @@ export class SimulationEngine {
       const backupCurlNoiseSeedCounter = this.curlNoiseSeedCounter;
       const backupUiPreviewInkVolume = this.uiPreviewInkVolume;
       const backupPendingVelWindowReset = this.pendingVelWindowReset;
+      const backupVelocityIdenticallyZero = this.velocityIdenticallyZero;
       const backupN = this.grid.n;
       const backupM = this.flowMap.inkRes;
 
@@ -4709,6 +4755,7 @@ export class SimulationEngine {
           this.grid.p.copyFrom(restoreEnc, backupP);
           this.flowMap.restoreMapStatsReinitCount(restoreEnc, backupMapStats);
           this.pendingVelWindowReset = backupPendingVelWindowReset;
+          this.velocityIdenticallyZero = backupVelocityIdenticallyZero;
           this.gpu.device.queue.submit([restoreEnc.finish()]);
 
           this.stepCount = backupStepCount;
@@ -4895,6 +4942,9 @@ export class SimulationEngine {
     }
     if (mode === 'hybrid') {
       await this.combSystem.submitAnalyticCombPass(pass, this.grid, this.flowMap, this.config);
+      if (this.config.combWakeStrength > 0) {
+        this.velocityIdenticallyZero = false;
+      }
       this.combSystem.submitHybridWakeImpulse(pass, this.grid, this.config, (encoder) => {
         // 2-iter residual polish eliminates the f32 cancellation / rho0*1e-12 stopping floor
         // caused by strong localized source/sink divergence at comb stroke endpoints.
@@ -4906,6 +4956,7 @@ export class SimulationEngine {
       return;
     }
     // Physical mode: immersed-boundary moving cylindrical tines stepping through the fluid solver
+    this.velocityIdenticallyZero = false;
     await this.combSystem.runPhysicalCombPass(
       pass,
       this.grid,

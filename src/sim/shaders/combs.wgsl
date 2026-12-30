@@ -17,10 +17,21 @@ struct CombParams {
   simRes: u32,
   bcX: u32,
   bcY: u32,
-  strokeCount: u32,
-  axis: u32,      // 0 = X-axis infinite pass, 1 = Y-axis infinite pass
-  strength: f32,  // wake strength (hybrid) or blend factor (physical)
-  rowOffset: u32, // vertical tile row offset for high-res banded dispatches
+  strokeCount: u32, // stroke count for wake/physical kernels
+  passCount: u32,   // number of deferred analytic comb passes in passMeta[]
+  strength: f32,    // wake strength (hybrid) or blend factor (physical)
+  rowOffset: u32,   // vertical tile row offset for high-res banded dispatches
+};
+
+struct CombPassMeta {
+  kind: u32,        // 0 = general simultaneous Mixwell RK2, 1 = infinite periodic 1D Maxwell
+  strokeStart: u32, // first index into strokeMeta[]
+  strokeCount: u32, // number of strokes in this pass
+  axis: u32,        // for kind == 1: 0 = X-axis, 1 = Y-axis
+  bcX: u32,
+  bcY: u32,
+  pad0: u32,
+  pad1: u32,
 };
 
 struct CombStrokeMeta {
@@ -63,6 +74,7 @@ struct Ink8 {
 @group(0) @binding(6) var<storage, read_write> u_buf: array<f32>;
 @group(0) @binding(7) var<storage, read_write> v_buf: array<f32>;
 @group(0) @binding(8) var<uniform> curlParams: CurlNoiseParams;
+@group(0) @binding(9) var<storage, read> passMeta: array<CombPassMeta>;
 
 // ---------------------------------------------------------------------------
 // Grid, boundary, and 8-channel clamped Catmull-Rom ink helpers
@@ -229,9 +241,14 @@ fn sample_ink_catmull(u: f32, v: f32, inkN: u32, simN: u32, bcX: u32, bcY: u32) 
 // ---------------------------------------------------------------------------
 
 const MIXWELL_CORE_ALPHA: f32 = 0.20;
-const MIXWELL_RD1D_CORE_EPS: f32 = 0.08;
-const MIXWELL_SS_RADIUS_FACTOR: f32 = 0.55;
+const MIXWELL_RD1D_CORE_EPS: f32 = 0.0241;
+const MIXWELL_SS_RADIUS_FACTOR: f32 = 0.65;
 const MIXWELL_SS_PIXEL_PAD: f32 = 0.75;
+const MIXWELL_STRETCH_BLEND5_LO: f32 = 1.5;
+const MIXWELL_STRETCH_BLEND5_HI: f32 = 2.2;
+const MIXWELL_STRETCH_BLEND9_LO: f32 = 2.5;
+const MIXWELL_STRETCH_BLEND9_HI: f32 = 3.5;
+const MIXWELL_RGSS_RAD: f32 = 0.3952847075; // hypot(0.375, 0.125)
 
 fn rd_line_1d(height: f32, r: f32) -> f32 {
   let rr = max(r, 1e-5);
@@ -392,23 +409,45 @@ fn sample_comb_ink(p: vec2<f32>, cid: u32, m: u32, simN: u32, bcX: u32, bcY: u32
   return sample_ink_catmull(p.x, p.y, m, simN, bcX, bcY);
 }
 
-fn rgss_offset(idx: u32) -> vec2<f32> {
+fn ss_offset(idx: u32) -> vec2<f32> {
   switch (idx) {
+    // Tier 1: 4 RGSS offsets (paired with center => 5-tap average)
     case 0u: { return vec2<f32>(-0.375, -0.125); }
     case 1u: { return vec2<f32>(0.125, -0.375); }
     case 2u: { return vec2<f32>(-0.125, 0.375); }
-    default: { return vec2<f32>(0.375, 0.125); }
+    case 3u: { return vec2<f32>(0.375, 0.125); }
+    // Tier 2: 4 complementary mirrored RGSS offsets (combined => 9-tap symmetric stencil)
+    case 4u: { return vec2<f32>(-0.125, -0.375); }
+    case 5u: { return vec2<f32>(0.375, -0.125); }
+    case 6u: { return vec2<f32>(-0.375, 0.125); }
+    default: { return vec2<f32>(0.125, 0.375); }
   }
 }
 
+fn normalize_tray_point(p: vec2<f32>, bcX: u32, bcY: u32) -> vec2<f32> {
+  let px = select(clamp(p.x, 0.0, 1.0), wrap_unit(p.x), bcX == 0u);
+  let py = select(clamp(p.y, 0.0, 1.0), wrap_unit(p.y), bcY == 0u);
+  return vec2<f32>(px, py);
+}
+
 // ---------------------------------------------------------------------------
-// Entry 1: Exact 1D Infinite Periodic Maxwell Comb Pass (Analytic / Hybrid)
+// Entry 1: Deferred Analytic Mixwell Comb Chain (Infinite 1D & General RK2)
+// Evaluates consecutive analytic comb passes in continuous float32 from newest
+// to oldest and samples untouched dyeInit once with stretch-gated 2-tier SS.
 // ---------------------------------------------------------------------------
 
-fn eval_infinite_shift(perpCoord: f32, perpBc: u32, count: u32, invM: f32, trackSuper: bool) -> vec2<f32> {
+fn eval_infinite_shift(
+  perpCoord: f32,
+  perpBc: u32,
+  strokeStart: u32,
+  strokeCount: u32,
+  invM: f32,
+  trackSuper: bool,
+) -> vec2<f32> {
   var shift: f32 = 0.0;
   var needSuper: f32 = 0.0;
-  for (var k = 0u; k < count; k = k + 1u) {
+  let strokeEnd = strokeStart + strokeCount;
+  for (var k = strokeStart; k < strokeEnd; k = k + 1u) {
     let st = strokeMeta[k];
     let c0 = st.minX;      // perpendicular line coordinate
     let dirSign = st.maxX; // +1 or -1
@@ -432,58 +471,14 @@ fn eval_infinite_shift(perpCoord: f32, perpBc: u32, count: u32, invM: f32, track
   return vec2<f32>(shift, needSuper);
 }
 
-@compute @workgroup_size(8, 8)
-fn apply_comb_infinite_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let m = combParams.inkRes;
-  if (gid.x >= m || gid.y >= m) {
-    return;
-  }
-  let cid = idx_cell(gid.x, gid.y, m);
-  if (combParams.strokeCount == 0u || is_solid_ink_cell(gid.x, gid.y, m, combParams.simRes)) {
-    write_ink_out(cid, read_ink_in(cid));
-    return;
-  }
-
-  let mf = f32(m);
-  let invM = 1.0 / mf;
-  let p0 = vec2<f32>((f32(gid.x) + 0.5) * invM, (f32(gid.y) + 0.5) * invM);
-  let isXAxis = (combParams.axis == 0u);
-  let perpBc = select(combParams.bcX, combParams.bcY, isXAxis);
-  let perpCoord = select(p0.x, p0.y, isXAxis);
-
-  let centerEval = eval_infinite_shift(perpCoord, perpBc, combParams.strokeCount, invM, true);
-  let centerSrc = p0 + select(vec2<f32>(0.0, centerEval.x), vec2<f32>(centerEval.x, 0.0), isXAxis);
-  let centerTap = sample_comb_ink(centerSrc, cid, m, combParams.simRes, combParams.bcX, combParams.bcY);
-  if (centerEval.y < 0.5) {
-    write_ink_out(cid, centerTap);
-    return;
-  }
-
-  var sum0 = centerTap.h0;
-  var sum1 = centerTap.h1;
-  for (var s = 0u; s < 4u; s = s + 1u) {
-    let pSub = p0 + rgss_offset(s) * invM;
-    let subPerp = select(pSub.x, pSub.y, isXAxis);
-    let subEval = eval_infinite_shift(subPerp, perpBc, combParams.strokeCount, invM, false);
-    let pSrc = pSub + select(vec2<f32>(0.0, subEval.x), vec2<f32>(subEval.x, 0.0), isXAxis);
-    let tap = sample_comb_ink(pSrc, cid, m, combParams.simRes, combParams.bcX, combParams.bcY);
-    sum0 = sum0 + tap.h0;
-    sum1 = sum1 + tap.h1;
-  }
-  write_ink_out(cid, Ink8(sum0 * 0.2, sum1 * 0.2));
-}
-
-// ---------------------------------------------------------------------------
-// Entry 2: General Simultaneous Multi-Tine Mixwell RDF Pass (Analytic / Hybrid)
-// ---------------------------------------------------------------------------
-
 const MAX_NEAR_STROKES: u32 = 16u;
 const NEAR_REBUILD_MARGIN: f32 = 0.045;
 const RK_EVAL_MARGIN: f32 = 0.025;
 
 fn trace_mixwell_pullback(
   pStart: vec2<f32>,
-  count: u32,
+  strokeStart: u32,
+  strokeCount: u32,
   bcX: u32,
   bcY: u32,
   invM: f32,
@@ -491,7 +486,7 @@ fn trace_mixwell_pullback(
 ) -> vec3<f32> {
   // Build exact per-pixel nearby-stroke list within (rMax + NEAR_REBUILD_MARGIN) of pAnchor.
   // Automatically rebuilds if p drifts >= 0.45 * NEAR_REBUILD_MARGIN from pAnchor, and falls back
-  // to scanning all strokes if > MAX_NEAR_STROKES overlap pAnchor (zero approximation).
+  // to scanning all strokes in [strokeStart, strokeEnd) if > MAX_NEAR_STROKES overlap (zero approximation).
   var nearIdx: array<u32, 16>;
   var nearB0: array<vec2<f32>, 16>;
   var nearR: array<f32, 16>;
@@ -499,11 +494,12 @@ fn trace_mixwell_pullback(
   var actB0: array<vec2<f32>, 16>;
   var actDb: array<vec2<f32>, 16>;
 
+  let strokeEnd = strokeStart + strokeCount;
   var nearCount: u32 = 0u;
   var useNearList = true;
   var pAnchor = pStart;
   var anyExactNear = false;
-  for (var k = 0u; k < count; k = k + 1u) {
+  for (var k = strokeStart; k < strokeEnd; k = k + 1u) {
     let rMax = strokeMeta[k].rMax;
     let minX = strokeMeta[k].minX;
     let maxX = strokeMeta[k].maxX;
@@ -541,7 +537,7 @@ fn trace_mixwell_pullback(
     if (useNearList && boundary_dist(p, pAnchor, bcX, bcY) >= 0.45 * NEAR_REBUILD_MARGIN) {
       pAnchor = p;
       nearCount = 0u;
-      for (var k = 0u; k < count; k = k + 1u) {
+      for (var k = strokeStart; k < strokeEnd; k = k + 1u) {
         let pad = strokeMeta[k].rMax + NEAR_REBUILD_MARGIN;
         if (
           axis_near_bounds(pAnchor.x, strokeMeta[k].minX, strokeMeta[k].maxX, pad, bcX) &&
@@ -563,9 +559,9 @@ fn trace_mixwell_pullback(
 
     var dt = t;
     var minGap = t;
-    let scanCount = select(count, nearCount, useNearList);
+    let scanCount = select(strokeCount, nearCount, useNearList);
     for (var j = 0u; j < scanCount; j = j + 1u) {
-      let k = select(j, nearIdx[j], useNearList);
+      let k = select(strokeStart + j, nearIdx[j], useNearList);
       let rMax = strokeMeta[k].rMax;
       if (
         !axis_near_bounds(p.x, strokeMeta[k].minX, strokeMeta[k].maxX, rMax, bcX) ||
@@ -645,7 +641,7 @@ fn trace_mixwell_pullback(
     for (var stage = 0u; stage < 2u; stage = stage + 1u) {
       var uSum = vec2<f32>(0.0);
       let halfShift = select(0.5, 0.0, stage == 0u);
-      let rkCount = select(count, actCount, stageUseFast);
+      let rkCount = select(strokeCount, actCount, stageUseFast);
       for (var j = 0u; j < rkCount; j = j + 1u) {
         var k: u32;
         var b0: vec2<f32>;
@@ -659,7 +655,7 @@ fn trace_mixwell_pullback(
           stRadius = strokeMeta[k].radius;
           stRMax = strokeMeta[k].rMax;
         } else {
-          k = j;
+          k = strokeStart + j;
           stRMax = strokeMeta[k].rMax;
           if (
             !axis_near_bounds(pEval.x, strokeMeta[k].minX, strokeMeta[k].maxX, stRMax, bcX) ||
@@ -711,16 +707,100 @@ fn trace_mixwell_pullback(
   return vec3<f32>(p.x, p.y, select(0.0, 1.0, needSuper));
 }
 
+fn trace_comb_chain(
+  pStart: vec2<f32>,
+  passCount: u32,
+  invM: f32,
+  trackSuper: bool,
+) -> vec3<f32> {
+  var p = pStart;
+  var needSuper = false;
+  for (var rev = 0u; rev < passCount; rev = rev + 1u) {
+    let passIdx = passCount - 1u - rev;
+    let pm = passMeta[passIdx];
+    if (pm.strokeCount == 0u) {
+      continue;
+    }
+    if (pm.kind == 1u) {
+      let isXAxis = (pm.axis == 0u);
+      let perpBc = select(pm.bcX, pm.bcY, isXAxis);
+      let perpCoord = select(p.x, p.y, isXAxis);
+      let ev = eval_infinite_shift(
+        perpCoord,
+        perpBc,
+        pm.strokeStart,
+        pm.strokeCount,
+        invM,
+        trackSuper && !needSuper,
+      );
+      p = p + select(vec2<f32>(0.0, ev.x), vec2<f32>(ev.x, 0.0), isXAxis);
+      if (ev.y > 0.5) {
+        needSuper = true;
+      }
+    } else {
+      let res = trace_mixwell_pullback(
+        p,
+        pm.strokeStart,
+        pm.strokeCount,
+        pm.bcX,
+        pm.bcY,
+        invM,
+        trackSuper && !needSuper,
+      );
+      p = res.xy;
+      if (res.z > 0.5) {
+        needSuper = true;
+      }
+    }
+    p = normalize_tray_point(p, pm.bcX, pm.bcY);
+  }
+  return vec3<f32>(p.x, p.y, select(0.0, 1.0, needSuper));
+}
+
+fn trace_infinite_chain(
+  pStart: vec2<f32>,
+  passCount: u32,
+  invM: f32,
+  trackSuper: bool,
+) -> vec3<f32> {
+  var p = pStart;
+  var needSuper = false;
+  for (var rev = 0u; rev < passCount; rev = rev + 1u) {
+    let passIdx = passCount - 1u - rev;
+    let pm = passMeta[passIdx];
+    if (pm.strokeCount == 0u) {
+      continue;
+    }
+    let isXAxis = (pm.axis == 0u);
+    let perpBc = select(pm.bcX, pm.bcY, isXAxis);
+    let perpCoord = select(p.x, p.y, isXAxis);
+    let ev = eval_infinite_shift(
+      perpCoord,
+      perpBc,
+      pm.strokeStart,
+      pm.strokeCount,
+      invM,
+      trackSuper && !needSuper,
+    );
+    p = p + select(vec2<f32>(0.0, ev.x), vec2<f32>(ev.x, 0.0), isXAxis);
+    if (ev.y > 0.5) {
+      needSuper = true;
+    }
+    p = normalize_tray_point(p, pm.bcX, pm.bcY);
+  }
+  return vec3<f32>(p.x, p.y, select(0.0, 1.0, needSuper));
+}
+
 @compute @workgroup_size(8, 8)
-fn apply_comb_mixwell_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn apply_comb_infinite_chain_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = combParams.inkRes;
   let gy = gid.y + combParams.rowOffset;
   if (gid.x >= m || gy >= m) {
     return;
   }
   let cid = idx_cell(gid.x, gy, m);
-  let count = combParams.strokeCount;
-  if (count == 0u || is_solid_ink_cell(gid.x, gy, m, combParams.simRes)) {
+  let passCount = combParams.passCount;
+  if (passCount == 0u || is_solid_ink_cell(gid.x, gy, m, combParams.simRes)) {
     write_ink_out(cid, read_ink_in(cid));
     return;
   }
@@ -731,26 +811,137 @@ fn apply_comb_mixwell_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
   let bcX = combParams.bcX;
   let bcY = combParams.bcY;
 
-  let center = trace_mixwell_pullback(p0, count, bcX, bcY, invM, true);
-  let centerTap = sample_comb_ink(center.xy, cid, m, combParams.simRes, bcX, bcY);
-  if (center.z < 0.5) {
-    write_ink_out(cid, centerTap);
+  var centerPos = p0;
+  var centerTap = Ink8(vec4<f32>(0.0), vec4<f32>(0.0));
+  var subPos: array<vec2<f32>, 4>;
+  var maxSubDist: f32 = 0.0;
+  var sum9_0 = vec4<f32>(0.0);
+  var sum9_1 = vec4<f32>(0.0);
+  var out0 = vec4<f32>(0.0);
+  var out1 = vec4<f32>(0.0);
+  var blend9: f32 = 0.0;
+
+  for (var s = 0u; s < 9u; s = s + 1u) {
+    let pEval = select(p0 + ss_offset(s - 1u) * invM, p0, s == 0u);
+    let traced = trace_infinite_chain(pEval, passCount, invM, s == 0u);
+    if (s == 0u) {
+      centerPos = traced.xy;
+      centerTap = sample_comb_ink(centerPos, cid, m, combParams.simRes, bcX, bcY);
+      if (traced.z < 0.5) {
+        write_ink_out(cid, centerTap);
+        return;
+      }
+    } else if (s <= 4u) {
+      subPos[s - 1u] = traced.xy;
+      maxSubDist = max(maxSubDist, boundary_dist(traced.xy, centerPos, bcX, bcY));
+      if (s == 4u) {
+        let stretch = maxSubDist / (MIXWELL_RGSS_RAD * invM);
+        let blend5 = smoothstep(MIXWELL_STRETCH_BLEND5_LO, MIXWELL_STRETCH_BLEND5_HI, stretch);
+        if (blend5 <= 1e-5) {
+          write_ink_out(cid, centerTap);
+          return;
+        }
+        sum9_0 = centerTap.h0;
+        sum9_1 = centerTap.h1;
+        for (var k = 0u; k < 4u; k = k + 1u) {
+          let tap = sample_comb_ink(subPos[k], cid, m, combParams.simRes, bcX, bcY);
+          sum9_0 = sum9_0 + tap.h0;
+          sum9_1 = sum9_1 + tap.h1;
+        }
+        out0 = mix(centerTap.h0, sum9_0 * 0.2, blend5);
+        out1 = mix(centerTap.h1, sum9_1 * 0.2, blend5);
+        if (stretch <= MIXWELL_STRETCH_BLEND9_LO) {
+          write_ink_out(cid, Ink8(out0, out1));
+          return;
+        }
+        blend9 = smoothstep(MIXWELL_STRETCH_BLEND9_LO, MIXWELL_STRETCH_BLEND9_HI, stretch);
+      }
+    } else {
+      let tap = sample_comb_ink(traced.xy, cid, m, combParams.simRes, bcX, bcY);
+      sum9_0 = sum9_0 + tap.h0;
+      sum9_1 = sum9_1 + tap.h1;
+    }
+  }
+
+  let inv9: f32 = 1.0 / 9.0;
+  write_ink_out(cid, Ink8(mix(out0, sum9_0 * inv9, blend9), mix(out1, sum9_1 * inv9, blend9)));
+}
+
+@compute @workgroup_size(8, 8)
+fn apply_comb_chain_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let m = combParams.inkRes;
+  let gy = gid.y + combParams.rowOffset;
+  if (gid.x >= m || gy >= m) {
+    return;
+  }
+  let cid = idx_cell(gid.x, gy, m);
+  let passCount = combParams.passCount;
+  if (passCount == 0u || is_solid_ink_cell(gid.x, gy, m, combParams.simRes)) {
+    write_ink_out(cid, read_ink_in(cid));
     return;
   }
 
-  // Adaptive 5-tap center + Rotated Grid Super-Sampling (RGSS) on pixels passing near a tine
-  // centerline reuses the already-traced center tap to close the hollow diagonal gap of 4-tap RGSS,
-  // eliminating sub-pixel detached pigment specks while conserving ink volume.
-  var sum0 = centerTap.h0;
-  var sum1 = centerTap.h1;
-  for (var s = 0u; s < 4u; s = s + 1u) {
-    let pSub = p0 + rgss_offset(s) * invM;
-    let traced = trace_mixwell_pullback(pSub, count, bcX, bcY, invM, false);
-    let tap = sample_comb_ink(traced.xy, cid, m, combParams.simRes, bcX, bcY);
-    sum0 = sum0 + tap.h0;
-    sum1 = sum1 + tap.h1;
+  let mf = f32(m);
+  let invM = 1.0 / mf;
+  let p0 = vec2<f32>((f32(gid.x) + 0.5) * invM, (f32(gy) + 0.5) * invM);
+  let bcX = combParams.bcX;
+  let bcY = combParams.bcY;
+
+  var centerPos = p0;
+  var centerTap = Ink8(vec4<f32>(0.0), vec4<f32>(0.0));
+  var subPos: array<vec2<f32>, 4>;
+  var maxSubDist: f32 = 0.0;
+  var sum9_0 = vec4<f32>(0.0);
+  var sum9_1 = vec4<f32>(0.0);
+  var out0 = vec4<f32>(0.0);
+  var out1 = vec4<f32>(0.0);
+  var blend9: f32 = 0.0;
+
+  // Single call site to trace_comb_chain avoids 3x function inlining/register bloat on software & mobile GPUs.
+  for (var s = 0u; s < 9u; s = s + 1u) {
+    let pEval = select(p0 + ss_offset(s - 1u) * invM, p0, s == 0u);
+    let traced = trace_comb_chain(pEval, passCount, invM, s == 0u);
+    if (s == 0u) {
+      centerPos = traced.xy;
+      centerTap = sample_comb_ink(centerPos, cid, m, combParams.simRes, bcX, bcY);
+      if (traced.z < 0.5) {
+        write_ink_out(cid, centerTap);
+        return;
+      }
+    } else if (s <= 4u) {
+      subPos[s - 1u] = traced.xy;
+      maxSubDist = max(maxSubDist, boundary_dist(traced.xy, centerPos, bcX, bcY));
+      if (s == 4u) {
+        let stretch = maxSubDist / (MIXWELL_RGSS_RAD * invM);
+        let blend5 = smoothstep(MIXWELL_STRETCH_BLEND5_LO, MIXWELL_STRETCH_BLEND5_HI, stretch);
+        if (blend5 <= 1e-5) {
+          write_ink_out(cid, centerTap);
+          return;
+        }
+        sum9_0 = centerTap.h0;
+        sum9_1 = centerTap.h1;
+        for (var k = 0u; k < 4u; k = k + 1u) {
+          let tap = sample_comb_ink(subPos[k], cid, m, combParams.simRes, bcX, bcY);
+          sum9_0 = sum9_0 + tap.h0;
+          sum9_1 = sum9_1 + tap.h1;
+        }
+        out0 = mix(centerTap.h0, sum9_0 * 0.2, blend5);
+        out1 = mix(centerTap.h1, sum9_1 * 0.2, blend5);
+        if (stretch <= MIXWELL_STRETCH_BLEND9_LO) {
+          write_ink_out(cid, Ink8(out0, out1));
+          return;
+        }
+        blend9 = smoothstep(MIXWELL_STRETCH_BLEND9_LO, MIXWELL_STRETCH_BLEND9_HI, stretch);
+      }
+    } else {
+      let tap = sample_comb_ink(traced.xy, cid, m, combParams.simRes, bcX, bcY);
+      sum9_0 = sum9_0 + tap.h0;
+      sum9_1 = sum9_1 + tap.h1;
+    }
   }
-  write_ink_out(cid, Ink8(sum0 * 0.2, sum1 * 0.2));
+
+  let inv9: f32 = 1.0 / 9.0;
+  write_ink_out(cid, Ink8(mix(out0, sum9_0 * inv9, blend9), mix(out1, sum9_1 * inv9, blend9)));
 }
 
 // ---------------------------------------------------------------------------

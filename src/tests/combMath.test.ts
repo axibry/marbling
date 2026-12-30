@@ -2,14 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   MIXWELL_CORE_REGULARIZATION,
   MIXWELL_GPU_MAX_NEAR_STROKES,
+  MIXWELL_RD1D_CORE_EPS,
   MIXWELL_RGSS_OFFSETS,
+  MIXWELL_SUPERSAMPLE_TAPS_9,
   VALID_COMB_PATTERNS,
   buildInteractiveCombPass,
   buildInteractiveCombPolylinePass,
+  computeCombStretchBlends,
   computePhysicalCombSubsteps,
   evalCurlNoisePotential,
   evalCurlNoiseVelocity,
   evalMixwellBoundaryVel,
+  evalMixwellChainPullback,
   evalMixwellPassPullback,
   evalMixwellSegmentReverseDrift,
   getCombTineOffsets,
@@ -21,6 +25,7 @@ import {
   mixwellWindowedBrushVel,
   type CombPass,
 } from '../sim/combMath';
+import { computeCombBandRows } from '../sim/combs';
 import { generateCombPattern, poincareGeodesicArc } from '../sim/combPatterns';
 import { validateCombPass } from '../sim/validation';
 
@@ -626,5 +631,140 @@ describe('Alternative combing tilings (truchet, hexagonal, hyperbolic)', () => {
         expect(match, `7-fold rotation match in ${pass.label}`).toBe(true);
       }
     }
+  });
+});
+
+describe('Deferred analytic comb chain, 1D/finite parity, stretch-gated SS, and TDR row banding', () => {
+  it('calibrates 1D infinite-line Maxwell core eps to match finite smooth-core centerline and flank drift', () => {
+    expect(MIXWELL_RD1D_CORE_EPS).toBeCloseTo(0.0241, 4);
+    for (const r of [0.012, 0.025]) {
+      const finiteCenter = evalMixwellSegmentReverseDrift(
+        0.5,
+        0.5,
+        r,
+        0.05,
+        0.5,
+        0.95,
+        0.5,
+        'walled',
+        'walled',
+      )[0];
+      const infCenter = mixwellRdLine1D(0, r);
+      const relErr = Math.abs(infCenter - finiteCenter) / Math.abs(finiteCenter);
+      expect(relErr, `centerline parity at r=${r}`).toBeLessThan(0.02);
+
+      // Near-core flanks at 0.1r and 0.25r stay closely aligned with the finite smooth-core drift
+      for (const frac of [0.1, 0.25]) {
+        const fFlank = evalMixwellSegmentReverseDrift(
+          0.5,
+          0.5 + frac * r,
+          r,
+          0.05,
+          0.5,
+          0.95,
+          0.5,
+          'walled',
+          'walled',
+        )[0];
+        const iFlank = mixwellRdLine1D(frac * r, r);
+        expect(Math.abs(iFlank - fFlank) / Math.abs(fFlank)).toBeLessThan(0.15);
+      }
+    }
+  });
+
+  it('defines a zero-mean symmetric 9-tap stencil and smooth monotonic stretch-gated supersampling blends', () => {
+    expect(MIXWELL_SUPERSAMPLE_TAPS_9).toHaveLength(9);
+    let sumX = 0;
+    let sumY = 0;
+    const keys = new Set<string>();
+    for (const [ox, oy] of MIXWELL_SUPERSAMPLE_TAPS_9) {
+      sumX += ox;
+      sumY += oy;
+      expect(Math.abs(ox)).toBeLessThanOrEqual(0.375);
+      expect(Math.abs(oy)).toBeLessThanOrEqual(0.375);
+      keys.add(`${ox},${oy}`);
+    }
+    expect(keys.size).toBe(9);
+    expect(Math.abs(sumX)).toBeLessThan(1e-12);
+    expect(Math.abs(sumY)).toBeLessThan(1e-12);
+
+    // 90-degree rotational and mirror symmetry
+    for (const [ox, oy] of MIXWELL_SUPERSAMPLE_TAPS_9) {
+      expect(keys.has(`${-oy},${ox}`)).toBe(true);
+      expect(keys.has(`${-ox},${oy}`)).toBe(true);
+    }
+
+    // Stretch-gated blends stay identically 0 for unstretched pixels (<= 1.5), ramp smoothly for 5-tap & 9-tap
+    expect(computeCombStretchBlends(Number.NaN)).toEqual({ blend5: 0, blend9: 0 });
+    expect(computeCombStretchBlends(1.0)).toEqual({ blend5: 0, blend9: 0 });
+    expect(computeCombStretchBlends(1.5)).toEqual({ blend5: 0, blend9: 0 });
+    const mid5 = computeCombStretchBlends(1.85);
+    expect(mid5.blend5).toBeGreaterThan(0.2);
+    expect(mid5.blend5).toBeLessThan(0.8);
+    expect(mid5.blend9).toBe(0);
+    const plateau5 = computeCombStretchBlends(2.35);
+    expect(plateau5.blend5).toBe(1);
+    expect(plateau5.blend9).toBe(0);
+    const mid9 = computeCombStretchBlends(3.0);
+    expect(mid9.blend5).toBe(1);
+    expect(mid9.blend9).toBeGreaterThan(0.2);
+    expect(mid9.blend9).toBeLessThan(0.8);
+    expect(computeCombStretchBlends(4.0)).toEqual({ blend5: 1, blend9: 1 });
+  });
+
+  it('composes deferred analytic comb chains in continuous coordinates so forward+reverse cancels to identity', () => {
+    const fwdFinite: CombPass = { strokes: [{ points: [[0.15, 0.5], [0.85, 0.5]], radius: 0.02 }] };
+    const revFinite: CombPass = { strokes: [{ points: [[0.85, 0.5], [0.15, 0.5]], radius: 0.02 }] };
+    const probes: [number, number][] = [
+      [0.5, 0.5],
+      [0.5, 0.504],
+      [0.42, 0.51],
+      [0.63, 0.48],
+    ];
+    for (const [px, py] of probes) {
+      const [qx, qy] = evalMixwellChainPullback(px, py, [fwdFinite, revFinite], 'walled', 'walled');
+      expect(Math.hypot(qx - px, qy - py), `finite cancel at (${px},${py})`).toBeLessThan(1.5e-3);
+    }
+
+    // Infinite periodic forward + reverse cancels to machine precision
+    const fwdInf: CombPass = {
+      strokes: [{ points: [[0.0, 0.5], [1.0, 0.5]], radius: 0.015, infinite: true }],
+    };
+    const revInf: CombPass = {
+      strokes: [{ points: [[1.0, 0.5], [0.0, 0.5]], radius: 0.015, infinite: true }],
+    };
+    for (const [px, py] of probes) {
+      const [qx, qy] = evalMixwellChainPullback(px, py, [fwdInf, revInf], 'periodic', 'periodic');
+      expect(Math.hypot(qx - px, qy - py), `infinite cancel at (${px},${py})`).toBeLessThan(1e-12);
+    }
+
+    // Orthogonal 2-pass chain matches explicit sequential pullback composition and preserves area
+    const passH: CombPass = { strokes: [{ points: [[0.1, 0.5], [0.9, 0.5]], radius: 0.02 }] };
+    const passV: CombPass = { strokes: [{ points: [[0.5, 0.1], [0.5, 0.9]], radius: 0.02 }] };
+    const [cx, cy] = evalMixwellChainPullback(0.54, 0.48, [passH, passV], 'walled', 'walled');
+    const [m1x, m1y] = evalMixwellPassPullback(0.54, 0.48, passV, 'walled', 'walled');
+    const [m0x, m0y] = evalMixwellPassPullback(m1x, m1y, passH, 'walled', 'walled');
+    expect(Math.hypot(cx - m0x, cy - m0y)).toBeLessThan(1e-12);
+  });
+
+  it('bands all 2048² comb passes (including 1–3 finite strokes and infinite passes) and dense 1024² chains for TDR safety', () => {
+    // 2048² must ALWAYS band regardless of stroke count or finite/infinite kind
+    expect(computeCombBandRows(2048, 1, 0)).toBe(256);
+    expect(computeCombBandRows(2048, 3, 0)).toBe(256);
+    expect(computeCombBandRows(2048, 4, 0)).toBe(128);
+    expect(computeCombBandRows(2048, 0, 1)).toBe(256);
+    expect(computeCombBandRows(2048, 0, 16)).toBe(128);
+
+    // 1024² bands multi-tine / chained passes while keeping single interactive strokes unbanded
+    expect(computeCombBandRows(1024, 1, 0)).toBe(1024);
+    expect(computeCombBandRows(1024, 3, 0)).toBe(1024);
+    expect(computeCombBandRows(1024, 4, 0)).toBe(256);
+    expect(computeCombBandRows(1024, 24, 0)).toBe(128);
+    expect(computeCombBandRows(1024, 0, 24)).toBe(256);
+
+    // Lower resolutions stay fast and unbanded except ultra-dense 512² chains
+    expect(computeCombBandRows(512, 8, 0)).toBe(512);
+    expect(computeCombBandRows(512, 32, 0)).toBe(256);
+    expect(computeCombBandRows(256, 64, 0)).toBe(256);
   });
 });

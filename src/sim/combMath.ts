@@ -71,13 +71,16 @@ export const MIXWELL_MASK_R_FACTOR = 10.0;
 export const MIXWELL_MAX_RMAX = 0.48;
 /**
  * Smooth divergence-free tine core regularization factor `alpha = delta / r_tine` in
- * `psi = (v x d) * (1 - sqrt(r^2 + delta^2) / sqrt(r^2 + r_tine^2))`.
+ * `psi = (d x v) * (1 - sqrt(r^2 + delta^2) / sqrt(r^2 + r_tine^2))`.
  * Replaces the C^0 cone cusp (infinite stagnation stretch at r = 0) with a C^infinity smooth
  * core (`u(0) = (1 - alpha) * d`) while keeping `div(u) === 0` and `det(J) === 1` identically.
  */
 export const MIXWELL_CORE_REGULARIZATION = 0.20;
-/** Regularized core floor `y = sqrt((|h|/r)^2 + eps^2)` for 1D infinite-line Maxwell drift. */
-export const MIXWELL_RD1D_CORE_EPS = 0.08;
+/**
+ * Regularized core floor `y = sqrt((|h|/r)^2 + eps^2)` for 1D infinite-line Maxwell drift,
+ * calibrated to match the finite smooth-core centerline drift (`~3.805 * r` at `alpha = 0.20`).
+ */
+export const MIXWELL_RD1D_CORE_EPS = 0.0241;
 /** Adaptive midpoint step factor (dL = min(distLeft, STEP_FACTOR * max(r, R))). */
 export const MIXWELL_ADAPTIVE_STEP_FACTOR = 0.14;
 /** Safety iteration cap for adaptive RK2 integration (paired with completion step floor). */
@@ -522,7 +525,7 @@ export interface MixwellCullingMetrics {
 
 /**
  * Deterministic CPU reference of the per-pixel AABB near-list culling performed by
- * `apply_comb_mixwell_pass` in `combs.wgsl`. Guards culling efficiency without machine-speed timing flakes.
+ * `apply_comb_chain_pass` in `combs.wgsl`. Guards culling efficiency without machine-speed timing flakes.
  */
 export function measureMixwellPassCulling(
   pass: CombPass,
@@ -614,6 +617,48 @@ export const MIXWELL_RGSS_OFFSETS: readonly [number, number][] = [
   [-0.125, 0.375],
   [0.375, 0.125],
 ];
+
+/**
+ * 2-tier 9-tap sub-pixel stencil (matching `combs.wgsl`):
+ * - Indices 0..4: center + 4 RGSS offsets (Tier 1, 5-tap average)
+ * - Indices 5..8: 4 complementary mirrored RGSS offsets (Tier 2, 9-tap average on high-stretch tips)
+ * Zero-mean, 90° rotational + mirror symmetric, and strictly inside [-0.375, +0.375]^2 so thin
+ * tendrils cannot thread through gaps at any stroke angle (including 15°/30°/55°).
+ */
+export const MIXWELL_SUPERSAMPLE_TAPS_9: readonly [number, number][] = [
+  ...MIXWELL_RGSS_OFFSETS,
+  [-0.125, -0.375],
+  [0.375, -0.125],
+  [-0.375, 0.125],
+  [0.125, 0.375],
+];
+
+/** Smoothstep stretch thresholds (in pullback-pixels per output-pixel) for Tier-1 (5-tap) & Tier-2 (9-tap). */
+export const MIXWELL_STRETCH_BLEND5_LO = 1.5;
+export const MIXWELL_STRETCH_BLEND5_HI = 2.2;
+export const MIXWELL_STRETCH_BLEND9_LO = 2.5;
+export const MIXWELL_STRETCH_BLEND9_HI = 3.5;
+
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(edge1 - edge0, 1e-6)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Computes smooth 2-tier supersampling blend factors from local pullback Jacobian stretch:
+ * - `stretch <= 1.5` (e.g. unstretched flanks or back-and-forth combs that canceled out): `blend5 = 0` (100% crisp 1-tap).
+ * - `1.5 < stretch < 2.2`: smooth ramp from 1-tap to 5-tap center+RGSS.
+ * - `stretch > 2.5`: smooth ramp from 5-tap to 9-tap on heavily compressed tendril tips.
+ */
+export function computeCombStretchBlends(stretch: number): { blend5: number; blend9: number } {
+  if (!Number.isFinite(stretch) || stretch <= MIXWELL_STRETCH_BLEND5_LO) {
+    return { blend5: 0, blend9: 0 };
+  }
+  return {
+    blend5: smoothstep01(MIXWELL_STRETCH_BLEND5_LO, MIXWELL_STRETCH_BLEND5_HI, stretch),
+    blend9: smoothstep01(MIXWELL_STRETCH_BLEND9_LO, MIXWELL_STRETCH_BLEND9_HI, stretch),
+  };
+}
 
 /**
  * Evaluates backward pullback coordinate (p_src_x, p_src_y) for an entire simultaneous CombPass.
@@ -773,6 +818,30 @@ export function evalMixwellPassPullback(
     t = tNext;
   }
 
+  return [
+    bcX === 'periodic' ? wrapUnit(px) : clampUnit(px),
+    bcY === 'periodic' ? wrapUnit(py) : clampUnit(py),
+  ];
+}
+
+/**
+ * Pure CPU reference for a deferred analytic comb chain (`passes[0], ..., passes[k-1]` applied in
+ * chronological order): composes exact backward pullbacks in reverse order (`passes[k-1] -> ... -> passes[0]`)
+ * so consecutive comb passes sample the pre-chain base ink only once without cumulative blur.
+ */
+export function evalMixwellChainPullback(
+  px0: number,
+  py0: number,
+  passes: readonly CombPass[],
+  bcX: BoundaryMode = 'periodic',
+  bcY: BoundaryMode = 'periodic',
+  coreAlpha = MIXWELL_CORE_REGULARIZATION,
+): [number, number] {
+  let px = px0;
+  let py = py0;
+  for (let i = passes.length - 1; i >= 0; i--) {
+    [px, py] = evalMixwellPassPullback(px, py, passes[i], bcX, bcY, coreAlpha);
+  }
   return [
     bcX === 'periodic' ? wrapUnit(px) : clampUnit(px),
     bcY === 'periodic' ? wrapUnit(py) : clampUnit(py),

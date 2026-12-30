@@ -14,8 +14,40 @@ import combsWgsl from './shaders/combs.wgsl?raw';
 
 const COMB_PARAMS_BYTES = 32;
 const CURL_PARAMS_BYTES = 32;
+const PASS_META_U32S = 8; // 32 bytes = 2 × vec4
+const PASS_META_BYTES = PASS_META_U32S * 4;
 const STROKE_META_FLOATS = 12; // 48 bytes = 3 × vec4
 const STROKE_META_BYTES = STROKE_META_FLOATS * 4;
+
+/** Maximum consecutive analytic comb passes composed in continuous float32 before baking into dyeInit. */
+export const MAX_COMB_CHAIN_PASSES = 12;
+/** Maximum total simultaneous strokes accumulated across one deferred analytic comb chain. */
+export const MAX_COMB_CHAIN_STROKES = 96;
+/** Maximum total polyline vertices accumulated across one deferred analytic comb chain. */
+export const MAX_COMB_CHAIN_POINTS = 1024;
+
+/**
+ * Chooses vertical row-band height for `apply_comb_chain_pass` so high-resolution (1024²/2048²)
+ * dispatches (including both finite multi-tine and infinite periodic passes) never trigger a GPU TDR timeout.
+ */
+export function computeCombBandRows(
+  inkRes: number,
+  totalFiniteStrokes: number,
+  totalInfStrokes: number,
+): number {
+  if (inkRes >= 2048) {
+    return totalFiniteStrokes >= 4 || totalInfStrokes >= 16 ? 128 : 256;
+  }
+  if (inkRes >= 1024) {
+    if (totalFiniteStrokes >= 24) return 128;
+    if (totalFiniteStrokes >= 4 || totalInfStrokes >= 24) return 256;
+    return inkRes;
+  }
+  if (inkRes >= 512 && totalFiniteStrokes >= 32) {
+    return 256;
+  }
+  return inkRes;
+}
 
 interface PreparedGpuStroke {
   points: [number, number][];
@@ -29,6 +61,15 @@ interface PreparedGpuStroke {
   maxX: number;
   minY: number;
   maxY: number;
+}
+
+interface PendingCombPass {
+  strokes: PreparedGpuStroke[];
+  kind: 0 | 1; // 0 = general simultaneous Mixwell RK2, 1 = infinite periodic 1D Maxwell
+  axis: 0 | 1; // for kind === 1: 0 = X-axis, 1 = Y-axis
+  bcX: number;
+  bcY: number;
+  pointCount: number;
 }
 
 function prepareGpuStrokes(pass: CombPass, maxSegLen = Infinity): PreparedGpuStroke[] {
@@ -105,14 +146,14 @@ function samplePreparedPos(s: PreparedGpuStroke, t: number): [number, number] {
 }
 
 /**
- * Manages Milestone 4 GPU combing pipelines (Analytic Mixwell RDF, Hybrid RDF + Wake,
+ * Manages Milestone 4 GPU combing pipelines (Deferred Analytic Mixwell RDF Chain, Hybrid RDF + Wake,
  * Physical Moving Tines) and discrete exact divergence-free 2D Curl Noise.
  */
 export class CombSystem {
   private readonly gpu: GpuContext;
   private readonly kernels: Record<
-    | 'apply_comb_infinite_pass'
-    | 'apply_comb_mixwell_pass'
+    | 'apply_comb_infinite_chain_pass'
+    | 'apply_comb_chain_pass'
     | 'inject_comb_wake_u'
     | 'inject_comb_wake_v'
     | 'inject_comb_tines_u'
@@ -133,24 +174,29 @@ export class CombSystem {
   private readonly curlI32 = new Int32Array(this.curlData);
   private readonly curlF32 = new Float32Array(this.curlData);
 
+  private passCap = 16;
   private metaCap = 64;
   private ptsCap = 1024;
+  private passMetaBuf: StorageBuffer;
   private strokeMetaBuf: StorageBuffer;
   private strokePtsBuf: StorageBuffer;
+
+  private pendingChain: PendingCombPass[] = [];
 
   private constructor(gpu: GpuContext, kernels: CombSystem['kernels']) {
     this.gpu = gpu;
     this.kernels = kernels;
     this.combUniform = new UniformBuffer(gpu, 'combs:params', COMB_PARAMS_BYTES);
     this.curlUniform = new UniformBuffer(gpu, 'combs:curlParams', CURL_PARAMS_BYTES);
+    this.passMetaBuf = new StorageBuffer(gpu, 'combs:passMeta', this.passCap, PASS_META_BYTES);
     this.strokeMetaBuf = new StorageBuffer(gpu, 'combs:strokeMeta', this.metaCap, STROKE_META_BYTES);
     this.strokePtsBuf = new StorageBuffer(gpu, 'combs:strokePts', this.ptsCap, 16);
   }
 
   static async create(gpu: GpuContext): Promise<CombSystem> {
     const kernels = await ComputeKernel.createMany(gpu, 'combs.wgsl', combsWgsl, [
-      'apply_comb_infinite_pass',
-      'apply_comb_mixwell_pass',
+      'apply_comb_infinite_chain_pass',
+      'apply_comb_chain_pass',
       'inject_comb_wake_u',
       'inject_comb_wake_v',
       'inject_comb_tines_u',
@@ -167,6 +213,14 @@ export class CombSystem {
     }
   }
 
+  clearChain(): void {
+    this.pendingChain.length = 0;
+  }
+
+  getChainDepth(): number {
+    return this.pendingChain.length;
+  }
+
   private deferDestroy(buf: StorageBuffer): void {
     void this.gpu.device.queue.onSubmittedWorkDone().then(
       () => buf.destroy(),
@@ -174,12 +228,32 @@ export class CombSystem {
     );
   }
 
+  private ensurePassCapacity(passCount: number): void {
+    if (passCount > this.passCap) {
+      const old = this.passMetaBuf;
+      this.passCap = Math.max(passCount, this.passCap * 2);
+      this.passMetaBuf = new StorageBuffer(
+        this.gpu,
+        `combs:passMeta:${this.passCap}`,
+        this.passCap,
+        PASS_META_BYTES,
+      );
+      this.deferDestroy(old);
+      this.clearBindCaches();
+    }
+  }
+
   private ensureStrokeCapacity(metaCount: number, ptsCount: number): void {
     let resized = false;
     if (metaCount > this.metaCap) {
       const old = this.strokeMetaBuf;
       this.metaCap = Math.max(metaCount, this.metaCap * 2);
-      this.strokeMetaBuf = new StorageBuffer(this.gpu, `combs:strokeMeta:${this.metaCap}`, this.metaCap, STROKE_META_BYTES);
+      this.strokeMetaBuf = new StorageBuffer(
+        this.gpu,
+        `combs:strokeMeta:${this.metaCap}`,
+        this.metaCap,
+        STROKE_META_BYTES,
+      );
       this.deferDestroy(old);
       resized = true;
     }
@@ -195,7 +269,7 @@ export class CombSystem {
     }
   }
 
-  private uploadPreparedStrokes(strokes: readonly PreparedGpuStroke[], infiniteAxis?: 'x' | 'y'): void {
+  private uploadPreparedStrokes(strokes: readonly PreparedGpuStroke[]): void {
     let totalPts = 0;
     for (const s of strokes) totalPts += s.points.length;
     this.ensureStrokeCapacity(Math.max(1, strokes.length), Math.max(1, totalPts));
@@ -217,23 +291,10 @@ export class CombSystem {
       metaF32[base + 5] = s.rMax;
       metaF32[base + 6] = s.totalLen;
       metaF32[base + 7] = s.speed;
-
-      if (infiniteAxis === 'x') {
-        metaF32[base + 8] = s.points[0][1]; // y0 line coord
-        metaF32[base + 9] = s.points[1][0] >= s.points[0][0] ? 1.0 : -1.0; // dir sign
-        metaF32[base + 10] = s.minY;
-        metaF32[base + 11] = s.maxY;
-      } else if (infiniteAxis === 'y') {
-        metaF32[base + 8] = s.points[0][0]; // x0 line coord
-        metaF32[base + 9] = s.points[1][1] >= s.points[0][1] ? 1.0 : -1.0; // dir sign
-        metaF32[base + 10] = s.minX;
-        metaF32[base + 11] = s.maxX;
-      } else {
-        metaF32[base + 8] = s.minX;
-        metaF32[base + 9] = s.maxX;
-        metaF32[base + 10] = s.minY;
-        metaF32[base + 11] = s.maxY;
-      }
+      metaF32[base + 8] = s.minX;
+      metaF32[base + 9] = s.maxX;
+      metaF32[base + 10] = s.minY;
+      metaF32[base + 11] = s.maxY;
 
       for (let j = 0; j < s.points.length; j++) {
         const po = (ptCursor + j) * 4;
@@ -249,85 +310,162 @@ export class CombSystem {
     this.strokePtsBuf.write(ptsF32);
   }
 
-  /**
-   * Executes a zero-blur Analytic Mixwell cylindrical-tine RDF pass directly on `flowMap.dye`.
-   * Automatically routes full-span periodic straight passes to the closed-form 1D Maxwell kernel
-   * and general/curved/finite passes to the simultaneous multi-tine adaptive RK2 kernel.
-   */
-  async submitAnalyticCombPass(
-    pass: CombPass,
+  private uploadCombChain(): void {
+    let totalStrokes = 0;
+    let totalPts = 0;
+    for (const entry of this.pendingChain) {
+      totalStrokes += entry.strokes.length;
+      totalPts += entry.pointCount;
+    }
+    this.ensurePassCapacity(Math.max(1, this.pendingChain.length));
+    this.ensureStrokeCapacity(Math.max(1, totalStrokes), Math.max(1, totalPts));
+
+    const passBuf = new Uint32Array(this.pendingChain.length * PASS_META_U32S);
+    const metaBuf = new ArrayBuffer(Math.max(1, totalStrokes) * STROKE_META_BYTES);
+    const metaU32 = new Uint32Array(metaBuf);
+    const metaF32 = new Float32Array(metaBuf);
+    const ptsF32 = new Float32Array(Math.max(1, totalPts) * 4);
+
+    let strokeCursor = 0;
+    let ptCursor = 0;
+    for (let pIdx = 0; pIdx < this.pendingChain.length; pIdx++) {
+      const entry = this.pendingChain[pIdx];
+      const pBase = pIdx * PASS_META_U32S;
+      passBuf[pBase] = entry.kind;
+      passBuf[pBase + 1] = strokeCursor;
+      passBuf[pBase + 2] = entry.strokes.length;
+      passBuf[pBase + 3] = entry.axis;
+      passBuf[pBase + 4] = entry.bcX;
+      passBuf[pBase + 5] = entry.bcY;
+      passBuf[pBase + 6] = 0;
+      passBuf[pBase + 7] = 0;
+
+      for (let i = 0; i < entry.strokes.length; i++) {
+        const s = entry.strokes[i];
+        const base = (strokeCursor + i) * STROKE_META_FLOATS;
+        metaU32[base] = ptCursor;
+        metaU32[base + 1] = s.points.length;
+        metaU32[base + 2] = s.infinite ? 1 : 0;
+        metaU32[base + 3] = 0;
+        metaF32[base + 4] = s.radius;
+        metaF32[base + 5] = s.rMax;
+        metaF32[base + 6] = s.totalLen;
+        metaF32[base + 7] = s.speed;
+
+        if (entry.kind === 1 && entry.axis === 0) {
+          metaF32[base + 8] = s.points[0][1]; // y0 line coord
+          metaF32[base + 9] = s.points[1][0] >= s.points[0][0] ? 1.0 : -1.0; // dir sign
+          metaF32[base + 10] = s.minY;
+          metaF32[base + 11] = s.maxY;
+        } else if (entry.kind === 1 && entry.axis === 1) {
+          metaF32[base + 8] = s.points[0][0]; // x0 line coord
+          metaF32[base + 9] = s.points[1][1] >= s.points[0][1] ? 1.0 : -1.0; // dir sign
+          metaF32[base + 10] = s.minX;
+          metaF32[base + 11] = s.maxX;
+        } else {
+          metaF32[base + 8] = s.minX;
+          metaF32[base + 9] = s.maxX;
+          metaF32[base + 10] = s.minY;
+          metaF32[base + 11] = s.maxY;
+        }
+
+        for (let j = 0; j < s.points.length; j++) {
+          const po = (ptCursor + j) * 4;
+          ptsF32[po] = s.points[j][0];
+          ptsF32[po + 1] = s.points[j][1];
+          ptsF32[po + 2] = s.cumLen[j];
+          ptsF32[po + 3] = 0;
+        }
+        ptCursor += s.points.length;
+      }
+      strokeCursor += entry.strokes.length;
+    }
+
+    this.passMetaBuf.write(passBuf);
+    this.strokeMetaBuf.write(new Uint8Array(metaBuf));
+    this.strokePtsBuf.write(ptsF32);
+  }
+
+  private async dispatchPendingChain(
     grid: MacGrid,
     flowMap: FlowMapSystem,
     cfg: SimConfig,
+    bcXInt: number,
+    bcYInt: number,
+    prepEncoder?: GPUCommandEncoder,
   ): Promise<void> {
-    const strokes = prepareGpuStrokes(pass);
-    if (strokes.length === 0) return;
-
-    const inf = isInfinitePeriodicLinePass(pass, cfg.bcX, cfg.bcY);
-    this.uploadPreparedStrokes(strokes, inf?.axis);
-
-    const m = flowMap.inkRes;
-    this.combU32[0] = m;
-    this.combU32[1] = grid.n;
-    this.combU32[2] = boundaryModeToInt(cfg.bcX);
-    this.combU32[3] = boundaryModeToInt(cfg.bcY);
-    this.combU32[4] = strokes.length;
-    this.combU32[5] = inf?.axis === 'y' ? 1 : 0;
-    this.combF32[6] = 0;
-    this.combU32[7] = 0;
-
-    if (inf) {
-      this.combUniform.write(new Uint8Array(this.combData));
-      const encoder = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-infinite' });
-      flowMap.bakeInkBeforeSplat(encoder);
-      const cp = encoder.beginComputePass({ label: 'combs:analytic' });
-      this.kernels.apply_comb_infinite_pass.dispatch2D(
-        cp,
-        [this.combUniform, flowMap.dye.read, flowMap.dye.write, grid.solid, this.strokeMetaBuf],
-        m,
-        m,
-      );
-      cp.end();
-      flowMap.dye.swap();
-      flowMap.syncDyeInitFromRead(encoder);
-      flowMap.encodeRefreshInkStats(encoder, cfg);
-      this.gpu.device.queue.submit([encoder.finish()]);
+    if (this.pendingChain.length === 0) {
+      if (prepEncoder) {
+        this.gpu.device.queue.submit([prepEncoder.finish()]);
+      }
       return;
     }
 
-    // Band dense high-res general Mixwell passes into 128/256-row submissions and drain periodically
-    // so 1024²/2048² dispatches (including adaptive RGSS near centerlines) never trigger a GPU TDR timeout.
-    const bandRows = m >= 2048 && strokes.length >= 4 ? 128 : m >= 1024 && strokes.length >= 6 ? 256 : m;
-    if (bandRows >= m) {
-      this.combUniform.write(new Uint8Array(this.combData));
-      const encoder = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-mixwell' });
-      flowMap.bakeInkBeforeSplat(encoder);
-      const cp = encoder.beginComputePass({ label: 'combs:analytic' });
-      this.kernels.apply_comb_mixwell_pass.dispatch2D(
-        cp,
-        [
+    let finiteStrokes = 0;
+    let infStrokes = 0;
+    for (const e of this.pendingChain) {
+      if (e.kind === 1) infStrokes += e.strokes.length;
+      else finiteStrokes += e.strokes.length;
+    }
+    // Upload chain buffers BEFORE building bindings so any capacity resize binds the newly allocated buffers.
+    this.uploadCombChain();
+
+    const allInfinite = finiteStrokes === 0;
+    const kernel = allInfinite
+      ? this.kernels.apply_comb_infinite_chain_pass
+      : this.kernels.apply_comb_chain_pass;
+    const bindings: (UniformBuffer | StorageBuffer | null)[] = allInfinite
+      ? [
           this.combUniform,
+          flowMap.dyeInit,
           flowMap.dye.read,
-          flowMap.dye.write,
+          grid.solid,
+          this.strokeMetaBuf,
+          null,
+          null,
+          null,
+          null,
+          this.passMetaBuf,
+        ]
+      : [
+          this.combUniform,
+          flowMap.dyeInit,
+          flowMap.dye.read,
           grid.solid,
           this.strokeMetaBuf,
           this.strokePtsBuf,
-        ],
-        m,
-        m,
-      );
+          null,
+          null,
+          null,
+          this.passMetaBuf,
+        ];
+
+    const m = flowMap.inkRes;
+    const bandRows = computeCombBandRows(m, finiteStrokes, infStrokes);
+
+    this.combU32[0] = m;
+    this.combU32[1] = grid.n;
+    this.combU32[2] = bcXInt;
+    this.combU32[3] = bcYInt;
+    this.combU32[4] = 0;
+    this.combU32[5] = this.pendingChain.length;
+    this.combF32[6] = 0;
+    this.combU32[7] = 0;
+
+    if (bandRows >= m) {
+      this.combUniform.write(new Uint8Array(this.combData));
+      const encoder =
+        prepEncoder ?? this.gpu.device.createCommandEncoder({ label: 'combs:analytic-chain' });
+      const cp = encoder.beginComputePass({ label: 'combs:analytic-chain' });
+      kernel.dispatch2D(cp, bindings, m, m);
       cp.end();
-      flowMap.dye.swap();
-      flowMap.syncDyeInitFromRead(encoder);
       flowMap.encodeRefreshInkStats(encoder, cfg);
       this.gpu.device.queue.submit([encoder.finish()]);
       return;
     }
 
-    {
-      const bakeEnc = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-mixwell-bake' });
-      flowMap.bakeInkBeforeSplat(bakeEnc);
-      this.gpu.device.queue.submit([bakeEnc.finish()]);
+    if (prepEncoder) {
+      this.gpu.device.queue.submit([prepEncoder.finish()]);
     }
     let bandIndex = 0;
     for (let rowOffset = 0; rowOffset < m; rowOffset += bandRows) {
@@ -335,22 +473,10 @@ export class CombSystem {
       this.combU32[7] = rowOffset;
       this.combUniform.write(new Uint8Array(this.combData));
       const encoder = this.gpu.device.createCommandEncoder({
-        label: `combs:analytic-mixwell:band:${rowOffset}`,
+        label: `combs:analytic-chain:band:${rowOffset}`,
       });
-      const cp = encoder.beginComputePass({ label: 'combs:analytic-band' });
-      this.kernels.apply_comb_mixwell_pass.dispatch2D(
-        cp,
-        [
-          this.combUniform,
-          flowMap.dye.read,
-          flowMap.dye.write,
-          grid.solid,
-          this.strokeMetaBuf,
-          this.strokePtsBuf,
-        ],
-        m,
-        rows,
-      );
+      const cp = encoder.beginComputePass({ label: 'combs:analytic-chain-band' });
+      kernel.dispatch2D(cp, bindings, m, rows);
       cp.end();
       this.gpu.device.queue.submit([encoder.finish()]);
       bandIndex++;
@@ -358,11 +484,98 @@ export class CombSystem {
         await this.gpu.device.queue.onSubmittedWorkDone();
       }
     }
-    flowMap.dye.swap();
-    const postEnc = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-mixwell-post' });
-    flowMap.syncDyeInitFromRead(postEnc);
+    const postEnc = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-chain-post' });
     flowMap.encodeRefreshInkStats(postEnc, cfg);
     this.gpu.device.queue.submit([postEnc.finish()]);
+  }
+
+  /**
+   * Executes one or more consecutive Analytic Mixwell cylindrical-tine RDF passes by composing them
+   * in continuous float32 over untouched `flowMap.dyeInit` and writing directly to `flowMap.dye.read`
+   * with stretch-gated 2-tier adaptive supersampling (5-tap RGSS / 9-tap symmetric).
+   * Pure infinite-line chains route to the lightweight `apply_comb_infinite_chain_pass` fast path;
+   * general or mixed chains use `apply_comb_chain_pass`. Multi-pass analytic patterns evaluate once
+   * per chain segment rather than re-rasterizing intermediate passes. Automatically rebases
+   * `dye.read -> dyeInit` when chain caps or boundary modes change, and commits transparently
+   * whenever any non-comb ink mutation or fluid step runs.
+   */
+  async submitAnalyticCombPasses(
+    passes: readonly CombPass[],
+    grid: MacGrid,
+    flowMap: FlowMapSystem,
+    cfg: SimConfig,
+  ): Promise<void> {
+    const bcXInt = boundaryModeToInt(cfg.bcX);
+    const bcYInt = boundaryModeToInt(cfg.bcY);
+    let dirty = false;
+    let prepEnc: GPUCommandEncoder | undefined;
+
+    for (const pass of passes) {
+      const strokes = prepareGpuStrokes(pass);
+      if (strokes.length === 0) continue;
+
+      if (!flowMap.isDeferredInkActive) {
+        this.pendingChain.length = 0;
+      }
+
+      const inf = isInfinitePeriodicLinePass(pass, cfg.bcX, cfg.bcY);
+      let newPoints = 0;
+      for (const s of strokes) newPoints += s.points.length;
+
+      const entry: PendingCombPass = {
+        strokes,
+        kind: inf ? 1 : 0,
+        axis: inf?.axis === 'y' ? 1 : 0,
+        bcX: bcXInt,
+        bcY: bcYInt,
+        pointCount: newPoints,
+      };
+
+      let curStrokes = 0;
+      let curPoints = 0;
+      for (const e of this.pendingChain) {
+        curStrokes += e.strokes.length;
+        curPoints += e.pointCount;
+      }
+      const prev = this.pendingChain.length > 0 ? this.pendingChain[this.pendingChain.length - 1] : null;
+      const bcMismatch = prev !== null && (prev.bcX !== bcXInt || prev.bcY !== bcYInt);
+      const capExceeded =
+        this.pendingChain.length > 0 &&
+        (this.pendingChain.length + 1 > MAX_COMB_CHAIN_PASSES ||
+          curStrokes + strokes.length > MAX_COMB_CHAIN_STROKES ||
+          curPoints + newPoints > MAX_COMB_CHAIN_POINTS);
+      const forceRebase = bcMismatch || capExceeded;
+
+      if (forceRebase) {
+        if (dirty) {
+          await this.dispatchPendingChain(grid, flowMap, cfg, bcXInt, bcYInt, prepEnc);
+          prepEnc = undefined;
+          dirty = false;
+        }
+        prepEnc = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-chain-rebase' });
+        flowMap.beginDeferredInk(prepEnc, () => this.clearChain(), true);
+      } else if (!flowMap.isDeferredInkActive) {
+        prepEnc = this.gpu.device.createCommandEncoder({ label: 'combs:analytic-chain-prep' });
+        flowMap.beginDeferredInk(prepEnc, () => this.clearChain(), false);
+      }
+
+      this.pendingChain.push(entry);
+      dirty = true;
+    }
+
+    if (dirty) {
+      await this.dispatchPendingChain(grid, flowMap, cfg, bcXInt, bcYInt, prepEnc);
+    }
+  }
+
+  /** Convenience single-pass entry point for deferred Analytic Mixwell combing. */
+  async submitAnalyticCombPass(
+    pass: CombPass,
+    grid: MacGrid,
+    flowMap: FlowMapSystem,
+    cfg: SimConfig,
+  ): Promise<void> {
+    await this.submitAnalyticCombPasses([pass], grid, flowMap, cfg);
   }
 
   /**
@@ -547,8 +760,10 @@ export class CombSystem {
   }
 
   destroy(): void {
+    this.clearChain();
     this.combUniform.destroy();
     this.curlUniform.destroy();
+    this.passMetaBuf.destroy();
     this.strokeMetaBuf.destroy();
     this.strokePtsBuf.destroy();
   }
